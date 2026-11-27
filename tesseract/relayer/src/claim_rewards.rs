@@ -11,15 +11,16 @@
 //! inherents) — a parachain consensus proof is submitted to Hyperbridge first
 //! before the claim proof is built.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 
 use anyhow::Context;
 use codec::Decode;
 use futures::{stream::FuturesUnordered, StreamExt};
 use ismp::host::StateMachine;
-use ismp_parachain::consensus::{ASSET_HUB_MAINNET_CHAIN_ID, PASSET_HUB_TESTNET_CHAIN_ID};
 use messaging::{
-	outbound_claim::{partition_claimed, process_claim},
+	outbound_claim::{
+		advance_lagging_destinations, committed_heights, partition_claimed, process_claim,
+	},
 	outbound_request_claim,
 };
 use sp_core::Pair;
@@ -97,6 +98,7 @@ impl ClaimRewards {
 					destination,
 					delivery_height: row.rotation_height as u64,
 					set_id: row.set_id as u64,
+					retry: row.retry,
 				})
 			})
 			.collect();
@@ -125,61 +127,19 @@ impl ClaimRewards {
 			}
 		}
 
-		// For Polkadot Hub, Hyperbridge's state machine height may not advance
-		// automatically without parachain inherents. Submit a consensus proof to
-		// Hyperbridge first so the claim proof can be anchored against a known
-		// state commitment.
-		let polkadot_hub_claims = group_by_polkadot_hub(&unclaimed);
-		for (sm, claims) in &polkadot_hub_claims {
-			let Some(host) = consensus_hosts.get(sm) else {
-				tracing::warn!(
-					target: LOG_TARGET,
-					%sm,
-					"no consensus host configured for Polkadot Hub; claim may fail if \
-					 Hyperbridge has not seen the delivery height",
-				);
-				continue;
-			};
-
-			let Some(messaging) = clients.get(sm) else {
-				tracing::warn!(
-					target: LOG_TARGET,
-					%sm,
-					"no messaging client configured for Polkadot Hub; cannot query \
-					 Hyperbridge's state machine height",
-				);
-				continue;
-			};
-
-			let max_delivery_height =
-				claims.iter().map(|c| c.delivery_height).max().unwrap_or_default();
-
-			let hb_height = hyperbridge_provider
-				.query_latest_height(messaging.state_machine_id())
-				.await
-				.unwrap_or(0) as u64;
-
-			if hb_height < max_delivery_height {
-				tracing::info!(
-					target: LOG_TARGET,
-					%sm,
-					hb_height,
-					max_delivery_height,
-					"advancing Hyperbridge's state machine height for Polkadot Hub",
-				);
-				if let Err(err) = host
-					.advance_counterparty_to(hyperbridge_provider.clone(), max_delivery_height)
-					.await
-				{
-					tracing::warn!(
-						target: LOG_TARGET,
-						%sm,
-						?err,
-						"failed to advance state machine height; claims may fail",
-					);
-				}
-			}
-		}
+		// Hyperbridge's height for a destination such as Polkadot Hub may not
+		// advance on its own, so post one first and read the heights again.
+		advance_lagging_destinations(
+			&hyperbridge_provider,
+			&consensus_hosts,
+			&committed_heights(&hyperbridge, &clients, unclaimed.iter().map(|c| c.destination))
+				.await,
+			unclaimed.iter().map(|c| (c.destination, c.delivery_height)),
+		)
+		.await;
+		let committed =
+			committed_heights(&hyperbridge, &clients, unclaimed.iter().map(|c| c.destination))
+				.await;
 
 		let mut tasks = FuturesUnordered::new();
 		for pending in unclaimed {
@@ -190,6 +150,7 @@ impl ClaimRewards {
 				set_id = pending.set_id,
 			);
 			let dest = clients.get(&pending.destination).cloned();
+			let dest_height = committed.get(&pending.destination).copied();
 			let hb = hyperbridge.clone();
 			let hb_view = hyperbridge_provider.clone();
 			let tp = tx_payment.clone();
@@ -203,7 +164,20 @@ impl ClaimRewards {
 						);
 						return;
 					};
-					match process_claim(&hb, hb_view, dest, &pending, payee_bytes).await {
+					let Some(dest_height) =
+						dest_height.filter(|height| *height >= pending.delivery_height)
+					else {
+						tracing::warn!(
+							target: LOG_TARGET,
+							destination = %pending.destination,
+							?dest_height,
+							"Hyperbridge has not committed the delivery height yet; skipping claim",
+						);
+						return;
+					};
+					match process_claim(&hb, hb_view, dest, &pending, payee_bytes, dest_height)
+						.await
+					{
 						Ok(()) => {
 							tracing::info!(
 								target: LOG_TARGET,
@@ -262,60 +236,10 @@ impl ClaimRewards {
 				Some(PendingRequestDeliveryClaim {
 					request,
 					delivery_height: row.delivery_height as u64,
+					retry: row.retry,
 				})
 			})
 			.collect();
-
-		let hub_request_claims = group_request_claims_by_polkadot_hub(&all_request_claims);
-		for (sm, claims) in &hub_request_claims {
-			let Some(host) = consensus_hosts.get(sm) else {
-				tracing::warn!(
-					target: LOG_TARGET,
-					%sm,
-					"no consensus host configured for Polkadot Hub; request claim may fail",
-				);
-				continue;
-			};
-
-			let Some(messaging) = clients.get(sm) else {
-				tracing::warn!(
-					target: LOG_TARGET,
-					%sm,
-					"no messaging client configured for Polkadot Hub; cannot query \
-					 Hyperbridge's state machine height for request claims",
-				);
-				continue;
-			};
-
-			let max_delivery_height =
-				claims.iter().map(|c| c.delivery_height).max().unwrap_or_default();
-
-			let hb_height = hyperbridge_provider
-				.query_latest_height(messaging.state_machine_id())
-				.await
-				.unwrap_or(0) as u64;
-
-			if hb_height < max_delivery_height {
-				tracing::info!(
-					target: LOG_TARGET,
-					%sm,
-					hb_height,
-					max_delivery_height,
-					"advancing Hyperbridge's state machine height for Polkadot Hub request claims",
-				);
-				if let Err(err) = host
-					.advance_counterparty_to(hyperbridge_provider.clone(), max_delivery_height)
-					.await
-				{
-					tracing::warn!(
-						target: LOG_TARGET,
-						%sm,
-						?err,
-						"failed to advance state machine height; request claims may fail",
-					);
-				}
-			}
-		}
 
 		let (already_claimed_reqs, unclaimed_reqs) =
 			match outbound_request_claim::partition_claimed(&hyperbridge, &all_request_claims).await
@@ -342,6 +266,25 @@ impl ClaimRewards {
 			}
 		}
 
+		advance_lagging_destinations(
+			&hyperbridge_provider,
+			&consensus_hosts,
+			&committed_heights(
+				&hyperbridge,
+				&clients,
+				unclaimed_reqs.iter().map(|c| c.destination()),
+			)
+			.await,
+			unclaimed_reqs.iter().map(|c| (c.destination(), c.delivery_height)),
+		)
+		.await;
+		let committed = committed_heights(
+			&hyperbridge,
+			&clients,
+			unclaimed_reqs.iter().map(|c| c.destination()),
+		)
+		.await;
+
 		let mut req_tasks = FuturesUnordered::new();
 		for pending in unclaimed_reqs {
 			let span = tracing::info_span!(
@@ -351,6 +294,7 @@ impl ClaimRewards {
 				commitment = %pending.commitment(),
 			);
 			let dest = clients.get(&pending.destination()).cloned();
+			let dest_height = committed.get(&pending.destination()).copied();
 			let hb = hyperbridge.clone();
 			let hb_view = hyperbridge_provider.clone();
 			let tp = tx_payment.clone();
@@ -364,12 +308,24 @@ impl ClaimRewards {
 						);
 						return;
 					};
+					let Some(dest_height) =
+						dest_height.filter(|height| *height >= pending.delivery_height)
+					else {
+						tracing::warn!(
+							target: LOG_TARGET,
+							destination = %pending.destination(),
+							?dest_height,
+							"Hyperbridge has not committed the delivery height yet; skipping request claim",
+						);
+						return;
+					};
 					match outbound_request_claim::process_claim(
 						&hb,
 						hb_view,
 						dest,
 						&pending,
 						payee_bytes,
+						dest_height,
 					)
 					.await
 					{
@@ -401,35 +357,6 @@ impl ClaimRewards {
 		tracing::info!(target: LOG_TARGET, "claim-rewards complete");
 		Ok(())
 	}
-}
-
-/// Group unclaimed rows that target Polkadot Hub, keyed by state machine.
-fn group_by_polkadot_hub(
-	claims: &[PendingConsensusDeliveryClaim],
-) -> BTreeMap<StateMachine, Vec<PendingConsensusDeliveryClaim>> {
-	let mut out: BTreeMap<StateMachine, Vec<PendingConsensusDeliveryClaim>> = BTreeMap::new();
-	for claim in claims {
-		if is_polkadot_hub(claim.destination) {
-			out.entry(claim.destination).or_default().push(claim.clone());
-		}
-	}
-	out
-}
-
-fn is_polkadot_hub(sm: StateMachine) -> bool {
-	matches!(sm, StateMachine::Evm(id) if id == PASSET_HUB_TESTNET_CHAIN_ID || id == ASSET_HUB_MAINNET_CHAIN_ID)
-}
-
-fn group_request_claims_by_polkadot_hub(
-	claims: &[PendingRequestDeliveryClaim],
-) -> BTreeMap<StateMachine, Vec<PendingRequestDeliveryClaim>> {
-	let mut out: BTreeMap<StateMachine, Vec<PendingRequestDeliveryClaim>> = BTreeMap::new();
-	for claim in claims {
-		if is_polkadot_hub(claim.destination()) {
-			out.entry(claim.destination()).or_default().push(claim.clone());
-		}
-	}
-	out
 }
 
 async fn cleanup_claimed(

@@ -62,6 +62,9 @@ model OutboundRotationClaims {
   created_at      Int
   updated_at      Int
   note            String?
+  attempts        Int     @default(0)
+  failing_since   Int     @default(0)
+  next_attempt_at Int     @default(0)
 
   @@unique([dest, set_id], name: "dest_set_id")
   @@index([status])
@@ -93,6 +96,9 @@ model OutboundRequestClaims {
   created_at      Int
   updated_at      Int
   note            String?
+  attempts        Int     @default(0)
+  failing_since   Int     @default(0)
+  next_attempt_at Int     @default(0)
 
   @@unique([commitment], name: "commitment_unique")
   @@index([status])

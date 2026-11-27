@@ -325,6 +325,47 @@ async fn outbound_rotation_claims_delete_drops_row() {
 	cleanup_db(&path);
 }
 
+#[tokio::test]
+async fn claim_failures_keep_their_retry_state_and_note() {
+	let path = temp_db_path("claim_failures");
+	let tx_payment = TransactionPayment::initialize(&path).await.unwrap();
+
+	tx_payment.insert_pending_rotation_claims("EVM-1", &[(9, 100)]).await.unwrap();
+	tx_payment
+		.insert_pending_request_claims("EVM-1", &[("ab".repeat(32), vec![1, 2], 200)])
+		.await
+		.unwrap();
+	assert_eq!(
+		tx_payment.list_pending_rotation_claims().await.unwrap()[0].retry,
+		Default::default()
+	);
+
+	let retry =
+		RetryState { attempts: 2, created_at: 1_700_000_000, next_attempt_at: 1_700_001_200 };
+	tx_payment
+		.record_rotation_claim_failure("EVM-1", 9, retry, "proof failed".into())
+		.await
+		.unwrap();
+	tx_payment
+		.record_request_claim_failure(&"ab".repeat(32), retry, "proof failed".into())
+		.await
+		.unwrap();
+
+	assert_eq!(tx_payment.list_pending_rotation_claims().await.unwrap()[0].retry, retry);
+	assert_eq!(tx_payment.list_pending_request_claims().await.unwrap()[0].retry, retry);
+	let row = tx_payment
+		.db
+		.outbound_rotation_claims()
+		.find_first(vec![])
+		.exec()
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(row.note.as_deref(), Some("proof failed"));
+
+	cleanup_db(&path);
+}
+
 /// Deleting an absent row is a no-op rather than an error. Keeps the
 /// caller side sloppy: they don't have to check whether the row was
 /// actually inserted before deleting on success.

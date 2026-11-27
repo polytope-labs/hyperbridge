@@ -19,27 +19,36 @@
 //! path writes a row to the local DB. This task wakes on a fixed interval, reads those rows,
 //! skips anything already claimed on Hyperbridge, and submits the remaining claims in parallel.
 
-use std::{collections::HashMap, str::FromStr, sync::Arc, time::Duration};
+use std::{
+	collections::{BTreeMap, BTreeSet, HashMap},
+	str::FromStr,
+	sync::Arc,
+	time::Duration,
+};
 
 use anyhow::{anyhow, Context as _};
 use codec::Decode;
-use futures::{stream::FuturesUnordered, StreamExt};
+use futures::StreamExt;
 use ismp::{consensus::StateMachineHeight, host::StateMachine, messaging::Proof};
 use pallet_ismp_relayer::{
 	outbound_consensus_delivery_message, OutboundConsensusDeliveryClaim, EVM_HOST_EPOCHS_SLOT,
 };
-use primitive_types::{H160, U256};
+use primitive_types::{H160, H256, U256};
 use sp_core::Pair;
-use subxt_utils::outbound_consensus_rotations_claimed_storage_key;
+use subxt_utils::{
+	latest_state_machine_height_storage_key, outbound_consensus_rotations_claimed_storage_key,
+};
 use tesseract_evm::derive_map_key;
 use tesseract_primitives::{
-	observe_challenge_period, IsmpHost, IsmpProvider, PendingConsensusDeliveryClaim,
-	StateProofQueryType,
+	observe_challenge_period, IsmpHost, IsmpProvider, PendingConsensusDeliveryClaim, RetryState,
+	StateProofQueryType, StorageKey,
 };
 use tesseract_substrate::{config::KeccakSubstrateChain, SubstrateClient};
 use tokio::time::MissedTickBehavior;
 use tracing::Instrument;
-use transaction_fees::TransactionPayment;
+use transaction_fees::{unix_now, TransactionPayment};
+
+use crate::retries::{next_retry_state, retry_is_due, RetryDue};
 
 const LOG_TARGET: &str = "messaging-outbound-claim";
 
@@ -81,22 +90,12 @@ pub async fn run(
 				count = claimed.len(),
 				"dropping claims already redeemed on Hyperbridge",
 			);
-			if let Some(tp) = &tx_payment {
-				for row in &claimed {
-					if let Err(err) =
-						tp.delete_rotation_claim(&row.destination.to_string(), row.set_id).await
-					{
-						tracing::warn!(
-							target: LOG_TARGET,
-							?err,
-							destination = %row.destination,
-							set_id = row.set_id,
-							"failed to delete already-claimed row",
-						);
-					}
-				}
-			}
+			delete_claims(&tx_payment, &claimed).await;
 		}
+
+		let committed =
+			committed_heights(&hyperbridge, &destinations, unclaimed.iter().map(|c| c.destination))
+				.await;
 
 		// Bring Hyperbridge's view of any lagging destination up to the highest
 		// pending delivery height before fanning out — once per destination,
@@ -104,56 +103,116 @@ pub async fn run(
 		// consensus proofs that collide in Hyperbridge's transaction pool.
 		advance_lagging_destinations(
 			&hb_provider,
-			&destinations,
 			&consensus_hosts,
+			&committed,
 			unclaimed.iter().map(|c| (c.destination, c.delivery_height)),
 		)
 		.await;
 
-		let mut tasks = FuturesUnordered::new();
+		let now = unix_now();
+		let mut dropped = Vec::new();
+		let mut claims = Vec::new();
 		for pending in unclaimed {
-			let span = tracing::info_span!(
-				"outbound_claim",
-				destination = %pending.destination,
-				delivery_height = pending.delivery_height,
-				set_id = pending.set_id,
-			);
-			let dest = destinations.get(&pending.destination).cloned();
-			let hb = hyperbridge.clone();
-			let hb_view = hb_provider.clone();
-			let tp = tx_payment.clone();
-			tasks.push(
-				async move {
-					let Some(dest) = dest else {
-						tracing::warn!(target: LOG_TARGET, "no provider for destination; dropping claim");
-						return;
-					};
-					match process_claim(&hb, hb_view, dest, &pending, payee_bytes).await {
-						Ok(()) => {
-							tracing::info!(target: LOG_TARGET, "claim submitted");
-							if let Some(tp) = &tp {
-								let _ = tp
-									.delete_rotation_claim(
+			let Some(dest) = destinations.get(&pending.destination).cloned() else {
+				tracing::warn!(
+					target: LOG_TARGET,
+					destination = %pending.destination,
+					set_id = pending.set_id,
+					"no provider for destination; dropping claim",
+				);
+				dropped.push(pending);
+				continue;
+			};
+			let committed = committed.get(&pending.destination).copied();
+			match claim_step(pending.retry, committed, pending.delivery_height, now) {
+				ClaimStep::Expired => {
+					tracing::warn!(
+						target: LOG_TARGET,
+						destination = %pending.destination,
+						set_id = pending.set_id,
+						attempts = pending.retry.attempts,
+						"claim kept failing; dropping it",
+					);
+					dropped.push(pending);
+				},
+				ClaimStep::Wait => {},
+				ClaimStep::Claim(dest_height) => claims.push((pending, dest, dest_height)),
+			}
+		}
+		delete_claims(&tx_payment, &dropped).await;
+
+		futures::stream::iter(claims)
+			.for_each_concurrent(
+				hb_provider.max_concurrent_queries(),
+				|(pending, dest, dest_height)| {
+					let span = tracing::info_span!(
+						"outbound_claim",
+						destination = %pending.destination,
+						delivery_height = pending.delivery_height,
+						set_id = pending.set_id,
+					);
+					let hb = &hyperbridge;
+					let hb_view = hb_provider.clone();
+					let tp = tx_payment.clone();
+					async move {
+						match process_claim(hb, hb_view, dest, &pending, payee_bytes, dest_height)
+							.await
+						{
+							Ok(()) => {
+								tracing::info!(target: LOG_TARGET, "claim submitted");
+								delete_claims(&tp, std::slice::from_ref(&pending)).await;
+							},
+							Err(err) if err.is::<DeliveredByAnotherRelayer>() => {
+								tracing::warn!(target: LOG_TARGET, %err, "dropping claim");
+								delete_claims(&tp, std::slice::from_ref(&pending)).await;
+							},
+							Err(err) => {
+								tracing::error!(target: LOG_TARGET, ?err, "claim failed");
+								let Some(tp) = &tp else { return };
+								let retry = next_retry_state(
+									pending.retry,
+									unix_now(),
+									Duration::from_secs(crate::CLAIM_INTERVAL_SECS),
+									true,
+								);
+								if let Err(err) = tp
+									.record_rotation_claim_failure(
 										&pending.destination.to_string(),
 										pending.set_id,
+										retry,
+										format!("{err:#}"),
 									)
-									.await;
-							}
-						},
-						Err(err) => {
-							tracing::error!(
-								target: LOG_TARGET,
-								?err,
-								"claim failed; will retry on next tick",
-							);
-						},
+									.await
+								{
+									tracing::warn!(target: LOG_TARGET, ?err, "failed to record claim failure");
+								}
+							},
+						}
 					}
-				}
-				.instrument(span),
+					.instrument(span)
+				},
+			)
+			.await;
+	}
+}
+
+async fn delete_claims(
+	tx_payment: &Option<Arc<TransactionPayment>>,
+	claims: &[PendingConsensusDeliveryClaim],
+) {
+	let Some(tp) = tx_payment else { return };
+	for claim in claims {
+		if let Err(err) =
+			tp.delete_rotation_claim(&claim.destination.to_string(), claim.set_id).await
+		{
+			tracing::warn!(
+				target: LOG_TARGET,
+				?err,
+				destination = %claim.destination,
+				set_id = claim.set_id,
+				"failed to delete claim row",
 			);
 		}
-
-		while tasks.next().await.is_some() {}
 	}
 }
 
@@ -182,6 +241,7 @@ async fn read_pending_claims(
 						destination,
 						delivery_height: row.rotation_height as u64,
 						set_id: row.set_id as u64,
+						retry: row.retry,
 					})
 				})
 				.collect();
@@ -236,10 +296,50 @@ pub async fn partition_claimed(
 	Ok((claimed, unclaimed))
 }
 
-/// Log target for [`advance_lagging_destinations`], shared by both claim
-/// tasks. `tracing` requires a const target, so the helper can't log under
-/// each caller's own target.
+/// Log target for the helpers shared by both claim tasks. `tracing` requires a const target, so
+/// they can't log under each caller's own target.
 const ADVANCE_LOG_TARGET: &str = "messaging-claim-advance";
+
+/// Hyperbridge's latest committed height for every destination with pending claims, read once per
+/// tick. A destination Hyperbridge has never committed a height for reads as zero, so
+/// [`advance_lagging_destinations`] can post its first one. Destinations whose height can't be
+/// read are left out and their claims wait for the next tick.
+pub async fn committed_heights(
+	hyperbridge: &SubstrateClient<KeccakSubstrateChain>,
+	destinations: &HashMap<StateMachine, Arc<dyn IsmpProvider>>,
+	pending: impl Iterator<Item = StateMachine>,
+) -> BTreeMap<StateMachine, u64> {
+	let storage = match hyperbridge.client.storage().at_latest().await {
+		Ok(storage) => storage,
+		Err(err) => {
+			tracing::warn!(target: ADVANCE_LOG_TARGET, ?err, "could not read Hyperbridge storage");
+			return BTreeMap::new();
+		},
+	};
+
+	let mut heights = BTreeMap::new();
+	for destination in pending.collect::<BTreeSet<_>>() {
+		let Some(dest) = destinations.get(&destination) else { continue };
+		let key = latest_state_machine_height_storage_key(dest.state_machine_id());
+		let height = storage
+			.fetch_raw(key)
+			.await
+			.map_err(anyhow::Error::from)
+			.and_then(|raw| Ok(raw.map(|bytes| u64::decode(&mut &*bytes)).transpose()?));
+		match height {
+			Ok(height) => {
+				heights.insert(destination, height.unwrap_or_default());
+			},
+			Err(err) => tracing::warn!(
+				target: ADVANCE_LOG_TARGET,
+				%destination,
+				?err,
+				"could not read committed height; claims wait for the next tick",
+			),
+		}
+	}
+	heights
+}
 
 /// Submit a consensus proof for every destination whose committed height on
 /// Hyperbridge is behind a pending delivery height, targeting the highest
@@ -254,14 +354,14 @@ const ADVANCE_LOG_TARGET: &str = "messaging-claim-advance";
 ///
 /// Destinations whose consensus host can't advance the counterparty are
 /// covered by the default no-op `advance_counterparty_to`. Failures here are
-/// logged and left for the per-claim height check to retry on the next tick.
-pub(crate) async fn advance_lagging_destinations(
+/// logged and the claims wait for the next tick.
+pub async fn advance_lagging_destinations(
 	hb_provider: &Arc<dyn IsmpProvider>,
-	destinations: &HashMap<StateMachine, Arc<dyn IsmpProvider>>,
 	consensus_hosts: &HashMap<StateMachine, Arc<dyn IsmpHost>>,
+	committed: &BTreeMap<StateMachine, u64>,
 	pending: impl Iterator<Item = (StateMachine, u64)>,
 ) {
-	let mut max_heights: HashMap<StateMachine, u64> = HashMap::new();
+	let mut max_heights: BTreeMap<StateMachine, u64> = BTreeMap::new();
 	for (destination, delivery_height) in pending {
 		let entry = max_heights.entry(destination).or_default();
 		*entry = (*entry).max(delivery_height);
@@ -269,20 +369,7 @@ pub(crate) async fn advance_lagging_destinations(
 
 	for (destination, target_height) in max_heights {
 		let Some(host) = consensus_hosts.get(&destination) else { continue };
-		let Some(dest) = destinations.get(&destination) else { continue };
-
-		let committed = match hb_provider.query_latest_height(dest.state_machine_id()).await {
-			Ok(height) => height as u64,
-			Err(err) => {
-				tracing::warn!(
-					target: ADVANCE_LOG_TARGET,
-					%destination,
-					?err,
-					"could not query committed height; skipping advance this tick",
-				);
-				continue;
-			},
-		};
+		let Some(&committed) = committed.get(&destination) else { continue };
 		if committed >= target_height {
 			continue;
 		}
@@ -305,29 +392,54 @@ pub(crate) async fn advance_lagging_destinations(
 	}
 }
 
+/// What a pending claim does on this tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClaimStep {
+	/// Failed too often or for too long, so the row is dropped.
+	Expired,
+	/// Backing off, or Hyperbridge has not committed the delivery height yet.
+	Wait,
+	/// Claim with a proof at this committed destination height.
+	Claim(u64),
+}
+
+/// Waiting for Hyperbridge to reach the delivery height never counts as a failed attempt, only a
+/// claim that was actually tried and failed does.
+pub(crate) fn claim_step(
+	retry: RetryState,
+	committed: Option<u64>,
+	delivery_height: u64,
+	now: u64,
+) -> ClaimStep {
+	match retry_is_due(retry, now) {
+		RetryDue::Expired => ClaimStep::Expired,
+		RetryDue::NotYet => ClaimStep::Wait,
+		RetryDue::Due => committed
+			.filter(|committed| *committed >= delivery_height)
+			.map_or(ClaimStep::Wait, ClaimStep::Claim),
+	}
+}
+
+/// The destination recorded another relayer for this rotation, so the claim can never succeed.
+#[derive(Debug)]
+pub struct DeliveredByAnotherRelayer(pub H160);
+
+impl std::fmt::Display for DeliveredByAnotherRelayer {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		write!(f, "rotation was delivered by another relayer {:?}", self.0)
+	}
+}
+
+impl std::error::Error for DeliveredByAnotherRelayer {}
+
 pub async fn process_claim(
 	hyperbridge: &SubstrateClient<KeccakSubstrateChain>,
 	hb_provider: Arc<dyn IsmpProvider>,
 	dest: Arc<dyn IsmpProvider>,
 	pending: &PendingConsensusDeliveryClaim,
 	payee: [u8; 32],
+	dest_height: u64,
 ) -> anyhow::Result<()> {
-	let committed = hb_provider
-		.query_latest_height(dest.state_machine_id())
-		.await
-		.context("query_latest_height")?;
-
-	if (committed as u64) < pending.delivery_height {
-		return Err(anyhow!(
-			"Hyperbridge has only committed {} for {}, delivery block {} not yet reachable",
-			committed,
-			pending.destination,
-			pending.delivery_height,
-		));
-	}
-
-	let dest_height = committed as u64;
-
 	observe_challenge_period(dest.clone(), hb_provider.clone(), dest_height)
 		.await
 		.context("observe_challenge_period")?;
@@ -335,6 +447,19 @@ pub async fn process_claim(
 	let evm_host = dest
 		.ismp_host_contract()
 		.ok_or_else(|| anyhow!("destination {} has no EvmHost address", pending.destination))?;
+
+	// Only a slot that clearly names someone else drops the claim. Providers that can't read raw
+	// storage fall through to the claim itself.
+	let slot = epochs_slot(pending.set_id);
+	if let Ok(Some(value)) = dest
+		.query_storage(StorageKey::Evm { contract: evm_host, slot }, Some(dest_height))
+		.await
+	{
+		let relayer = H160::from_slice(&value[value.len().saturating_sub(20)..]);
+		if !relayer.is_zero() && relayer.as_bytes() != dest.address().as_slice() {
+			return Err(DeliveredByAnotherRelayer(relayer).into());
+		}
+	}
 
 	let proof_bytes = dest
 		.query_state_proof(
@@ -369,12 +494,36 @@ pub async fn process_claim(
 		.context("submit_outbound_consensus_delivery_claim")
 }
 
+/// The storage slot of `EvmHost._epochs[set_id]`.
+fn epochs_slot(set_id: u64) -> H256 {
+	derive_map_key(U256::from(set_id).to_big_endian().to_vec(), EVM_HOST_EPOCHS_SLOT)
+}
+
 /// Builds the 52-byte EIP-1186 storage key for `EvmHost._epochs[set_id]`.
 fn epochs_slot_key(evm_host: H160, set_id: u64) -> Vec<u8> {
-	let slot_hash =
-		derive_map_key(U256::from(set_id).to_big_endian().to_vec(), EVM_HOST_EPOCHS_SLOT);
-	let mut key = Vec::with_capacity(52);
-	key.extend_from_slice(&evm_host.0);
-	key.extend_from_slice(slot_hash.as_bytes());
-	key
+	[evm_host.as_bytes(), epochs_slot(set_id).as_bytes()].concat()
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	const NOW: u64 = 1_700_000_000;
+
+	#[test]
+	fn claims_wait_until_hyperbridge_reaches_the_delivery_height() {
+		let fresh = RetryState::default();
+		assert_eq!(claim_step(fresh, None, 10, NOW), ClaimStep::Wait);
+		assert_eq!(claim_step(fresh, Some(9), 10, NOW), ClaimStep::Wait);
+		assert_eq!(claim_step(fresh, Some(12), 10, NOW), ClaimStep::Claim(12));
+	}
+
+	#[test]
+	fn failed_claims_back_off_then_expire() {
+		let backing_off = RetryState { attempts: 1, created_at: NOW, next_attempt_at: NOW + 1 };
+		assert_eq!(claim_step(backing_off, Some(12), 10, NOW), ClaimStep::Wait);
+
+		let worn_out = RetryState { attempts: u32::MAX, created_at: NOW, next_attempt_at: 0 };
+		assert_eq!(claim_step(worn_out, Some(12), 10, NOW), ClaimStep::Expired);
+	}
 }

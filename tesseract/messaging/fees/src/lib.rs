@@ -30,6 +30,7 @@ use primitive_types::{H256, U256};
 use prisma_client_rust::{query_core::RawQuery, BatchItem, Direction, PrismaValue, Raw};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, mem::discriminant, sync::Arc};
+pub use tesseract_primitives::RetryState;
 use tesseract_primitives::{
 	HyperbridgeClaim, IsmpProvider, StateProofQueryType, TxReceipt, WithdrawFundsResult,
 };
@@ -38,16 +39,22 @@ mod db;
 #[cfg(test)]
 mod tests;
 
-/// Retry bookkeeping stored with a parked message.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct RetryState {
-	/// Retry passes that already failed to deliver this message.
-	pub attempts: u32,
-	/// Unix seconds when the message was first parked. Zero means a row
-	/// written by an older build; the retry loop treats it as parked now.
-	pub created_at: u64,
-	/// Unix seconds before which the retry loop leaves the row alone.
-	pub next_attempt_at: u64,
+fn retry_state(attempts: i32, created_at: i32, next_attempt_at: i32) -> RetryState {
+	RetryState {
+		attempts: attempts.max(0) as u32,
+		created_at: created_at.max(0) as u64,
+		next_attempt_at: next_attempt_at.max(0) as u64,
+	}
+}
+
+/// The `(attempts, created_at, next_attempt_at)` columns of a retry state, clamped to sqlite's
+/// `INTEGER`.
+fn retry_columns(state: RetryState) -> (i32, i32, i32) {
+	(
+		state.attempts.min(i32::MAX as u32) as i32,
+		state.created_at.min(i32::MAX as u64) as i32,
+		state.next_attempt_at.min(i32::MAX as u64) as i32,
+	)
 }
 
 /// A message parked for retry, with the row it was read from.
@@ -84,23 +91,27 @@ pub mod outbound_rotation_claim_status {
 /// inserted when the outbound delivery task pushes a trigger and deleted
 /// once the claim extrinsic lands on Hyperbridge. Anything still present
 /// after a relayer restart is a crash-recovery candidate.
-#[derive(Debug, Clone, ::serde::Deserialize)]
+#[derive(Debug, Clone)]
 pub struct OutboundRotationClaimRow {
 	pub dest: String,
 	pub set_id: i64,
 	pub rotation_height: i64,
+	/// Failed claim attempts, where `created_at` is when the first one failed.
+	pub retry: RetryState,
 }
 
 /// Row view of a persisted outbound-request delivery claim. Sibling shape
 /// to [`OutboundRotationClaimRow`] keyed by the hyperbridge request
 /// commitment instead of `(dest, set_id)`. `encoded_request` is the
 /// SCALE-encoded `PostRequest` the claim was made for.
-#[derive(Debug, Clone, ::serde::Deserialize)]
+#[derive(Debug, Clone)]
 pub struct OutboundRequestClaimRow {
 	pub dest: String,
 	pub commitment: String,
 	pub encoded_request: Vec<u8>,
 	pub delivery_height: i64,
+	/// Failed claim attempts, where `created_at` is when the first one failed.
+	pub retry: RetryState,
 }
 
 impl TransactionPayment {
@@ -213,8 +224,42 @@ impl TransactionPayment {
 				dest: data.dest,
 				set_id: data.set_id,
 				rotation_height: data.rotation_height,
+				retry: retry_state(data.attempts, data.failing_since, data.next_attempt_at),
 			})
 			.collect())
+	}
+
+	/// Save the retry state of a rotation claim that just failed, with the error in `note`.
+	pub async fn record_rotation_claim_failure(
+		&self,
+		destination: &str,
+		set_id: u64,
+		retry: RetryState,
+		note: String,
+	) -> anyhow::Result<()> {
+		use crate::db::{
+			outbound_rotation_claims::{self, WhereParam},
+			read_filters::{BigIntFilter, StringFilter},
+		};
+		let (attempts, failing_since, next_attempt_at) = retry_columns(retry);
+		self.db
+			.outbound_rotation_claims()
+			.update_many(
+				vec![
+					WhereParam::Dest(StringFilter::Equals(destination.to_string())),
+					WhereParam::SetId(BigIntFilter::Equals(set_id as i64)),
+				],
+				vec![
+					outbound_rotation_claims::attempts::set(attempts),
+					outbound_rotation_claims::failing_since::set(failing_since),
+					outbound_rotation_claims::next_attempt_at::set(next_attempt_at),
+					outbound_rotation_claims::note::set(Some(note)),
+					outbound_rotation_claims::updated_at::set(unix_now() as i32),
+				],
+			)
+			.exec()
+			.await?;
+		Ok(())
 	}
 
 	/// Persist pending outbound-request delivery claims, one row per
@@ -289,8 +334,38 @@ impl TransactionPayment {
 				commitment: data.commitment,
 				encoded_request: data.encoded_request,
 				delivery_height: data.delivery_height,
+				retry: retry_state(data.attempts, data.failing_since, data.next_attempt_at),
 			})
 			.collect())
+	}
+
+	/// Save the retry state of a request claim that just failed, with the error in `note`.
+	pub async fn record_request_claim_failure(
+		&self,
+		commitment: &str,
+		retry: RetryState,
+		note: String,
+	) -> anyhow::Result<()> {
+		use crate::db::{
+			outbound_request_claims::{self, WhereParam},
+			read_filters::StringFilter,
+		};
+		let (attempts, failing_since, next_attempt_at) = retry_columns(retry);
+		self.db
+			.outbound_request_claims()
+			.update_many(
+				vec![WhereParam::Commitment(StringFilter::Equals(commitment.to_string()))],
+				vec![
+					outbound_request_claims::attempts::set(attempts),
+					outbound_request_claims::failing_since::set(failing_since),
+					outbound_request_claims::next_attempt_at::set(next_attempt_at),
+					outbound_request_claims::note::set(Some(note)),
+					outbound_request_claims::updated_at::set(unix_now() as i32),
+				],
+			)
+			.exec()
+			.await?;
+		Ok(())
 	}
 
 	/// The last height a pipeline read from `source` for `dest`, if it has a saved checkpoint.
@@ -605,11 +680,7 @@ impl TransactionPayment {
 
 			parked.push(ParkedMessage {
 				message: Message::decode(&mut &row.encoded[..])?,
-				state: RetryState {
-					attempts: row.attempts.max(0) as u32,
-					created_at: row.created_at.max(0) as u64,
-					next_attempt_at: row.next_attempt_at.max(0) as u64,
-				},
+				state: retry_state(row.attempts, row.created_at, row.next_attempt_at),
 				id: Some(row.id),
 			});
 		}
@@ -652,20 +723,14 @@ impl TransactionPayment {
 		let actions = unprofitable
 			.into_iter()
 			.map(|parked| {
-				let state = parked.state;
+				let (attempts, created_at, next_attempt_at) = retry_columns(parked.state);
 				self.db.unprofitable_messages().create(
 					dest.to_string(),
 					parked.message.encode(),
 					vec![
-						db::unprofitable_messages::attempts::set(
-							state.attempts.min(i32::MAX as u32) as i32,
-						),
-						db::unprofitable_messages::created_at::set(
-							state.created_at.min(i32::MAX as u64) as i32,
-						),
-						db::unprofitable_messages::next_attempt_at::set(
-							state.next_attempt_at.min(i32::MAX as u64) as i32,
-						),
+						db::unprofitable_messages::attempts::set(attempts),
+						db::unprofitable_messages::created_at::set(created_at),
+						db::unprofitable_messages::next_attempt_at::set(next_attempt_at),
 					],
 				)
 			})
@@ -682,22 +747,16 @@ impl TransactionPayment {
 		id: i32,
 		parked: ParkedMessage,
 	) -> Result<(), anyhow::Error> {
-		let state = parked.state;
+		let (attempts, created_at, next_attempt_at) = retry_columns(parked.state);
 		self.db
 			.unprofitable_messages()
 			.update(
 				db::unprofitable_messages::UniqueWhereParam::IdEquals(id),
 				vec![
 					db::unprofitable_messages::encoded::set(parked.message.encode()),
-					db::unprofitable_messages::attempts::set(
-						state.attempts.min(i32::MAX as u32) as i32,
-					),
-					db::unprofitable_messages::created_at::set(
-						state.created_at.min(i32::MAX as u64) as i32,
-					),
-					db::unprofitable_messages::next_attempt_at::set(
-						state.next_attempt_at.min(i32::MAX as u64) as i32,
-					),
+					db::unprofitable_messages::attempts::set(attempts),
+					db::unprofitable_messages::created_at::set(created_at),
+					db::unprofitable_messages::next_attempt_at::set(next_attempt_at),
 				],
 			)
 			.exec()

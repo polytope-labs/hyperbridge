@@ -83,12 +83,14 @@ fn canonicalize_beefy_proof(proof: &[u8]) -> Vec<u8> {
 
 	let Some((&proof_type, payload)) = proof.split_first() else { return proof.to_vec() };
 	let canonical = match proof_type {
-		PROOF_TYPE_SP1 => <ismp_abi::sp1_beefy::SP1Beefy::SP1BeefyProof as SolType>::abi_decode_params(payload)
-			.ok()
-			.map(|value| [&[PROOF_TYPE_SP1], value.abi_encode_params().as_slice()].concat()),
-		PROOF_TYPE_NAIVE => <ismp_abi::ecdsa_beefy::BeefyConsensusProof as SolType>::abi_decode_params(payload)
-			.ok()
-			.map(|value| [&[PROOF_TYPE_NAIVE], value.abi_encode_params().as_slice()].concat()),
+		PROOF_TYPE_SP1 =>
+			<ismp_abi::sp1_beefy::SP1Beefy::SP1BeefyProof as SolType>::abi_decode_params(payload)
+				.ok()
+				.map(|value| [&[PROOF_TYPE_SP1], value.abi_encode_params().as_slice()].concat()),
+		PROOF_TYPE_NAIVE =>
+			<ismp_abi::ecdsa_beefy::BeefyConsensusProof as SolType>::abi_decode_params(payload)
+				.ok()
+				.map(|value| [&[PROOF_TYPE_NAIVE], value.abi_encode_params().as_slice()].concat()),
 		_ => None,
 	};
 
@@ -315,8 +317,10 @@ pub async fn run(
 					.map(move |r| (dest_name, r)),
 			);
 		}
+		let mut events_unread = false;
 		while let Some((dest_name, res)) = tasks.next().await {
 			if let Err(err) = res {
+				events_unread |= err.is::<EventsNotTranslated>();
 				tracing::error!(
 					target: LOG_TARGET,
 					source = %source_name,
@@ -325,6 +329,17 @@ pub async fn run(
 					"submit_for_dest failed",
 				);
 			}
+		}
+
+		if events_unread {
+			tracing::warn!(
+				target: LOG_TARGET,
+				source = %source_name,
+				cursor,
+				to = new_height,
+				"keeping the cursor so untranslated events are read again with the next proof",
+			);
+			continue;
 		}
 
 		cursor = new_height;
@@ -461,7 +476,7 @@ async fn submit_for_dest(
 	});
 	let mut batch: Vec<Message> = vec![consensus_msg.clone()];
 
-	if has_events_for_dest {
+	let translated = if has_events_for_dest {
 		let state_machine_height =
 			StateMachineHeight { id: hb_state_machine_id, height: new_height };
 
@@ -490,12 +505,13 @@ async fn submit_for_dest(
 				)
 				.await;
 				batch.extend(deliverable);
+				Ok(())
 			},
-			Err(err) => {
-				tracing::error!(target: LOG_TARGET, ?err, dest = %dest_name, "translate_events_to_messages failed")
-			},
+			Err(err) => Err(err.context(EventsNotTranslated)),
 		}
-	}
+	} else {
+		Ok(())
+	};
 
 	// If translate returned no deliverable messages we may be left with only
 	// the consensus entry — only worth sending on mandatory (rotation) proofs.
@@ -510,7 +526,7 @@ async fn submit_for_dest(
 			&claim_tx_payment,
 		)
 		.await;
-		return Ok(());
+		return translated;
 	}
 
 	if batch.len() == 1 && is_mandatory {
@@ -545,7 +561,7 @@ async fn submit_for_dest(
 				&claim_tx_payment,
 			)
 			.await;
-			return Err(err);
+			return translated.and(Err(err));
 		},
 	};
 
@@ -638,7 +654,18 @@ async fn submit_for_dest(
 	)
 	.await;
 
-	Ok(())
+	translated
+}
+
+/// The events for a destination could not be turned into messages, so the cursor has to stay
+/// where it is for them to be read again with the next proof.
+#[derive(Debug)]
+struct EventsNotTranslated;
+
+impl std::fmt::Display for EventsNotTranslated {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str("translate_events_to_messages failed")
+	}
 }
 
 /// Park requests the destination never received so the retry task can try them
@@ -661,9 +688,7 @@ async fn park_undelivered(
 	messages: Vec<Message>,
 	tx_payment: &Option<Arc<TransactionPayment>>,
 ) {
-	let Some(tx_payment) = tx_payment.as_ref().filter(|_| config.retries_enabled()) else {
-		return
-	};
+	let Some(tx_payment) = tx_payment.as_ref().filter(|_| config.retries_enabled()) else { return };
 	let now = unix_now();
 	let requests = messages
 		.into_iter()
@@ -829,7 +854,11 @@ fn collect_hyperbridge_request_claims(
 				.then(|| by_commitment.get(&query.commitment).cloned())
 				.flatten()
 				.filter(|request| incentivized.map_or(true, |set| set.contains(&request.from)))
-				.map(|request| PendingRequestDeliveryClaim { request, delivery_height: *height })
+				.map(|request| PendingRequestDeliveryClaim {
+					request,
+					delivery_height: *height,
+					retry: Default::default(),
+				})
 		})
 		.collect()
 }
@@ -1208,7 +1237,11 @@ mod tests {
 				version,
 				parentNumber: 0,
 				parentHash: Default::default(),
-				nextAuthoritySet: AuthoritySetCommitment { id: 0, len: 0, root: Default::default() },
+				nextAuthoritySet: AuthoritySetCommitment {
+					id: 0,
+					len: 0,
+					root: Default::default(),
+				},
 				extra: Default::default(),
 			},
 			headers: Vec::new(),

@@ -152,11 +152,14 @@ docker run -d \
   --name=tesseract \
   --network=host \
   --restart=always \
+  --ulimit nofile=65536:65536 \
   --volume=/dir/on/host:/home/root \
   polytopelabs/tesseract:latest \
   --config=/home/root/config.toml \
   --db=/home/root/tesseract.db
 ```
+
+The relayer keeps a connection open for every request it has in flight to each chain, so give it more open files than the usual default of 1024. Without the `--ulimit` flag above, a busy relayer can run out of file descriptors and start failing rpc calls and database writes.
 
 Access its logs using
 

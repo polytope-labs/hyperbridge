@@ -107,6 +107,21 @@ pub struct PendingConsensusDeliveryClaim {
 	pub delivery_height: u64,
 	/// Authority set id brought in by the rotation.
 	pub set_id: u64,
+	/// Failed claim attempts so far.
+	pub retry: RetryState,
+}
+
+/// Retry bookkeeping for a parked message or a pending reward claim.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RetryState {
+	/// Retry passes that already failed to deliver this message.
+	pub attempts: u32,
+	/// Unix seconds when the message was first parked, or when a claim first
+	/// failed. Zero means a row written by an older build; the retry loop
+	/// treats it as parked now.
+	pub created_at: u64,
+	/// Unix seconds before which the retry loop leaves the row alone.
+	pub next_attempt_at: u64,
 }
 
 /// In-flight outbound request delivery reward claim.
@@ -127,6 +142,8 @@ pub struct PendingRequestDeliveryClaim {
 	pub request: PostRequest,
 	/// Destination block height at which the request was delivered.
 	pub delivery_height: u64,
+	/// Failed claim attempts so far.
+	pub retry: RetryState,
 }
 
 impl PendingRequestDeliveryClaim {

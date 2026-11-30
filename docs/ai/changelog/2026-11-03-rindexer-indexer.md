@@ -31,7 +31,9 @@ Rust 1.98 and later.
 - `DATABASE_URL` is the Postgres database. `DATABASE_POOL_SIZE` defaults to twice the number of
   chains the process indexes plus 4, and at least 10. At startup, processes take turns to apply
   the migrations and create rindexer's tables, so they can all start at once on a fresh
-  database. `indexer.*` holds the cursors, and `app.*` holds the served tables.
+  database. Applying any migration sends omnihedron's `schema_updated` notification on commit,
+  since omnihedron reads the schema, nullability included, only at startup and on that
+  notification. `indexer.*` holds the cursors, and `app.*` holds the served tables.
 - Each chain's RPC URL comes from an env var named after the chain: `bsc-mainnet` reads
   `BSC_MAINNET`. For a Substrate chain, that is its substrate-eth-rpc URL.
 - A Substrate chain also needs `<CHAIN>_SUBSTRATE`, the node's own RPC. For the facade inside

@@ -61,6 +61,26 @@ const MAX_STORED_SYMBOL_BYTES: usize = 256;
 const TOKEN_CALL_GAS: u64 = 500_000;
 /** How old a stored `token_prices` row may be before it's priced again. */
 const PRICE_REFRESH_INTERVAL_MS: u64 = 600_000;
+/**
+ * The largest GraphQL answer read from the orderbook. A popular order can carry many bids,
+ * each a few KB of hex, so an answer past this is refused rather than held in memory.
+ */
+pub const MAX_ANSWER_BYTES: usize = 8 << 20;
+
+/** A response's body, or an error once it passes `max` bytes, before the rest is downloaded. */
+pub async fn read_capped(mut response: reqwest::Response, max: usize) -> anyhow::Result<Vec<u8>> {
+	if response.content_length().is_some_and(|length| length > max as u64) {
+		anyhow::bail!("the answer is over {max} bytes");
+	}
+	let mut body = Vec::new();
+	while let Some(chunk) = response.chunk().await? {
+		if body.len() + chunk.len() > max {
+			anyhow::bail!("the answer is over {max} bytes");
+		}
+		body.extend_from_slice(&chunk);
+	}
+	Ok(body)
+}
 
 pub fn is_stable_symbol(symbol: &str) -> bool {
 	let upper = symbol.to_uppercase();
@@ -77,8 +97,10 @@ pub struct Orderbook {
 	url: Option<reqwest::Url>,
 	http: reqwest::Client,
 	cache: std::sync::Mutex<HashMap<String, Arc<Mutex<Answer>>>>,
-	/** `serverInfo.bidTtlSecs` as the last read of an order's bids reported it; 0 before. */
+	/** `serverInfo.bidTtlSecs` as the last read of orders' bids reported it; 0 before. */
 	pub(crate) bid_ttl_secs: AtomicU64,
+	/** Until when orders' bids aren't read, after a read failed. */
+	pub(crate) bids_paused_until: std::sync::Mutex<Option<Instant>>,
 }
 
 impl Orderbook {
@@ -100,26 +122,38 @@ impl Orderbook {
 				"HYPERFX_ORDERBOOK_URL is not set: tokens other than stables go unpriced"
 			);
 		}
-		Self { url, http, cache: Default::default(), bid_ttl_secs: AtomicU64::new(0) }
+		Self {
+			url,
+			http,
+			cache: Default::default(),
+			bid_ttl_secs: AtomicU64::new(0),
+			bids_paused_until: Default::default(),
+		}
 	}
 
 	/**
-	 * One GraphQL request's `data`, or `None` when `HYPERFX_ORDERBOOK_URL` is unset. No answer,
-	 * an HTTP error status and an answer carrying `errors` are errors.
+	 * One GraphQL request's `data`, or `None` when `HYPERFX_ORDERBOOK_URL` is unset. No answer
+	 * within `timeout`, an HTTP error status, an answer over [`MAX_ANSWER_BYTES`] and an answer
+	 * carrying `errors` are errors.
 	 */
-	pub async fn graphql(&self, query: &str, variables: Value) -> anyhow::Result<Option<Value>> {
+	pub async fn graphql(
+		&self,
+		query: &str,
+		variables: Value,
+		timeout: Duration,
+	) -> anyhow::Result<Option<Value>> {
 		let Some(url) = &self.url else { return Ok(None) };
-		let mut body: Value = self
+		let response = self
 			.http
 			.post(url.clone())
 			.header("accept", "application/json")
-			.timeout(FETCH_TIMEOUT)
+			.timeout(timeout)
 			.json(&json!({ "query": query, "variables": variables }))
 			.send()
 			.await?
-			.error_for_status()?
-			.json()
-			.await?;
+			.error_for_status()?;
+		let mut body: Value =
+			serde_json::from_slice(&read_capped(response, MAX_ANSWER_BYTES).await?)?;
 		if let Some(errors) = body.get("errors").and_then(Value::as_array).filter(|e| !e.is_empty())
 		{
 			let messages: Vec<&str> =
@@ -434,6 +468,18 @@ mod tests {
 			Some("https://ob.example/api/graphql")
 		);
 		assert_eq!(resolve("not a url"), None);
+	}
+
+	#[tokio::test]
+	async fn an_answer_past_the_cap_is_refused() {
+		use crate::failover::tests::{MockRpc, Reply};
+		let mock = MockRpc::start(Reply::Body(r#"{"data":{"padding":"0123456789"}}"#)).await;
+		let http = reqwest::Client::new();
+		let answer = || async { http.post(&mock.url).json(&json!({})).send().await.unwrap() };
+		let length = read_capped(answer().await, 1_000).await.unwrap().len();
+		assert!(read_capped(answer().await, length).await.is_ok());
+		let err = read_capped(answer().await, length - 1).await.unwrap_err();
+		assert!(err.to_string().contains("over"), "{err:#}");
 	}
 
 	#[test]

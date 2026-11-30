@@ -91,14 +91,13 @@ async fn next(notifications: &mut UnboundedReceiver<String>) -> Option<String> {
 		.flatten()
 }
 
-/** omnihedron reads the schema at startup, so a new chain's table is announced on the channel
- * omnihedron listens on, and only when the table is new. */
-#[tokio::test]
-async fn a_new_metadata_table_tells_omnihedron_to_reload() {
-	let Ok(url) = std::env::var("INDEXER_TEST_DATABASE_URL") else { return };
-	let Some(mut client) = database().await else { return };
-	let (listener, mut connection) = tokio_postgres::connect(&url, NoTls).await.unwrap();
-	let (sender, mut notifications) = futures::channel::mpsc::unbounded();
+/**
+ * The payloads sent on the channel omnihedron listens on for schema changes, while the
+ * returned client is kept.
+ */
+async fn listen(url: &str) -> (tokio_postgres::Client, UnboundedReceiver<String>) {
+	let (listener, mut connection) = tokio_postgres::connect(url, NoTls).await.unwrap();
+	let (sender, notifications) = futures::channel::mpsc::unbounded();
 	tokio::spawn(async move {
 		while let Some(Ok(message)) =
 			futures::future::poll_fn(|cx| connection.poll_message(cx)).await
@@ -114,6 +113,16 @@ async fn a_new_metadata_table_tells_omnihedron_to_reload() {
 		)
 		.await
 		.unwrap();
+	(listener, notifications)
+}
+
+/** omnihedron reads the schema at startup, so a new chain's table is announced on the channel
+ * omnihedron listens on, and only when the table is new. */
+#[tokio::test]
+async fn a_new_metadata_table_tells_omnihedron_to_reload() {
+	let Ok(url) = std::env::var("INDEXER_TEST_DATABASE_URL") else { return };
+	let Some(mut client) = database().await else { return };
+	let (_listener, mut notifications) = listen(&url).await;
 
 	let chain = "Hyperbridge (Notify Test)";
 	client
@@ -132,4 +141,25 @@ async fn a_new_metadata_table_tells_omnihedron_to_reload() {
 	assert_eq!(next(&mut notifications).await, None, "an existing table is not announced");
 
 	client.batch_execute(&format!("DROP TABLE {}", table(chain))).await.unwrap();
+}
+
+/**
+ * A migration can change what omnihedron serves, such as `FillerBid.blockNumber` becoming
+ * nullable, so applying one tells omnihedron to read the schema again, and finding none to
+ * apply doesn't.
+ */
+#[tokio::test]
+async fn an_applied_migration_tells_omnihedron_to_reload() {
+	let Ok(url) = std::env::var("INDEXER_TEST_DATABASE_URL") else { return };
+	let Some(mut client) = database().await else { return };
+	let (_listener, mut notifications) = listen(&url).await;
+	// 0005 drops a NOT NULL and sets comments, so it applies again just as it did.
+	client
+		.execute("DELETE FROM indexer.migrations WHERE name = '0005_orderbook_bids'", &[])
+		.await
+		.unwrap();
+	omniplex::db::apply_migrations(&mut client).await.unwrap();
+	assert_eq!(next(&mut notifications).await.as_deref(), Some("schema_updated"));
+	omniplex::db::apply_migrations(&mut client).await.unwrap();
+	assert_eq!(next(&mut notifications).await, None, "nothing applied, nothing announced");
 }

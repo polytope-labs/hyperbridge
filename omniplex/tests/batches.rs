@@ -23,7 +23,7 @@ use omniplex::{
 	chains::Chain,
 	config::{ChainConfig, ChainKind, Config, Contracts, Environment},
 	errors::Retry,
-	handlers::ismp::non_critical,
+	handlers::{abi::IntentGatewayV3, ismp::non_critical},
 	registry::{
 		process_batch, BlockContext, BlockHook, ChainRoutes, EventContext, EventHandler, Source,
 		Subscription,
@@ -41,6 +41,7 @@ sol! {
 }
 
 const HOST: Address = Address::repeat_byte(0x11);
+const GATEWAY: Address = Address::repeat_byte(0x22);
 
 /** Records the logs it handles, and fails the first log of `fail_at` while it is set. */
 #[derive(Clone, Default)]
@@ -147,7 +148,11 @@ async fn test_indexer(network: &str) -> (Indexer, ChainConfig) {
 		reorg_safe_distance: 0,
 		max_block_range: None,
 		op_stack: false,
-		contracts: Contracts { ethereum_host: Some(HOST), ..Default::default() },
+		contracts: Contracts {
+			ethereum_host: Some(HOST),
+			intent_gateway_v3: Some(GATEWAY),
+			..Default::default()
+		},
 		end_block: None,
 	};
 	let chain = Chain {
@@ -322,6 +327,110 @@ async fn a_failed_block_keeps_the_blocks_before_it_and_the_replay_runs_hooks_onc
 	assert_eq!(handled(), [(5, 0), (6, 0), (7, 0)]);
 	assert_eq!(counter.block.load(Ordering::SeqCst), 7);
 	assert_eq!(*counter.previous_block.lock().unwrap(), Some(4));
+
+	admin
+		.execute("DELETE FROM indexer.cursors WHERE network = $1", &[&network])
+		.await
+		.unwrap();
+}
+
+/** Notes, for each fill it handles, how many orderbook bids the batch read for its order. */
+#[derive(Clone, Default)]
+struct FillWatcher {
+	seen: Arc<Mutex<Vec<(u64, usize)>>>,
+}
+
+#[async_trait]
+impl EventHandler for FillWatcher {
+	type Event = IntentGatewayV3::OrderFilled;
+
+	async fn handle(&self, ctx: &EventContext<'_>, fill: Self::Event) -> anyhow::Result<()> {
+		let bids = ctx.orderbook_bids.get(&fill.commitment).map_or(0, Vec::len);
+		self.seen.lock().unwrap().push((ctx.log.block_number, bids));
+		Ok(())
+	}
+}
+
+/** The gateway's `OrderFilled` for `commitment` at `block`, stamped `timestamp`. */
+fn fill(network: &str, block: u64, timestamp: u64, commitment: B256) -> EventResult {
+	let event = IntentGatewayV3::OrderFilled {
+		commitment,
+		filler: Address::ZERO,
+		outputs: vec![],
+		inputs: vec![],
+	};
+	let mut result = result(network, (1, 3), block, 0);
+	result.log.inner = alloy::primitives::Log { address: GATEWAY, data: event.encode_log_data() };
+	result.tx_information.address = GATEWAY;
+	result.tx_information.block_timestamp = Some(U256::from(timestamp));
+	result
+}
+
+/** An orderbook answering every request with `body`, and a count of its requests. */
+async fn orderbook(body: String) -> (String, Arc<AtomicUsize>) {
+	use tokio::io::{AsyncReadExt, AsyncWriteExt};
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let url = format!("http://{}/graphql", listener.local_addr().unwrap());
+	let requests = Arc::new(AtomicUsize::new(0));
+	let counted = requests.clone();
+	tokio::spawn(async move {
+		loop {
+			let (mut socket, _) = listener.accept().await.unwrap();
+			let _ = socket.read(&mut [0u8; 8192]).await;
+			counted.fetch_add(1, Ordering::SeqCst);
+			let reply = format!(
+				"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+				body.len()
+			);
+			socket.write_all(reply.as_bytes()).await.unwrap();
+		}
+	});
+	(url, requests)
+}
+
+/**
+ * The orderbook's bids on the orders a batch fills are read once, before its blocks run, and
+ * only for fills recent enough that the orderbook still serves their bids.
+ */
+#[tokio::test]
+async fn a_batch_reads_its_recent_fills_bids_in_one_request() {
+	use codec::Encode;
+	let Some(admin) = common::database().await else { return };
+	let network = format!("batch-bids-{}", std::process::id());
+	let (mut indexer, chain_config) = test_indexer(&network).await;
+	let mut op = Address::repeat_byte(0xab).to_vec();
+	op.extend([7u8; 32]);
+	op.extend(Vec::<u8>::new().encode());
+	op.extend(b"fillOrder".to_vec().encode());
+	op.extend([1u8; 96]);
+	op.extend(Vec::<u8>::new().encode());
+	op.extend(vec![9u8; 65].encode());
+	let (url, requests) = orderbook(format!(
+		r#"{{"data":{{"serverInfo":{{"bidTtlSecs":600}},"c0":[{{"userOp":"0x{}"}}]}}}}"#,
+		hex::encode(op)
+	))
+	.await;
+	indexer.orderbook = Orderbook::new(Some(url), indexer.http.clone());
+	let watcher = FillWatcher::default();
+	let routes = ChainRoutes::new(
+		&chain_config,
+		&[Subscription::new(Source::IntentGatewayV3, watcher.clone())],
+		&[],
+	);
+	let now = std::time::SystemTime::now()
+		.duration_since(std::time::UNIX_EPOCH)
+		.unwrap()
+		.as_secs();
+	let (recent, old) = (B256::repeat_byte(1), B256::repeat_byte(2));
+	// A partial and a full fill of one recent order, and a fill from history.
+	let batch = [
+		fill(&network, 1, now - 20, recent),
+		fill(&network, 2, now - 10, recent),
+		fill(&network, 3, 1_750_000_000, old),
+	];
+	process_batch(&indexer, &network, &routes, batch.into()).await.unwrap();
+	assert_eq!(*watcher.seen.lock().unwrap(), [(1, 1), (2, 1), (3, 0)]);
+	assert_eq!(requests.load(Ordering::SeqCst), 1);
 
 	admin
 		.execute("DELETE FROM indexer.cursors WHERE network = $1", &[&network])

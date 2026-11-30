@@ -14,7 +14,7 @@ use omniplex::{
 		bids::{drop_orderbook_copy, extract_user_op, record_orderbook_bids, OrderbookBid},
 		calls::{Order, TokenAmount},
 		dust::{record_dust, Dust},
-		orders::{FeeToken, FillKind, FillReceipt, Gateway, Market, TxMeta},
+		orders::{lock_order, FeeToken, FillKind, FillReceipt, Gateway, Market, TxMeta},
 	},
 	services::decimal::Dec,
 	store::OrderStatus,
@@ -867,6 +867,78 @@ async fn orderbook_bids_are_stored_once_per_op_and_give_way_to_hyperbridge() {
 	// And an op Hyperbridge has isn't stored from the orderbook again.
 	record_orderbook_bids(&db, &commitment, &[a, b]).await.unwrap();
 	assert_eq!(one(&db, &ids).await, Some(remaining));
+}
+
+/** What `BidPlaced` writes for `op` on Hyperbridge's process. */
+async fn place_on_hyperbridge(db: &Transaction<'_>, commitment: B256, op: &[u8]) {
+	let (order, placed) = (commitment.to_string(), format!("0x{}", hex::encode(op)));
+	lock_order(db, &order).await.unwrap();
+	db.execute(
+		"INSERT INTO app.filler_bids (id, commitment, filler, bid, bid_data, extrinsic_hash, block_number)
+		 VALUES ('hyperbridge', $1, 'ss58', '0xbid', $2, '0xext', 9)",
+		&[&order, &placed],
+	)
+	.await
+	.unwrap();
+	drop_orderbook_copy(db, &commitment, &placed).await.unwrap();
+}
+
+/** What a fill writes for the orderbook's copy of `op` on its destination's process. */
+async fn copy_from_orderbook(db: &Transaction<'_>, commitment: B256, op: &[u8]) {
+	lock_order(db, &commitment.to_string()).await.unwrap();
+	let bid = OrderbookBid::decode(op.to_vec()).unwrap();
+	record_orderbook_bids(db, &commitment, &[bid]).await.unwrap();
+}
+
+/**
+ * A fill stores the orderbook's copy of a bid on its destination's process while `BidPlaced`
+ * stores Hyperbridge's on Hyperbridge's, in transactions that can't see each other. Both take
+ * the order's lock first, so whichever runs second sees the first's row, and the op is listed
+ * once, as Hyperbridge's, in either order.
+ */
+#[tokio::test]
+async fn the_orders_lock_lists_a_bid_once_whichever_chain_commits_first() {
+	let Some(mut first_client) = database().await else { return };
+	let url = std::env::var("INDEXER_TEST_DATABASE_URL").unwrap();
+	let commitment = B256::repeat_byte(0x5b);
+	let op = scale_user_op(FILLER.parse().unwrap(), b"both venues");
+	let order = commitment.to_string();
+	let clear = "DELETE FROM app.filler_bids WHERE commitment = $1";
+
+	for hyperbridge_first in [true, false] {
+		first_client.execute(clear, &[&order]).await.unwrap();
+		let first = first_client.transaction().await.unwrap();
+		match hyperbridge_first {
+			true => place_on_hyperbridge(&first, commitment, &op).await,
+			false => copy_from_orderbook(&first, commitment, &op).await,
+		}
+		// The other chain's process waits for the order's lock until the first commits.
+		let (url, op) = (url.clone(), op.clone());
+		let second = tokio::spawn(async move {
+			let (mut client, connection) =
+				tokio_postgres::connect(&url, tokio_postgres::NoTls).await.unwrap();
+			tokio::spawn(connection);
+			let db = client.transaction().await.unwrap();
+			match hyperbridge_first {
+				true => copy_from_orderbook(&db, commitment, &op).await,
+				false => place_on_hyperbridge(&db, commitment, &op).await,
+			}
+			db.commit().await.unwrap();
+		});
+		tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+		assert!(!second.is_finished(), "the second chain waits for the order's lock");
+		first.commit().await.unwrap();
+		second.await.unwrap();
+		let ids = first_client
+			.query("SELECT id FROM app.filler_bids WHERE commitment = $1", &[&order])
+			.await
+			.unwrap()
+			.iter()
+			.map(|row| row.get::<_, String>(0))
+			.collect::<Vec<_>>();
+		assert_eq!(ids, ["hyperbridge"], "Hyperbridge first: {hyperbridge_first}");
+	}
+	first_client.execute(clear, &[&order]).await.unwrap();
 }
 
 /** A token's metadata read fails with a transport error, which should retry. */

@@ -1,14 +1,19 @@
-//! `intentsCoprocessor.BidPlaced` on Hyperbridge: one `filler_bids` row per bid, with the bid's
-//! user operation recovered from the `place_bid` call that raised it.
+//! `filler_bids`: one row per `intentsCoprocessor.BidPlaced` on Hyperbridge, with the bid's
+//! user operation recovered from the `place_bid` call that raised it, and one per bid the HyperFX
+//! orderbook serves on an order when its fill is indexed.
 
-use alloy::primitives::{keccak256, B256};
-use codec::{Compact, Decode};
+use std::sync::atomic::Ordering;
+
+use alloy::primitives::{keccak256, Address, B256};
+use codec::{Compact, Decode, DecodeAll};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tokio_postgres::Transaction;
 
 use crate::{
 	chains::Chain,
 	registry::LogMeta,
+	services::prices::Orderbook,
 	substrate::{ss58, SubstrateRpc},
 };
 
@@ -135,6 +140,169 @@ pub fn bid_id(commitment: &B256, filler: &B256, block_number: u64, log_index: u6
 	format!("{commitment}-{}-{block_number}-{log_index}", ss58(&filler.0, SS58_PREFIX))
 }
 
+/**
+ * Removes the orderbook's copy of a bid Hyperbridge now has, so the order lists the op once,
+ * with Hyperbridge's block and extrinsic. A solver with BRIDGE posts each bid to both.
+ */
+pub async fn drop_orderbook_copy(
+	db: &Transaction<'_>,
+	commitment: &B256,
+	bid_data: &str,
+) -> anyhow::Result<()> {
+	db.execute(
+		"DELETE FROM app.filler_bids
+		 WHERE commitment = $1::text AND block_number IS NULL AND lower(bid_data) = lower($2::text)",
+		&[&commitment.to_string(), &bid_data],
+	)
+	.await?;
+	Ok(())
+}
+
+/** How long the orderbook serves a bid, until it reports its own `serverInfo.bidTtlSecs`. */
+pub const DEFAULT_BID_TTL_SECS: u64 = 600;
+
+/** The live bids on an order, and how long the orderbook serves a bid. */
+const ORDERBOOK_BIDS: &str = "query Bids($commitment: Bytes!) {
+	serverInfo { bidTtlSecs }
+	bids(commitment: $commitment) { userOp }
+}";
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BidsAnswer {
+	server_info: ServerInfo,
+	bids: Vec<ServedBid>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ServerInfo {
+	bid_ttl_secs: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ServedBid {
+	user_op: String,
+}
+
+/** A bid's `PackedUserOperation`, SCALE-encoded as Hyperbridge and the orderbook both take it. */
+#[derive(Decode)]
+struct PackedUserOperation {
+	sender: [u8; 20],
+	_nonce: [u8; 32],
+	_init_code: Vec<u8>,
+	call_data: Vec<u8>,
+	_account_gas_limits: [u8; 32],
+	_pre_verification_gas: [u8; 32],
+	_gas_fees: [u8; 32],
+	_paymaster_and_data: Vec<u8>,
+	_signature: Vec<u8>,
+}
+
+/** A bid the HyperFX orderbook serves on an order. */
+#[derive(Debug, PartialEq)]
+pub struct OrderbookBid {
+	/** The op's sender: the solver's account, which signed it. */
+	pub solver: Address,
+	/** `keccak256(callData)`, the identifier simplex files the same op under on Hyperbridge. */
+	pub bid: B256,
+	/** The SCALE-encoded op. */
+	pub user_op: Vec<u8>,
+}
+
+impl OrderbookBid {
+	/** The bid a SCALE-encoded op makes, or `None` when the op doesn't decode. */
+	pub fn decode(user_op: Vec<u8>) -> Option<Self> {
+		let op = PackedUserOperation::decode_all(&mut user_op.as_slice()).ok()?;
+		Some(Self { solver: Address::from(op.sender), bid: keccak256(&op.call_data), user_op })
+	}
+
+	/** `filler_bids` id. The orderbook keeps one copy of an op, so the op's hash keys it. */
+	pub fn id(&self, commitment: &B256) -> String {
+		format!("{commitment}-{}-{}", self.solver, keccak256(&self.user_op))
+	}
+}
+
+/**
+ * The bids the orderbook serves on `commitment`, read for an event at `timestamp` (seconds).
+ * The orderbook serves a bid for `serverInfo.bidTtlSecs` from receipt, then deletes it, so it
+ * holds no bid on an older event, and a chain still in its history sends no requests. The read
+ * is best-effort, as the orderbook's prices are: a failure is logged, and the order keeps the
+ * bids Hyperbridge has. An op that doesn't decode is skipped on its own.
+ */
+pub async fn live_orderbook_bids(
+	orderbook: &Orderbook,
+	commitment: &B256,
+	timestamp: u64,
+	now: u64,
+) -> Vec<OrderbookBid> {
+	let ttl = match orderbook.bid_ttl_secs.load(Ordering::Relaxed) {
+		0 => DEFAULT_BID_TTL_SECS,
+		ttl => ttl,
+	};
+	if now.saturating_sub(timestamp) > ttl {
+		return vec![];
+	}
+	let read = orderbook.graphql(ORDERBOOK_BIDS, json!({ "commitment": commitment })).await;
+	let answer = match read.and_then(|data| {
+		data.map(serde_json::from_value::<BidsAnswer>).transpose().map_err(Into::into)
+	}) {
+		Ok(Some(answer)) => answer,
+		Ok(None) => return vec![],
+		Err(err) => {
+			tracing::warn!(%commitment, "could not read the orderbook's bids: {err:#}");
+			return vec![];
+		},
+	};
+	orderbook.bid_ttl_secs.store(answer.server_info.bid_ttl_secs, Ordering::Relaxed);
+	answer
+		.bids
+		.into_iter()
+		.filter_map(|served| {
+			let bid = hex::decode(served.user_op.trim_start_matches("0x"))
+				.ok()
+				.and_then(OrderbookBid::decode);
+			if bid.is_none() {
+				tracing::warn!(%commitment, "skipping an orderbook bid whose op doesn't decode");
+			}
+			bid
+		})
+		.collect()
+}
+
+/**
+ * Stores the orderbook's bids on an order. An op Hyperbridge already has a row for is left to
+ * that row, and [`drop_orderbook_copy`] removes this one when Hyperbridge's lands later.
+ * Reading the same bids again changes nothing.
+ */
+pub async fn record_orderbook_bids(
+	db: &Transaction<'_>,
+	commitment: &B256,
+	bids: &[OrderbookBid],
+) -> anyhow::Result<()> {
+	let order = commitment.to_string();
+	for bid in bids {
+		db.execute(
+			"INSERT INTO app.filler_bids (id, commitment, filler, bid, bid_data)
+			 SELECT $1::text, $2::text, $3::text, $4::text, $5::text
+			 WHERE NOT EXISTS (
+			   SELECT 1 FROM app.filler_bids WHERE commitment = $2::text AND lower(bid_data) = $5::text
+			 )
+			 ON CONFLICT (id) DO NOTHING",
+			&[
+				&bid.id(commitment),
+				&order,
+				&bid.solver.to_string(),
+				&bid.bid.to_string(),
+				&format!("0x{}", hex::encode(&bid.user_op)),
+			],
+		)
+		.await?;
+	}
+	Ok(())
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -165,6 +333,63 @@ mod tests {
 		let pruned = MockRpc::start(Reply::Body(r#"{"result":"0x07"}"#)).await;
 		let rpc = SubstrateRpc::new(&[&pruned.url], reqwest::Client::new());
 		assert_eq!(block_extrinsics(&rpc, &log).await.unwrap(), None);
+	}
+
+	/** A SCALE-encoded `PackedUserOperation` from `sender` calling `call_data`. */
+	fn user_op(sender: Address, call_data: &[u8]) -> Vec<u8> {
+		let mut op = sender.to_vec();
+		op.extend([7u8; 32]); // nonce
+		op.extend(Vec::<u8>::new().encode()); // initCode
+		op.extend(call_data.to_vec().encode());
+		op.extend([1u8; 96]); // accountGasLimits, preVerificationGas, gasFees
+		op.extend(Vec::<u8>::new().encode()); // paymasterAndData
+		op.extend(vec![9u8; 65].encode()); // signature
+		op
+	}
+
+	#[test]
+	fn an_orderbook_op_names_its_sender_and_call_data_hash() {
+		let solver = Address::repeat_byte(0xab);
+		let op = user_op(solver, b"fillOrder");
+		let bid = OrderbookBid::decode(op.clone()).unwrap();
+		assert_eq!(bid.solver, solver);
+		assert_eq!(bid.bid, keccak256(b"fillOrder"));
+		let commitment = B256::repeat_byte(1);
+		assert_eq!(bid.id(&commitment), format!("{commitment}-{solver}-{}", keccak256(&op)));
+		// An op with bytes to spare, or short of them, is no op.
+		assert_eq!(OrderbookBid::decode([op.clone(), vec![0]].concat()), None);
+		assert_eq!(OrderbookBid::decode(op[..op.len() - 1].to_vec()), None);
+	}
+
+	#[tokio::test]
+	async fn orderbook_bids_are_read_while_the_orderbook_can_still_serve_them() {
+		use crate::failover::tests::{MockRpc, Reply};
+		let op = user_op(Address::repeat_byte(0xab), b"fillOrder");
+		let body = format!(
+			r#"{{"data":{{"serverInfo":{{"bidTtlSecs":900}},"bids":[{{"userOp":"0x{}"}},{{"userOp":"0x1234"}}]}}}}"#,
+			hex::encode(&op)
+		);
+		let mock = MockRpc::start(Reply::Body(Box::leak(body.into_boxed_str()))).await;
+		let orderbook = Orderbook::new(Some(mock.url.clone()), reqwest::Client::new());
+		let commitment = B256::repeat_byte(1);
+		let now = 1_800_000_000;
+
+		// Past the default TTL nothing is asked, so the orderbook's own TTL is still unknown.
+		assert_eq!(live_orderbook_bids(&orderbook, &commitment, now - 700, now).await, vec![]);
+		assert_eq!(orderbook.bid_ttl_secs.load(Ordering::Relaxed), 0);
+		// A recent fill reads the bids, skipping the op that doesn't decode, and learns the TTL.
+		let served = vec![OrderbookBid::decode(op).unwrap()];
+		assert_eq!(live_orderbook_bids(&orderbook, &commitment, now - 10, now).await, served);
+		assert_eq!(live_orderbook_bids(&orderbook, &commitment, now - 700, now).await, served);
+		assert_eq!(live_orderbook_bids(&orderbook, &commitment, now - 901, now).await, vec![]);
+
+		// A failed read is no bids rather than an error.
+		mock.set(Reply::Body(r#"{"errors":[{"message":"down"}],"data":null}"#));
+		assert_eq!(live_orderbook_bids(&orderbook, &commitment, now, now).await, vec![]);
+		mock.set(Reply::Status(503));
+		assert_eq!(live_orderbook_bids(&orderbook, &commitment, now, now).await, vec![]);
+		let unset = Orderbook::new(None, reqwest::Client::new());
+		assert_eq!(live_orderbook_bids(&unset, &commitment, now, now).await, vec![]);
 	}
 
 	fn place_bid(pallet: u8, commitment: B256, bid: B256, user_op: &[u8]) -> Vec<u8> {

@@ -2,7 +2,7 @@
 
 use std::{
 	collections::HashMap,
-	sync::Arc,
+	sync::{atomic::AtomicU64, Arc},
 	time::{Duration, Instant},
 };
 
@@ -69,11 +69,16 @@ pub fn is_stable_symbol(symbol: &str) -> bool {
 
 type Answer = Option<(Option<Dec>, Instant)>;
 
-/** The orderbook's rates, cached per symbol. Callers asking for one symbol share one request. */
+/**
+ * The HyperFX orderbook's GraphQL API. Its rates are cached per symbol, and callers asking for
+ * one symbol share one request.
+ */
 pub struct Orderbook {
 	url: Option<reqwest::Url>,
 	http: reqwest::Client,
 	cache: std::sync::Mutex<HashMap<String, Arc<Mutex<Answer>>>>,
+	/** `serverInfo.bidTtlSecs` as the last read of an order's bids reported it; 0 before. */
+	pub(crate) bid_ttl_secs: AtomicU64,
 }
 
 impl Orderbook {
@@ -95,7 +100,36 @@ impl Orderbook {
 				"HYPERFX_ORDERBOOK_URL is not set: tokens other than stables go unpriced"
 			);
 		}
-		Self { url, http, cache: Default::default() }
+		Self { url, http, cache: Default::default(), bid_ttl_secs: AtomicU64::new(0) }
+	}
+
+	/**
+	 * One GraphQL request's `data`, or `None` when `HYPERFX_ORDERBOOK_URL` is unset. No answer,
+	 * an HTTP error status and an answer carrying `errors` are errors.
+	 */
+	pub async fn graphql(&self, query: &str, variables: Value) -> anyhow::Result<Option<Value>> {
+		let Some(url) = &self.url else { return Ok(None) };
+		let mut body: Value = self
+			.http
+			.post(url.clone())
+			.header("accept", "application/json")
+			.timeout(FETCH_TIMEOUT)
+			.json(&json!({ "query": query, "variables": variables }))
+			.send()
+			.await?
+			.error_for_status()?
+			.json()
+			.await?;
+		if let Some(errors) = body.get("errors").and_then(Value::as_array).filter(|e| !e.is_empty())
+		{
+			let messages: Vec<&str> =
+				errors.iter().filter_map(|e| e.get("message").and_then(Value::as_str)).collect();
+			anyhow::bail!("the orderbook answered: {}", messages.join("; "));
+		}
+		match body.get_mut("data").map(Value::take) {
+			Some(data) if !data.is_null() => Ok(Some(data)),
+			_ => anyhow::bail!("the orderbook's answer has no data"),
+		}
 	}
 
 	/** `fetchTokenUsdPrice`: $1 for a stable, else the orderbook's rate, else none. */

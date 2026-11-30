@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use common::{database, text};
 use omniplex::{
 	handlers::intents::{
-		bids::extract_user_op,
+		bids::{drop_orderbook_copy, extract_user_op, record_orderbook_bids, OrderbookBid},
 		calls::{Order, TokenAmount},
 		dust::{record_dust, Dust},
 		orders::{FeeToken, FillKind, FillReceipt, Gateway, Market, TxMeta},
@@ -796,10 +796,77 @@ async fn bid_payload_matches_the_live_indexer() {
 	let bid: B256 = "0xc00aee40ddec7fc8dcfe182b676c930c546e563c5aae2e558138b6dd5192a20e"
 		.parse()
 		.unwrap();
-	let user_op = hex::encode(extract_user_op(&extrinsic, &commitment, &bid).unwrap());
+	let user_op = extract_user_op(&extrinsic, &commitment, &bid).unwrap();
+	// The same op from the orderbook names the filler's account and the bid's identifier.
+	let decoded = OrderbookBid::decode(user_op.clone()).unwrap();
+	assert_eq!(decoded.solver, FILLER.parse::<Address>().unwrap());
+	assert_eq!(decoded.bid, bid);
+	let user_op = hex::encode(user_op);
 	assert_eq!(user_op.len(), 6612);
 	assert!(user_op.starts_with("ce319986ca4d5d0893751a628d0db3dc8fc91d621c1945e2739b22af62eb0bf9"));
 	assert!(user_op.ends_with("dc0c3381bc50420375b382c6054eb85559c19f8fb57ac774c2577150d47bed1b"));
+}
+
+/** A SCALE-encoded `PackedUserOperation` from `sender` calling `call_data`. */
+fn scale_user_op(sender: Address, call_data: &[u8]) -> Vec<u8> {
+	use codec::Encode;
+	let mut op = sender.to_vec();
+	op.extend([7u8; 32]); // nonce
+	op.extend(Vec::<u8>::new().encode()); // initCode
+	op.extend(call_data.to_vec().encode());
+	op.extend([1u8; 96]); // accountGasLimits, preVerificationGas, gasFees
+	op.extend(Vec::<u8>::new().encode()); // paymasterAndData
+	op.extend(vec![9u8; 65].encode()); // signature
+	op
+}
+
+#[tokio::test]
+async fn orderbook_bids_are_stored_once_per_op_and_give_way_to_hyperbridge() {
+	let Some(mut client) = database().await else { return };
+	let db = client.transaction().await.unwrap();
+	let commitment = B256::repeat_byte(0x5a);
+	let solver: Address = FILLER.parse().unwrap();
+	let a = OrderbookBid::decode(scale_user_op(solver, b"first price")).unwrap();
+	let b = OrderbookBid::decode(scale_user_op(solver, b"second price")).unwrap();
+	let rows = format!(
+		"SELECT string_agg(concat_ws(' ', id, filler, bid, coalesce(block_number::text, '-'),
+		   coalesce(extrinsic_hash, '-'), bid_data), ',' ORDER BY id)
+		 FROM app.filler_bids WHERE commitment = '{commitment}'"
+	);
+	let row = |bid: &OrderbookBid| {
+		format!("{} {solver} {} - - 0x{}", bid.id(&commitment), bid.bid, hex::encode(&bid.user_op))
+	};
+	let mut expected = [row(&a), row(&b)];
+	expected.sort();
+
+	record_orderbook_bids(&db, &commitment, &[a, b]).await.unwrap();
+	assert_eq!(one(&db, &rows).await, Some(expected.join(",")));
+	// The next fill reads the same bids again.
+	let a = OrderbookBid::decode(scale_user_op(solver, b"first price")).unwrap();
+	let b = OrderbookBid::decode(scale_user_op(solver, b"second price")).unwrap();
+	record_orderbook_bids(&db, &commitment, &[a, b]).await.unwrap();
+	assert_eq!(one(&db, &rows).await, Some(expected.join(",")));
+
+	// Hyperbridge's BidPlaced for the first op lands: its row replaces the orderbook's copy.
+	let a = OrderbookBid::decode(scale_user_op(solver, b"first price")).unwrap();
+	let b = OrderbookBid::decode(scale_user_op(solver, b"second price")).unwrap();
+	let placed = format!("0x{}", hex::encode_upper(&a.user_op));
+	db.execute(
+		"INSERT INTO app.filler_bids (id, commitment, filler, bid, bid_data, extrinsic_hash, block_number)
+		 VALUES ('hyperbridge', $1, 'ss58', $2, $3, '0xext', 9)",
+		&[&commitment.to_string(), &a.bid.to_string(), &placed],
+	)
+	.await
+	.unwrap();
+	drop_orderbook_copy(&db, &commitment, &placed).await.unwrap();
+	let ids = format!(
+		"SELECT string_agg(id, ',' ORDER BY id) FROM app.filler_bids WHERE commitment = '{commitment}'"
+	);
+	let remaining = format!("{},hyperbridge", b.id(&commitment));
+	assert_eq!(one(&db, &ids).await, Some(remaining.clone()));
+	// And an op Hyperbridge has isn't stored from the orderbook again.
+	record_orderbook_bids(&db, &commitment, &[a, b]).await.unwrap();
+	assert_eq!(one(&db, &ids).await, Some(remaining));
 }
 
 /** A token's metadata read fails with a transport error, which should retry. */

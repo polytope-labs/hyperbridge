@@ -259,7 +259,8 @@ async fn a_subquery_copy_becomes_the_indexers_database() {
 	assert_eq!(
 		migrations.as_deref(),
 		Some(
-			"0000_indexer,0001_app_schema,0002_deferred_fill_points,0003_explorer,0004_governance"
+			"0000_indexer,0001_app_schema,0002_deferred_fill_points,0003_explorer,0004_governance,\
+			 0005_orderbook_bids"
 		)
 	);
 	// SubQuery's own tables went with its schema, and every table is keyed by `id` again.

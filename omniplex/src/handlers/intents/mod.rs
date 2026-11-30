@@ -376,6 +376,15 @@ async fn fill(
 	let scope = Scope::new(ctx);
 	let gateway = scope.gateway();
 	let receipt = fill_receipt(ctx, &commitment, filler, &outputs).await?;
+	// The bids the order was filled from: a solver without BRIDGE posts them to the orderbook
+	// alone. They are read now, while the orderbook still serves them.
+	let now = std::time::SystemTime::now()
+		.duration_since(std::time::UNIX_EPOCH)
+		.map_or(0, |elapsed| elapsed.as_secs());
+	let orderbook_bids =
+		bids::live_orderbook_bids(&ctx.indexer.orderbook, &commitment, scope.tx.timestamp, now)
+			.await;
+	bids::record_orderbook_bids(ctx.db, &commitment, &orderbook_bids).await?;
 	let commitment = commitment.to_string();
 	let filler = filler.to_string();
 	gateway
@@ -594,6 +603,9 @@ impl EventHandler for BidPlaced {
 				],
 			)
 			.await?;
+		if let Some(bid_data) = &source.bid_data {
+			bids::drop_orderbook_copy(ctx.db, &event.commitment, bid_data).await?;
+		}
 		Ok(())
 	}
 }

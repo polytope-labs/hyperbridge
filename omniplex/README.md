@@ -25,6 +25,22 @@ with its profile:
 docker compose -f omniplex/docker-compose.yml --profile testnet up -d
 ```
 
+## Monitoring
+
+Each process serves Prometheus `/metrics` and `/health` on `INDEXER_METRICS_LISTEN`
+(`0.0.0.0:8080` by default, `off` to disable). Processes that share a host need an address
+each; in Docker each container has its own. The image exposes 8080. `/health` fails only when a
+chain's synced block stays put for `INDEXER_STALL_AFTER` seconds (900) while its tip moves past
+it, or when no RPC answers for the tip that long, so a quiet chain stays healthy.
+
+How far a chain is indexed: `omniplex_last_synced_block`, the `_metadatas` node's
+`lastProcessedHeight`, or `last_synced_block` in the chain's
+`rindexer_internal.omniplex_chain__<chain>_all_events`. `indexer.cursors` follows the same block
+within 15 s.
+
+`INDEXER_LOG_FORMAT=json` writes one JSON object a line. Text lines are coloured only on a
+terminal without `NO_COLOR`. `RINDEXER_LOG`, else `RUST_LOG`, sets the levels.
+
 ## Block explorer
 
 An explorer config (`config/explorer-testnet.toml` or `config/explorer-mainnet.toml`) indexes
@@ -81,6 +97,7 @@ API until omniplex is shown to produce the same data.
 
    A Substrate chain needs `<CHAIN>_SUBSTRATE` set. On testnet, add
    `--new-chains polkadex-testnet`, because SubQuery's testnet indexer doesn't index that chain.
+   A chain in `--new-chains` needs no variables.
 3. Check parity between A and B, as described below.
 4. Start one omniplex process per chain on A, with no stop heights. Each chain continues from
    where its parity run stopped.

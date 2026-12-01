@@ -14,7 +14,9 @@ reads an order's bids from the orderbook when it indexes the order's fill.
   `EventContext.orderbook_bids`. A block's replay reuses them.
 - One GraphQL request to the endpoint under `HYPERFX_ORDERBOOK_URL` covers up to 10 orders,
   each under its own alias (`c0: bids(commitment: $c0) { leg userOp }`), with
-  `serverInfo { bidTtlSecs }`. Up to 4 requests run at once, and the whole read has 3 s.
+  `serverInfo { bidTtlSecs }`. At most 4 requests are in flight at once across the whole read,
+  the per-order ones below included, so a read holds at most 4 answers. The whole read has 3 s,
+  and bids read before then are kept.
 - The orderbook serves a bid for `bidTtlSecs` after receiving it (600 s on mainnet and testnet),
   then deletes it. A fill doesn't remove its bids. A fill older than the TTL isn't asked about,
   so a chain still in its history sends no requests, and orders indexed from history get no
@@ -31,13 +33,15 @@ read, and an order the read misses keeps the bids Hyperbridge has.
 - The answer is parsed straight into typed values (`services::lenient`), not a JSON tree, so
   memory stays near the answer's size. An order whose value isn't a list, or an entry that isn't
   a bid with a `leg` and a `userOp` that SCALE-decodes, is skipped on its own and logged once per
-  order. An answer carrying `errors` still gives its `data`; the first three messages are logged,
-  cut to 200 characters.
-- An answer over 8 MiB is read again in halves, down to one order. Only an order whose own bids
-  pass the cap gets none.
+  order. An answer carrying `errors` still gives its `data`; the first three messages are kept
+  and logged, cut to 200 characters, and the rest are only counted.
+- An answer over 8 MiB is read again one order to a request. Only an order whose own bids pass
+  the cap gets none.
 - An answer that doesn't parse at all is logged, and its orders get no orderbook bids.
-- Only a read that gets no answer (a failed connection, an HTTP error status, or the 3 s running
-  out) pauses reads, for 10 s and for every chain, since the orderbook client is shared.
+- Reads pause for 10 s, for every chain since the orderbook client is shared, only when a
+  request can't reach the orderbook (a failed connection or an HTTP error status), or when the
+  3 s run out before any answer arrived. Running out of time after an answer only logs how many
+  orders went unread.
 - An order keeps its first 64 bids, which the orderbook serves leg by leg and best first, and at
   most 8 of them from one solver on one leg, so one solver's bids can't hide the others'.
 

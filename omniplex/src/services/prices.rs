@@ -12,7 +12,10 @@ use alloy::{
 	sol,
 };
 use anyhow::Context;
-use serde::{de::DeserializeOwned, Deserialize};
+use serde::{
+	de::{DeserializeOwned, IgnoredAny, MapAccess, SeqAccess, Visitor},
+	Deserialize, Deserializer,
+};
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
 use tokio_postgres::Transaction;
@@ -99,35 +102,126 @@ impl std::error::Error for GraphqlFailure {}
 pub struct GraphqlAnswer<T> {
 	pub data: Option<T>,
 	#[serde(default)]
-	pub errors: Option<Vec<Object<GraphqlError>>>,
+	pub errors: GraphqlErrors,
+}
+
+/** How many of an answer's error messages are kept for the log. The rest are only counted. */
+const LOGGED_ERRORS: usize = 3;
+/** How much of a kept error message is logged. */
+const LOGGED_ERROR_CHARS: usize = 200;
+
+/**
+ * An answer's `errors`: the first [`LOGGED_ERRORS`] messages, cut for a log line, and how many
+ * errors there were. The rest are counted without being held, so a long list costs no memory.
+ * Null is no errors, and any other value that isn't a list counts as one error with no message.
+ */
+#[derive(Debug, Default)]
+pub struct GraphqlErrors {
+	/** The kept messages, `None` for an error without a text message. */
+	pub messages: Vec<Option<String>>,
+	pub count: usize,
 }
 
 #[derive(Debug, Default, Deserialize)]
-pub struct GraphqlError {
+struct GraphqlError {
 	#[serde(default)]
-	pub message: Scalar,
+	message: Scalar,
+}
+
+impl GraphqlErrors {
+	fn one_without_message() -> Self {
+		Self { messages: vec![None], count: 1 }
+	}
+}
+
+impl<'de> Deserialize<'de> for GraphqlErrors {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		struct ErrorsVisitor;
+
+		impl<'de> Visitor<'de> for ErrorsVisitor {
+			type Value = GraphqlErrors;
+
+			fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+				f.write_str("any JSON value")
+			}
+
+			fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<GraphqlErrors, A::Error> {
+				let mut errors = GraphqlErrors::default();
+				while errors.count < LOGGED_ERRORS {
+					let Some(error) = seq.next_element::<Object<GraphqlError>>()? else {
+						return Ok(errors);
+					};
+					let message = error.0.and_then(|error| error.message.text());
+					errors
+						.messages
+						.push(message.map(|text| text.chars().take(LOGGED_ERROR_CHARS).collect()));
+					errors.count += 1;
+				}
+				while seq.next_element::<IgnoredAny>()?.is_some() {
+					errors.count += 1;
+				}
+				Ok(errors)
+			}
+
+			fn visit_some<D: Deserializer<'de>>(self, inner: D) -> Result<GraphqlErrors, D::Error> {
+				GraphqlErrors::deserialize(inner)
+			}
+
+			fn visit_none<E>(self) -> Result<GraphqlErrors, E> {
+				Ok(GraphqlErrors::default())
+			}
+
+			fn visit_unit<E>(self) -> Result<GraphqlErrors, E> {
+				Ok(GraphqlErrors::default())
+			}
+
+			fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<GraphqlErrors, A::Error> {
+				while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+				Ok(GraphqlErrors::one_without_message())
+			}
+
+			fn visit_str<E>(self, _: &str) -> Result<GraphqlErrors, E> {
+				Ok(GraphqlErrors::one_without_message())
+			}
+
+			fn visit_u64<E>(self, _: u64) -> Result<GraphqlErrors, E> {
+				Ok(GraphqlErrors::one_without_message())
+			}
+
+			fn visit_i64<E>(self, _: i64) -> Result<GraphqlErrors, E> {
+				Ok(GraphqlErrors::one_without_message())
+			}
+
+			fn visit_f64<E>(self, _: f64) -> Result<GraphqlErrors, E> {
+				Ok(GraphqlErrors::one_without_message())
+			}
+
+			fn visit_bool<E>(self, _: bool) -> Result<GraphqlErrors, E> {
+				Ok(GraphqlErrors::one_without_message())
+			}
+		}
+
+		deserializer.deserialize_any(ErrorsVisitor)
+	}
 }
 
 impl<T> GraphqlAnswer<T> {
 	/**
-	 * The answer's error messages for a log line: the first three, each cut to 200 characters.
+	 * The answer's error messages for a log line: the kept ones, then how many more there were.
 	 * Log it with `{:?}`, so a message can't break the line.
 	 */
 	pub fn error_summary(&self) -> Option<String> {
-		let errors = self.errors.as_deref().filter(|errors| !errors.is_empty())?;
+		let errors = &self.errors;
+		if errors.count == 0 {
+			return None;
+		}
 		let mut messages: Vec<String> = errors
+			.messages
 			.iter()
-			.take(3)
-			.map(|error| {
-				let message = error.0.as_ref().and_then(|error| match &error.message {
-					Scalar::Text(text) => Some(text.chars().take(200).collect()),
-					_ => None,
-				});
-				message.unwrap_or_else(|| "(no message)".into())
-			})
+			.map(|message| message.clone().unwrap_or_else(|| "(no message)".into()))
 			.collect();
-		if errors.len() > 3 {
-			messages.push(format!("and {} more", errors.len() - 3));
+		if errors.count > errors.messages.len() {
+			messages.push(format!("and {} more", errors.count - errors.messages.len()));
 		}
 		Some(messages.join("; "))
 	}
@@ -552,8 +646,26 @@ mod tests {
 		.unwrap();
 		let summary = answer.error_summary().unwrap();
 		assert_eq!(summary, format!("{}; (no message); (no message); and 2 more", "x".repeat(200)));
-		let none: GraphqlAnswer<IgnoredData> = serde_json::from_str(r#"{"errors":[]}"#).unwrap();
-		assert_eq!(none.error_summary(), None);
+		let summary = |json: &str| {
+			serde_json::from_str::<GraphqlAnswer<IgnoredData>>(json)
+				.unwrap()
+				.error_summary()
+		};
+		assert_eq!(summary(r#"{"errors":[]}"#), None);
+		assert_eq!(summary(r#"{"errors":null}"#), None);
+		assert_eq!(summary(r#"{"data":{}}"#), None);
+		assert_eq!(summary(r#"{"errors":"down"}"#).as_deref(), Some("(no message)"));
+	}
+
+	/** Past the logged few, errors are counted, not kept, however many an answer carries. */
+	#[test]
+	fn a_long_error_list_keeps_only_what_is_logged() {
+		let errors = vec![r#"{"message":"m"}"#; 100_000].join(",");
+		let answer: GraphqlAnswer<IgnoredData> =
+			serde_json::from_str(&format!(r#"{{"errors":[{errors}]}}"#)).unwrap();
+		assert_eq!(answer.errors.messages.len(), LOGGED_ERRORS);
+		assert_eq!(answer.errors.count, 100_000);
+		assert_eq!(answer.error_summary().as_deref(), Some("m; m; m; and 99997 more"));
 	}
 
 	#[derive(Debug, Deserialize)]

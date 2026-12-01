@@ -9,6 +9,10 @@ struct Cli {
 	/** Chain config, e.g. config/mainnet.toml. Every command but `explorer-api` needs one. */
 	#[arg(long, env = "INDEXER_CONFIG")]
 	config: Option<PathBuf>,
+	/// How log lines are written: `text`, coloured only on a terminal without `NO_COLOR`, or
+	/// `json`, one object a line.
+	#[arg(long, env = "INDEXER_LOG_FORMAT", value_enum, default_value = "text")]
+	log_format: omniplex::logging::LogFormat,
 	/** Where the generated rindexer manifest is written, in a folder per set of chains. */
 	#[arg(long, env = "INDEXER_RUN_DIR", default_value = "/tmp/omniplex")]
 	run_dir: PathBuf,
@@ -53,8 +57,8 @@ async fn main() -> anyhow::Result<()> {
 	rustls::crypto::ring::default_provider()
 		.install_default()
 		.map_err(|_| anyhow::anyhow!("a rustls crypto provider was already installed"))?;
-	rindexer::setup_info_logger();
 	let cli = Cli::parse();
+	omniplex::logging::init(cli.log_format);
 	let config = || cli.config.as_deref().context("--config or INDEXER_CONFIG is required");
 	match cli.command {
 		None => {

@@ -5,6 +5,7 @@ pub mod errors;
 pub mod explorer_api;
 pub mod failover;
 pub mod handlers;
+pub mod logging;
 pub mod manifest;
 pub mod metadata;
 pub mod metrics;

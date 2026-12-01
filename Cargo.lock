@@ -15933,6 +15933,7 @@ dependencies = [
  "parity-scale-codec",
  "postgres-types 0.2.14",
  "prometheus 0.14.0",
+ "regex",
  "reqwest 0.12.28",
  "rindexer",
  "rust_decimal",
@@ -15946,6 +15947,7 @@ dependencies = [
  "tower-http 0.6.8",
  "tower-service",
  "tracing",
+ "tracing-subscriber 0.3.19",
 ]
 
 [[package]]

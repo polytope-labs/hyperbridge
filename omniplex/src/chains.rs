@@ -11,7 +11,7 @@ use alloy::{
 };
 
 use crate::{
-	config::{env_key, env_urls, ChainConfig, ChainKind},
+	config::{ChainConfig, ChainKind},
 	errors::is_failed_execution,
 	failover::FailoverTransport,
 	metrics::RpcLabels,
@@ -50,7 +50,7 @@ impl Chain {
 		let provider = reader(&rpc_urls, RpcLabels::new(name, &rpc_urls))?;
 		let substrate = match config.kind {
 			ChainKind::Substrate => {
-				let urls = env_urls(&format!("{}_SUBSTRATE", env_key(name)))?;
+				let urls = config.substrate_urls(name)?;
 				Some(
 					SubstrateRpc::new(&urls, http.clone()).with_labels(RpcLabels::new(name, &urls)),
 				)

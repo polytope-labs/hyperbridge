@@ -31,7 +31,7 @@ use rindexer::{
 
 use crate::{
 	chains::Chain,
-	config::{env_key, env_urls, ChainHandlers, ChainKind, Config},
+	config::{env_key, ChainHandlers, ChainKind, Config},
 	substrate::SubstrateRpc,
 };
 
@@ -292,7 +292,9 @@ pub async fn run(
  * Turns the copy of SubQuery's database at `DATABASE_URL` into this indexer's, so each chain
  * continues after the last block SubQuery indexed. `new_chains` are the chains SubQuery never
  * indexed, which start at their start block, as governance entries do. A Substrate chain's
- * node, at `<CHAIN>_SUBSTRATE`, gives the name SubQuery's metadata knows it by.
+ * node, at `<CHAIN>_SUBSTRATE`, gives the name SubQuery's metadata knows it by. A new chain
+ * needs no node: without one, the import checks instead that SubQuery has no height it can't
+ * place.
  */
 pub async fn import_subquery(config_path: &Path, new_chains: &[String]) -> anyhow::Result<()> {
 	let config = Config::load(config_path)?;
@@ -305,7 +307,17 @@ pub async fn import_subquery(config_path: &Path, new_chains: &[String]) -> anyho
 	for (network, chain) in indexed {
 		let node = match chain.kind {
 			ChainKind::Substrate => {
-				let urls = env_urls(&format!("{}_SUBSTRATE", env_key(network)))?;
+				let key = format!("{}_SUBSTRATE", env_key(network));
+				if new_chains.contains(network) && std::env::var_os(&key).is_none() {
+					tracing::info!(%network, "{key} is not set, so the new chain goes unnamed");
+					continue;
+				}
+				let urls = chain.substrate_urls(network).map_err(|e| {
+					anyhow!(
+						"{e}. Its node names the chain in SubQuery's metadata; if SubQuery never \
+						 indexed {network}, pass --new-chains {network}"
+					)
+				})?;
 				Some(SubstrateRpc::new(&urls, http.clone()))
 			},
 			ChainKind::Evm => None,

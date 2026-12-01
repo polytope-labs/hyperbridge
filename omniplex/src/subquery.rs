@@ -6,7 +6,7 @@
 
 use std::{collections::BTreeMap, time::Duration};
 
-use anyhow::{anyhow, bail, Context};
+use anyhow::{bail, Context};
 use serde_json::Value;
 use tokio_postgres::{Client, IsolationLevel, Transaction};
 
@@ -329,8 +329,24 @@ fn chain_cursors(
 		.iter()
 		.filter(|(_, chain)| chain.handlers == ChainHandlers::Indexer);
 	for (network, _) in indexed {
-		let name = names.get(network).ok_or_else(|| anyhow!("no SubQuery name for {network}"))?;
-		match (heights.get(name), new_chains.contains(network)) {
+		let new = new_chains.contains(network);
+		let Some(name) = names.get(network) else {
+			// A new chain whose node wasn't given: SubQuery may still know it under a name of its
+			// own, which only a height no other chain claims could be.
+			let unclaimed: Vec<&String> = heights
+				.keys()
+				.filter(|name| !names.values().any(|known| known == *name))
+				.collect();
+			match (new, unclaimed.is_empty()) {
+				(true, true) => continue,
+				(true, false) => bail!(
+					"SubQuery has heights for {unclaimed:?}, which may be {network}'s. Set its \
+					 node's URL so the import can tell"
+				),
+				(false, _) => bail!("no SubQuery name for {network}"),
+			}
+		};
+		match (heights.get(name), new) {
 			(Some(height), false) => {
 				cursors.insert(network.clone(), *height);
 			},
@@ -460,4 +476,46 @@ async fn copy_table(tx: &Transaction<'_>, table: &str) -> anyhow::Result<u64> {
 
 async fn flag(tx: &Transaction<'_>, sql: &str) -> anyhow::Result<bool> {
 	Ok(tx.query_one(sql, &[]).await?.get(0))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn testnet() -> Config {
+		let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+		let mut config = Config::load(&root.join("config/testnet.toml")).unwrap();
+		config.chains.retain(|network, _| {
+			["hyperbridge-gargantua", "polkadex-testnet", "bsc-chapel"].contains(&network.as_str())
+		});
+		config
+	}
+
+	fn map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+		pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+	}
+
+	/** A new chain whose node isn't given has no name, which is fine while every height
+	 * SubQuery has belongs to another chain. */
+	#[test]
+	fn a_new_chain_needs_no_node_when_every_height_is_placed() {
+		let config = testnet();
+		let names =
+			map(&[("hyperbridge-gargantua", "Hyperbridge (Gargantua)"), ("bsc-chapel", "97")]);
+		let new = vec!["polkadex-testnet".to_string()];
+		let heights =
+			BTreeMap::from([("Hyperbridge (Gargantua)".to_string(), 10), ("97".to_string(), 20)]);
+		let cursors = chain_cursors(&config, &names, &new, &heights).unwrap();
+		let expected = [("bsc-chapel".to_string(), 20), ("hyperbridge-gargantua".to_string(), 10)];
+		assert_eq!(cursors, BTreeMap::from(expected));
+
+		// A height no chain claims could be the new chain's, under the name only its node knows.
+		let unplaced = BTreeMap::from([
+			("Hyperbridge (Gargantua)".to_string(), 10),
+			("97".to_string(), 20),
+			("Polkadex".to_string(), 30),
+		]);
+		let err = chain_cursors(&config, &names, &new, &unplaced).unwrap_err();
+		assert!(err.to_string().contains("\"Polkadex\""), "{err:#}");
+	}
 }

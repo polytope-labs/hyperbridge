@@ -49,6 +49,18 @@ const TIP_RETRY_DELAY: Duration = Duration::from_millis(250);
  */
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(90);
 
+/**
+ * Wordings of an RPC whose head hasn't reached a range's last block: geth's, Nitro's and
+ * reth's `-32602` answer when `toBlock` is past their head, and substrate-eth-rpc's. The range
+ * is fine, so it is asked again once the node catches up, never shrunk. A load balancer whose
+ * backends trail each other answers this for a window ending at a head another backend gave.
+ */
+const BEHIND_RANGE: &[&str] = &["extends beyond current head", "is beyond finalized head"];
+
+/** How many of a range's retries for a node that hasn't reached it are logged at debug: a
+ * node a block or two behind catches up within these. */
+const QUIET_BEHIND_RETRIES: u32 = 2;
+
 /** Wordings of an RPC that limits the blocks one `eth_getLogs` may span. */
 const RANGE_LIMITS: &[&str] = &[
 	"this block range should work",
@@ -81,6 +93,8 @@ pub struct AllTopicsProvider {
 	 * check. */
 	tip_seen: AtomicU64,
 	labels: RpcLabels,
+	/** Whether the hint to configure the chain's `max_block_range` was logged. */
+	range_limit_hinted: std::sync::atomic::AtomicBool,
 }
 
 impl AllTopicsProvider {
@@ -99,6 +113,7 @@ impl AllTopicsProvider {
 			reorg_safe_distance,
 			tip_seen: AtomicU64::new(0),
 			labels: Default::default(),
+			range_limit_hinted: Default::default(),
 		}
 	}
 
@@ -107,6 +122,24 @@ impl AllTopicsProvider {
 	pub fn with_labels(mut self, labels: RpcLabels) -> Self {
 		self.labels = labels;
 		self
+	}
+
+	/**
+	 * Says once that an RPC limits the blocks one `eth_getLogs` may span. rindexer finds the
+	 * limit by failing and forgets it after each live window; `max_block_range` in the chain's
+	 * config keeps every request within it.
+	 */
+	fn hint_range_limit(&self, from: u64, to: u64, err: &ProviderError) {
+		if !self.range_limit_hinted.swap(true, Ordering::Relaxed) {
+			let chain = self.labels.chain();
+			let blocks = to - from + 1;
+			tracing::warn!(
+				chain,
+				blocks,
+				"an RPC refuses eth_getLogs over {blocks} blocks; set max_block_range for \
+				 {chain} in the config to the RPC's limit, so requests stay within it: {err}"
+			);
+		}
 	}
 
 	/** Counts a request sent again to every client, after each failed it. */
@@ -196,12 +229,18 @@ impl AllTopicsProvider {
 			match self.request_logs(addresses, from, to, short, tip).await {
 				Ok(found) => logs.extend(found),
 				Err(err) if short && from < to && limits_the_range(&err) => {
+					self.hint_range_limit(from, to, &err);
 					self.retry_all("eth_getLogs");
 					let middle = from + (to - from) / 2;
 					ranges.push((middle + 1, to));
 					ranges.push((from, middle));
 				},
-				Err(err) => return Err(err),
+				Err(err) => {
+					if limits_the_range(&err) {
+						self.hint_range_limit(from, to, &err);
+					}
+					return Err(err);
+				},
 			}
 		}
 		Ok(logs)
@@ -209,7 +248,9 @@ impl AllTopicsProvider {
 
 	/**
 	 * One request's logs. On a short range, errors are retried here instead of returned, after
-	 * 1 s, doubling up to 16 s, except a range limit that halving can still meet.
+	 * 1 s, doubling up to 16 s, except a range limit that halving can still meet. An RPC that
+	 * hasn't reached the range's last block is waited for the same way on any range: handed
+	 * back, rindexer would shrink a range that was never too long.
 	 */
 	async fn request_logs(
 		&self,
@@ -225,7 +266,7 @@ impl AllTopicsProvider {
 			.from_block(from)
 			.to_block(to);
 		let tip = tip.filter(|tip| tip.header.number == to);
-		let (mut errors, mut tip_checks) = (0u32, 0u32);
+		let (mut errors, mut tip_checks, mut behind) = (0u32, 0u32, 0u32);
 		loop {
 			let answer = self
 				.first_answer("eth_getLogs", |client| {
@@ -270,6 +311,21 @@ impl AllTopicsProvider {
 					}
 					self.retry_current("eth_getLogs");
 					tokio::time::sleep(TIP_RETRY_DELAY * tip_checks).await;
+				},
+				Err(err) if is_behind_range(&err) => {
+					self.retry_all("eth_getLogs");
+					behind += 1;
+					let delay = retry_delay(behind);
+					if behind <= QUIET_BEHIND_RETRIES {
+						tracing::debug!(
+							from,
+							to,
+							"the RPC hasn't reached block {to}, asking again in {delay:?}: {err}"
+						);
+					} else {
+						tracing::warn!(from, to, "the RPC still hasn't reached block {to}, asking again in {delay:?}: {err}");
+					}
+					tokio::time::sleep(delay).await;
 				},
 				Err(err) if short && !(from < to && limits_the_range(&err)) => {
 					self.retry_all("eth_getLogs");
@@ -400,6 +456,18 @@ fn is_short(from: u64, to: u64, reorg_safe_distance: u64) -> bool {
 
 /** Whether an `eth_getLogs` error says the request spans too many blocks. */
 fn limits_the_range(err: &ProviderError) -> bool {
+	let text = error_text(err);
+	RANGE_LIMITS.iter().any(|limit| text.contains(limit))
+}
+
+/** Whether an `eth_getLogs` error says the RPC hasn't reached the range's last block. */
+fn is_behind_range(err: &ProviderError) -> bool {
+	let text = error_text(err);
+	BEHIND_RANGE.iter().any(|behind| text.contains(behind))
+}
+
+/** An RPC error's message and data, lowercased. */
+fn error_text(err: &ProviderError) -> String {
 	let text = match err {
 		ProviderError::RequestFailed(err) => match err.as_error_resp() {
 			Some(answer) => {
@@ -410,8 +478,7 @@ fn limits_the_range(err: &ProviderError) -> bool {
 		},
 		other => other.to_string(),
 	};
-	let text = text.to_lowercase();
-	RANGE_LIMITS.iter().any(|limit| text.contains(limit))
+	text.to_lowercase()
 }
 
 /**
@@ -678,6 +745,38 @@ mod tests {
 		assert!(logs.unwrap().is_empty());
 		// A history range goes back to rindexer, which shrinks it itself.
 		assert!(provider.range_logs(&address, 0, 5_000, false, None).await.is_err());
+	}
+
+	/**
+	 * An RPC behind a range's last block, as a load balancer's trailing backend answers, is
+	 * asked again until it has caught up, on a range of any length. rindexer would shrink it.
+	 */
+	#[tokio::test]
+	async fn a_range_past_the_rpcs_head_waits_for_it() {
+		for (code, message) in [
+			(-32602, "block range extends beyond current head block"),
+			(-32000, "toBlock 0x1388 is beyond finalized head 0x1380"),
+		] {
+			let rpc = MockRpc::start(Reply::Result("0x1")).await;
+			let provider = AllTopicsProvider::new(vec![client(&rpc.url).await], vec![], 0);
+			rpc.set(Reply::Error(code, message));
+			let address = [Address::repeat_byte(0x11)];
+			assert!(!is_short(0, 5_000, 0));
+			let fetch = provider.range_logs(&address, 0, 5_000, false, None);
+			let catch_up = async {
+				tokio::time::sleep(Duration::from_millis(1_500)).await;
+				rpc.set(Reply::Body(r#"{"result":[]}"#));
+			};
+			let (logs, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+				tokio::join!(fetch, catch_up)
+			})
+			.await
+			.expect("asked again once the node caught up");
+			assert!(logs.unwrap().is_empty(), "{message}");
+		}
+		// It is not a range limit, so it isn't halved.
+		let behind = ProviderError::CustomError("block range extends beyond current head".into());
+		assert!(!limits_the_range(&behind) && is_behind_range(&behind));
 	}
 
 	/** A tip block whose bloom holds `address` and `topic`. */

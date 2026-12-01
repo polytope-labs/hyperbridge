@@ -143,6 +143,11 @@ impl RpcLabels {
 		Self { chain: chain.into(), hosts: Arc::new(hosts) }
 	}
 
+	/** The chain the labels are for. */
+	pub fn chain(&self) -> &str {
+		&self.chain
+	}
+
 	fn values<'a>(&'a self, rpc: usize, method: &'a str) -> [&'a str; 3] {
 		[&self.chain, self.hosts.get(rpc).map_or("unknown", String::as_str), method]
 	}

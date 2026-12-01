@@ -454,7 +454,8 @@ pub async fn process_batch(
 			};
 			match run.apply().await {
 				Ok((last, applied, handled)) => {
-					if let Some((block_number, log_index)) = last.filter(|_| last != cursor) {
+					let moved = last.filter(|_| last != cursor);
+					if let Some((block_number, log_index)) = moved {
 						tx.execute(
 							"INSERT INTO indexer.cursors (network, block_number, log_index) VALUES ($1, $2, $3)
 							 ON CONFLICT (network) DO UPDATE SET block_number = $2, log_index = $3",
@@ -464,6 +465,9 @@ pub async fn process_batch(
 					}
 					tx.commit().await?;
 					crate::metrics::events_processed(network, handled);
+					if let Some((block_number, _)) = moved {
+						crate::metrics::block_committed(network, block_number);
+					}
 					applied_to = applied;
 					break;
 				},
@@ -643,6 +647,7 @@ pub fn spawn_upkeep(
 	routes: &HashMap<String, Arc<ChainRoutes>>,
 	health: Arc<Health>,
 ) {
+	health.start();
 	for (network, chain_routes) in routes {
 		let (indexer, network, chain_routes, health) =
 			(indexer.clone(), network.clone(), chain_routes.clone(), health.clone());
@@ -651,7 +656,8 @@ pub fn spawn_upkeep(
 			let mut metadata = Metadata::default();
 			loop {
 				interval.tick().await;
-				upkeep(&indexer, &network, &chain_routes, &health, &mut metadata).await;
+				upkeep(&indexer, &network, &chain_routes, &health, &mut metadata, Batch::Skip)
+					.await;
 			}
 		});
 	}
@@ -667,8 +673,18 @@ pub async fn finish_upkeep(
 	health: &Health,
 ) {
 	for (network, chain_routes) in routes {
-		upkeep(indexer, network, chain_routes, health, &mut Metadata::default()).await;
+		let metadata = &mut Metadata::default();
+		upkeep(indexer, network, chain_routes, health, metadata, Batch::Wait).await;
 	}
+}
+
+/** What the catch-up does when a batch is writing the chain. */
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Batch {
+	/** Leaves the chain to the batch, which moves the cursor and runs the hooks itself. */
+	Skip,
+	/** Waits for it, as the last upkeep of a run that stops does. */
+	Wait,
 }
 
 /** What a chain's upkeep has written to its metadata so far. */
@@ -680,20 +696,20 @@ struct Metadata {
 	described: bool,
 }
 
-/** Catches the chain's hooks and cursor up with the synced block, and records its progress. */
+/**
+ * Reports the chain's progress to the health check, catches its hooks and cursor up with the
+ * synced block, and records its progress in its metadata. The report comes first and waits on
+ * nothing a batch holds, so a long batch can't stop the health check from reading the tip.
+ */
 async fn upkeep(
 	indexer: &Indexer,
 	network: &str,
 	routes: &ChainRoutes,
 	health: &Health,
 	metadata: &mut Metadata,
+	batch: Batch,
 ) {
 	let keeps_metadata = !indexer.config.explorer;
-	if keeps_metadata {
-		if let Err(err) = catch_up(indexer, network, routes).await {
-			tracing::warn!(%network, "catching the cursor up to the synced block failed: {err:#}");
-		}
-	}
 	let Ok(chain) = indexer.chain(network) else { return };
 	let head = match chain.provider.get_block_number().await {
 		Ok(head) => Some(head),
@@ -712,6 +728,11 @@ async fn upkeep(
 	health.observe(network, synced, head, chain.config.reorg_safe_distance);
 	if !keeps_metadata {
 		return;
+	}
+	// The metadata then records the block read above: the hooks have run there, or a batch
+	// running now is past it.
+	if let Err(err) = catch_up(indexer, network, routes, batch).await {
+		tracing::warn!(%network, "catching the cursor up to the synced block failed: {err:#}");
 	}
 	let table = match &metadata.table {
 		Some(table) => table.clone(),
@@ -848,9 +869,20 @@ async fn read_progress(
  * to it is applied, so the cursor can say the whole block is. A chain without hooks only moves
  * its cursor, so on a quiet chain it still tells how far the chain is indexed.
  */
-async fn catch_up(indexer: &Indexer, network: &str, routes: &ChainRoutes) -> anyhow::Result<()> {
+async fn catch_up(
+	indexer: &Indexer,
+	network: &str,
+	routes: &ChainRoutes,
+	batch: Batch,
+) -> anyhow::Result<()> {
 	let chain = indexer.chain(network)?;
-	let _writing = routes.writing.lock().await;
+	let _writing = match batch {
+		Batch::Wait => routes.writing.lock().await,
+		Batch::Skip => match routes.writing.try_lock() {
+			Ok(writing) => writing,
+			Err(_) => return Ok(()),
+		},
+	};
 	let mut conn = indexer.db.raw_connection().await?;
 	// A hook that fails for good is left out of a second run at the same block, as in a batch.
 	let (mut skips, mut target) = (HashSet::new(), None);

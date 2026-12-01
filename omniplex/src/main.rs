@@ -25,8 +25,8 @@ struct Cli {
 	#[arg(long, env = "INDEXER_END_BLOCKS", value_delimiter = ',', value_parser = parse_end_block)]
 	end_blocks: Vec<(String, u64)>,
 	/// Where a run serves Prometheus `/metrics` and `/health`, or `off`. Processes that share a
-	/// host need an address each.
-	#[arg(long, env = "INDEXER_METRICS_LISTEN", default_value = "0.0.0.0:8080")]
+	/// host need an address each. The Docker image listens on every interface.
+	#[arg(long, env = "INDEXER_METRICS_LISTEN", default_value = "127.0.0.1:8080")]
 	metrics_listen: String,
 	/// Seconds a chain's synced block may stay put while its tip moves before `/health` fails.
 	/// A quiet chain, whose tip doesn't move, never fails it.

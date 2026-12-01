@@ -28,10 +28,11 @@ docker compose -f omniplex/docker-compose.yml --profile testnet up -d
 ## Monitoring
 
 Each process serves Prometheus `/metrics` and `/health` on `INDEXER_METRICS_LISTEN`
-(`0.0.0.0:8080` by default, `off` to disable). Processes that share a host need an address
-each; in Docker each container has its own. The image exposes 8080. `/health` fails only when a
-chain's synced block stays put for `INDEXER_STALL_AFTER` seconds (900) while its tip moves past
-it, or when no RPC answers for the tip that long, so a quiet chain stays healthy.
+(`127.0.0.1:8080` by default, `off` to disable). The image sets `0.0.0.0:8080` and exposes 8080,
+so in Docker each container serves its own. Processes that share a host need an address each.
+`/health` fails only when a chain stops advancing for `INDEXER_STALL_AFTER` seconds (900) while
+its tip moves past it, or when no RPC answers for the tip that long, so a quiet chain stays
+healthy. Until indexing starts, it reports the chain as `starting` and healthy.
 
 How far a chain is indexed: `omniplex_last_synced_block`, the `_metadatas` node's
 `lastProcessedHeight`, or `last_synced_block` in the chain's

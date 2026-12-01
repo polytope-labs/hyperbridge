@@ -122,7 +122,8 @@ pub async fn run(
 		chain.end_block = Some(*block);
 	}
 	let indexed = indexed_chains(&config, selected, end_blocks);
-	// Up before anything can stall, so a process that is stuck starting is seen too.
+	// Up from the start, so a probe reaches a process that is still starting. The health clock
+	// starts with the upkeep, once indexing does.
 	let health =
 		Arc::new(metrics::Health::new(indexed.iter().map(|c| c.to_string()), options.stall_after));
 	if let Some(listen) = options.metrics_listen {
@@ -189,7 +190,7 @@ pub async fn run(
 		.collect();
 
 	let (manifest_path, manifest) =
-		manifest::write(run_dir, &config, &rpc_urls, &cursors, &routes)?;
+		manifest::write(run_dir, &config, &rpc_urls, &cursors, &routes, metrics::reserve_port()?)?;
 	db::migrate(&db, &manifest_path, &manifest).await?;
 
 	let mut providers: HashMap<String, Arc<dyn ChainProvider>> = HashMap::new();

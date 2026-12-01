@@ -33,6 +33,9 @@ sp-crypto-hashing = "0.1"
 tokio = { version = "1", features = ["full"] }
 tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-serde_json-1"] }
 tower-http = { version = "0.6", features = ["cors"] }
+# The metrics server's connections, with a header read timeout axum::serve doesn't set.
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "service"] }
 tower-service = "0.3"
 toml = "0.8"
 tracing = "0.1"

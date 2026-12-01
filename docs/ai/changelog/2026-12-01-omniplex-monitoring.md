@@ -6,9 +6,14 @@ behaviour is in [2026-11-03-rindexer-indexer](2026-11-03-rindexer-indexer.md).
 ## Metrics and health
 
 Each process serves `/metrics` and `/health` on `INDEXER_METRICS_LISTEN` (`--metrics-listen`),
-`0.0.0.0:8080` by default, or `off`. The start fails when the address is taken. rindexer always
-starts a health server of its own; the manifest gives it a free port, and its `rindexer_*`
-metrics are served on omniplex's `/metrics`.
+`127.0.0.1:8080` by default, or `off`. The image sets `0.0.0.0:8080` and exposes 8080. The start
+fails when the address is taken. The server takes at most 32 connections at once, closing any
+more at once, gives a client 5 s to send its headers, and closes a connection after 30 s.
+
+rindexer always starts a health server of its own, on every interface, with no timeouts, and
+has no setting that turns it off. omniplex gives it a port it holds bound without listening,
+so rindexer's server fails to bind and serves nothing. Its `rindexer_*` metrics are served on
+omniplex's `/metrics`.
 
 | Metric | Labels | Meaning |
 |---|---|---|
@@ -16,6 +21,7 @@ metrics are served on omniplex's `/metrics`.
 | `omniplex_chain_tip_block` | chain | The head the upkeep last read |
 | `omniplex_lag_blocks` | chain | Tip less the reorg-safe distance, less the last synced block |
 | `omniplex_last_synced_block_advanced_timestamp_seconds` | chain | When the synced block last moved, or the process first read it |
+| `omniplex_last_committed_block` | chain | The last block whose logs were committed; it moves within a batch |
 | `omniplex_chain_healthy` | chain | 1 while the chain passes `/health` |
 | `omniplex_events_processed_total` | chain | Logs a handler took, once committed |
 | `omniplex_batch_failures_total` | chain | Batches that failed and that rindexer retries |
@@ -26,13 +32,20 @@ metrics are served on omniplex's `/metrics`.
 The RPC counters cover the handlers' reads, rindexer's calls through `AllTopicsProvider` and
 the Substrate client. `host` never holds the URL's path or credentials.
 
-The upkeep, every 15 s, feeds the progress gauges and the health check. A chain is unhealthy
-when its synced block hasn't moved for `INDEXER_STALL_AFTER` seconds (`--stall-after`, 900, as
-SubQuery's timeout) although its tip moved past it in that time, or when no RPC has answered
-for the tip that long. A quiet chain, whose tip doesn't move, and a chain far behind but
-advancing stay healthy, so a liveness probe can't restart-loop a working indexer. `/health`
-answers 503 when any chain of the process is unhealthy, with each chain's progress as JSON.
-The image exposes 8080 and the compose file checks `/health`.
+The upkeep, every 15 s, feeds the progress gauges and the health check. It reads the tip and
+the synced block before anything that waits on a batch, and leaves the cursor catch-up to a
+batch that is running. A chain advances when its synced block moves or it commits a block's
+logs, so a batch longer than the stall limit, which rindexer's synced block only passes at its
+end, still advances. A chain is unhealthy when it hasn't advanced for `INDEXER_STALL_AFTER`
+seconds (`--stall-after`, 900, as SubQuery's timeout) although its tip moved past it in that
+time, or when no RPC has answered for the tip that long. A quiet chain, whose tip doesn't move,
+and a chain far behind but advancing stay healthy, so a liveness probe can't restart-loop a
+working indexer.
+
+The clock starts when indexing does. Until then, through migrations, the RPC clients' chain id
+checks and rindexer's setup, every chain is healthy and `starting`. A process stuck there has
+no `omniplex_chain_healthy` series yet. `/health` answers 503 when any chain of the process is
+unhealthy, with each chain's progress as JSON. The compose file checks it.
 
 ## Chain metadata
 

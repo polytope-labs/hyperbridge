@@ -15929,6 +15929,8 @@ dependencies = [
  "clap",
  "futures",
  "hex",
+ "hyper 1.8.1",
+ "hyper-util",
  "ismp",
  "parity-scale-codec",
  "postgres-types 0.2.14",

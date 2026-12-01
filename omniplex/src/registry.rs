@@ -31,6 +31,7 @@ use crate::{
 	chains::Chain,
 	config::{ChainConfig, ChainKind},
 	errors::is_transient,
+	metrics::Health,
 	Indexer,
 };
 
@@ -310,15 +311,16 @@ pub fn register_all(
 		let callback = {
 			let indexer = indexer.clone();
 			let network = network.clone();
+			let failures = Arc::new(BatchFailures::default());
 			Arc::new(move |results: Vec<EventResult>| {
 				let indexer = indexer.clone();
 				let network = network.clone();
 				let chain_routes = chain_routes.clone();
+				let failures = failures.clone();
 				async move {
-					process_batch(&indexer, &network, &chain_routes, results).await.map_err(|err| {
-						tracing::error!(%network, "batch failed: {err:#}");
-						format!("{err:#}")
-					})
+					let processed = process_batch(&indexer, &network, &chain_routes, results).await;
+					failures.record(&network, processed.as_ref().err());
+					processed.map_err(|err| format!("{err:#}"))
 				}
 				.boxed()
 			})
@@ -352,6 +354,39 @@ pub fn register_all(
 		});
 	}
 	Ok(())
+}
+
+/** How long a chain's batches fail before the failure is logged as an error rather than a
+ * warning. rindexer retries a failed batch for good, about every 15 s once its backoff grows,
+ * and most failures are an RPC's or the database's that pass on a retry. */
+const BATCH_FAILURE_ESCALATION: Duration = Duration::from_secs(300);
+
+/** A chain's consecutive batch failures, for their log level. */
+#[derive(Default)]
+struct BatchFailures {
+	/** When the first of the current run of failures happened. */
+	since: std::sync::Mutex<Option<std::time::Instant>>,
+}
+
+impl BatchFailures {
+	/** Records a batch's outcome, and logs a failure: as a warning while it is recent, as an
+	 * error once the chain has failed for [`BATCH_FAILURE_ESCALATION`]. */
+	fn record(&self, network: &str, failure: Option<&anyhow::Error>) {
+		let mut since = self.since.lock().expect("never poisoned");
+		let Some(err) = failure else {
+			if let Some(since) = since.take() {
+				tracing::info!(network, failing_for = ?since.elapsed(), "batches succeed again");
+			}
+			return;
+		};
+		crate::metrics::batch_failed(network);
+		let failing_for = since.get_or_insert_with(std::time::Instant::now).elapsed();
+		if failing_for < BATCH_FAILURE_ESCALATION {
+			tracing::warn!(network, ?failing_for, "batch failed, rindexer retries it: {err:#}");
+		} else {
+			tracing::error!(network, ?failing_for, "batches keep failing: {err:#}");
+		}
+	}
 }
 
 /**
@@ -418,8 +453,9 @@ pub async fn process_batch(
 				skips: &skips,
 			};
 			match run.apply().await {
-				Ok((last, applied)) => {
-					if let Some((block_number, log_index)) = last.filter(|_| last != cursor) {
+				Ok((last, applied, handled)) => {
+					let moved = last.filter(|_| last != cursor);
+					if let Some((block_number, log_index)) = moved {
 						tx.execute(
 							"INSERT INTO indexer.cursors (network, block_number, log_index) VALUES ($1, $2, $3)
 							 ON CONFLICT (network) DO UPDATE SET block_number = $2, log_index = $3",
@@ -428,6 +464,10 @@ pub async fn process_batch(
 						.await?;
 					}
 					tx.commit().await?;
+					crate::metrics::events_processed(network, handled);
+					if let Some((block_number, _)) = moved {
+						crate::metrics::block_committed(network, block_number);
+					}
 					applied_to = applied;
 					break;
 				},
@@ -501,10 +541,12 @@ struct BlockRun<'a> {
 impl BlockRun<'_> {
 	/**
 	 * Applies the block's logs past the cursor, then the hooks if the block is the batch's
-	 * last. Returns the last log seen, for the cursor, and the last log applied.
+	 * last. Returns the last log seen, for the cursor, the last log applied, and how many logs
+	 * a handler took.
 	 */
-	async fn apply(&self) -> Result<(Option<(u64, u64)>, Option<(u64, u64)>), Failure> {
+	async fn apply(&self) -> Result<(Option<(u64, u64)>, Option<(u64, u64)>, u64), Failure> {
 		let (mut last, mut applied_to) = (self.cursor, self.applied_to);
+		let mut handled = 0;
 		for result in self.block {
 			let info = &result.tx_information;
 			let position = (info.block_number, info.log_index.to::<u64>());
@@ -554,6 +596,7 @@ impl BlockRun<'_> {
 				}
 			}
 			applied_to = Some((meta.block_number, meta.block_timestamp));
+			handled += 1;
 		}
 
 		// The hooks run once, after the batch's logs, at the last block this run applied.
@@ -568,7 +611,7 @@ impl BlockRun<'_> {
 			};
 			run_hooks(self.routes, &ctx, self.skips).await?;
 		}
-		Ok((last, applied_to))
+		Ok((last, applied_to, handled))
 	}
 }
 
@@ -587,26 +630,34 @@ async fn run_hooks(
 	Ok(())
 }
 
-/** How often each chain's idle hooks and metadata catch up. */
+/** How often each chain's hooks, cursor and metadata catch up with the synced block. */
 const UPKEEP_INTERVAL: Duration = Duration::from_secs(15);
 
 /**
  * Work that follows the block rindexer has synced to rather than the logs, every
  * [`UPKEEP_INTERVAL`] per chain. rindexer only calls back for ranges that have logs, so on a
- * quiet chain the hooks would stop: they run here when the synced block is past the chain's
- * cursor. Then the chain's metadata records how far it is indexed, once the chain's name is
- * known.
+ * quiet chain the hooks would stop and the cursor would stay put: when the synced block is
+ * past the chain's cursor, the hooks run here and the cursor moves to it. Then the synced
+ * block and the tip go to the health check and the metrics, and the chain's metadata records
+ * how far it is indexed, once the chain's name is known. An explorer keeps no metadata and
+ * runs its hooks only after batches, so it only reports its progress.
  */
-pub fn spawn_upkeep(indexer: Arc<Indexer>, routes: &HashMap<String, Arc<ChainRoutes>>) {
+pub fn spawn_upkeep(
+	indexer: Arc<Indexer>,
+	routes: &HashMap<String, Arc<ChainRoutes>>,
+	health: Arc<Health>,
+) {
+	health.start();
 	for (network, chain_routes) in routes {
-		let (indexer, network, chain_routes) =
-			(indexer.clone(), network.clone(), chain_routes.clone());
+		let (indexer, network, chain_routes, health) =
+			(indexer.clone(), network.clone(), chain_routes.clone(), health.clone());
 		tokio::spawn(async move {
 			let mut interval = tokio::time::interval(UPKEEP_INTERVAL);
-			let mut metadata_table = None;
+			let mut metadata = Metadata::default();
 			loop {
 				interval.tick().await;
-				metadata_table = upkeep(&indexer, &network, &chain_routes, metadata_table).await;
+				upkeep(&indexer, &network, &chain_routes, &health, &mut metadata, Batch::Skip)
+					.await;
 			}
 		});
 	}
@@ -616,39 +667,118 @@ pub fn spawn_upkeep(indexer: Arc<Indexer>, routes: &HashMap<String, Arc<ChainRou
  * One last upkeep per chain, for a process that stops at its end blocks: the timer task ends
  * with the process, so without this the hooks and the metadata would trail the end block.
  */
-pub async fn finish_upkeep(indexer: &Indexer, routes: &HashMap<String, Arc<ChainRoutes>>) {
+pub async fn finish_upkeep(
+	indexer: &Indexer,
+	routes: &HashMap<String, Arc<ChainRoutes>>,
+	health: &Health,
+) {
 	for (network, chain_routes) in routes {
-		upkeep(indexer, network, chain_routes, None).await;
+		let metadata = &mut Metadata::default();
+		upkeep(indexer, network, chain_routes, health, metadata, Batch::Wait).await;
 	}
 }
 
-/** Runs the idle hooks and records the chain's progress, returning its metadata table once it
- * is known. */
+/** What the catch-up does when a batch is writing the chain. */
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Batch {
+	/** Leaves the chain to the batch, which moves the cursor and runs the hooks itself. */
+	Skip,
+	/** Waits for it, as the last upkeep of a run that stops does. */
+	Wait,
+}
+
+/** What a chain's upkeep has written to its metadata so far. */
+#[derive(Default)]
+struct Metadata {
+	/** The table, once the chain's name is known. */
+	table: Option<String>,
+	/** Whether `specName` and `genesisHash` are written. */
+	described: bool,
+}
+
+/**
+ * Reports the chain's progress to the health check, catches its hooks and cursor up with the
+ * synced block, and records its progress in its metadata. The report comes first and waits on
+ * nothing a batch holds, so a long batch can't stop the health check from reading the tip.
+ */
 async fn upkeep(
 	indexer: &Indexer,
 	network: &str,
 	routes: &ChainRoutes,
-	metadata_table: Option<String>,
-) -> Option<String> {
-	if !routes.hooks.is_empty() {
-		if let Err(err) = run_idle_hooks(indexer, network, routes).await {
-			tracing::warn!(%network, "idle hooks failed: {err:#}");
-		}
+	health: &Health,
+	metadata: &mut Metadata,
+	batch: Batch,
+) {
+	let keeps_metadata = !indexer.config.explorer;
+	let Ok(chain) = indexer.chain(network) else { return };
+	let head = match chain.provider.get_block_number().await {
+		Ok(head) => Some(head),
+		Err(err) => {
+			tracing::warn!(%network, "reading the chain's head failed: {err:#}");
+			None
+		},
+	};
+	let synced = match read_synced_block(indexer, network, routes).await {
+		Ok(synced) => synced,
+		Err(err) => {
+			tracing::warn!(%network, "reading the synced block failed: {err:#}");
+			return;
+		},
+	};
+	health.observe(network, synced, head, chain.config.reorg_safe_distance);
+	if !keeps_metadata {
+		return;
 	}
-	let table = match metadata_table {
-		Some(table) => table,
+	// The metadata then records the block read above: the hooks have run there, or a batch
+	// running now is past it.
+	if let Err(err) = catch_up(indexer, network, routes, batch).await {
+		tracing::warn!(%network, "catching the cursor up to the synced block failed: {err:#}");
+	}
+	let table = match &metadata.table {
+		Some(table) => table.clone(),
 		None => match register_metadata(indexer, network).await {
-			Ok(table) => table,
+			Ok(table) => metadata.table.insert(table).clone(),
 			Err(err) => {
 				tracing::warn!(%network, "metadata registration failed: {err:#}");
-				return None;
+				return;
 			},
 		},
 	};
-	if let Err(err) = record_progress(indexer, network, &table, routes).await {
-		tracing::warn!(%network, "metadata update failed: {err:#}");
+	// Apart from the progress, so an RPC that can't serve the genesis block holds up nothing.
+	if !metadata.described {
+		match describe_metadata(indexer, chain, &table).await {
+			Ok(()) => metadata.described = true,
+			Err(err) =>
+				tracing::warn!(%network, "recording specName and genesisHash failed: {err:#}"),
+		}
 	}
-	Some(table)
+	if let Some(synced) = synced {
+		let healthy = health.chain(network).healthy;
+		if let Err(err) = record_progress(indexer, chain, &table, synced, head, healthy).await {
+			tracing::warn!(%network, "metadata update failed: {err:#}");
+		}
+	}
+}
+
+/** Records the chain's `specName` and `genesisHash` in its metadata `table`. */
+async fn describe_metadata(indexer: &Indexer, chain: &Chain, table: &str) -> anyhow::Result<()> {
+	let (spec_name, genesis_hash) = crate::metadata::network_meta(chain).await?;
+	let mut conn = indexer.db.raw_connection().await?;
+	let tx = conn.transaction().await?;
+	crate::metadata::describe(&tx, table, &spec_name, &genesis_hash).await?;
+	tx.commit().await?;
+	Ok(())
+}
+
+/** The block rindexer has synced the chain to, in a transaction of its own. */
+async fn read_synced_block(
+	indexer: &Indexer,
+	network: &str,
+	routes: &ChainRoutes,
+) -> anyhow::Result<Option<u64>> {
+	let mut conn = indexer.db.raw_connection().await?;
+	let tx = conn.transaction().await?;
+	synced_block(&tx, network, routes).await
 }
 
 /**
@@ -733,13 +863,26 @@ async fn read_progress(
 	Ok(synced.and_then(|s| s.parse::<u64>().ok()).filter(|b| *b > 0))
 }
 
-async fn run_idle_hooks(
+/**
+ * Runs the chain's hooks at the block rindexer has synced to, when that is past the chain's
+ * cursor, and moves the cursor there. rindexer records a synced block only once every log up
+ * to it is applied, so the cursor can say the whole block is. A chain without hooks only moves
+ * its cursor, so on a quiet chain it still tells how far the chain is indexed.
+ */
+async fn catch_up(
 	indexer: &Indexer,
 	network: &str,
 	routes: &ChainRoutes,
+	batch: Batch,
 ) -> anyhow::Result<()> {
 	let chain = indexer.chain(network)?;
-	let _writing = routes.writing.lock().await;
+	let _writing = match batch {
+		Batch::Wait => routes.writing.lock().await,
+		Batch::Skip => match routes.writing.try_lock() {
+			Ok(writing) => writing,
+			Err(_) => return Ok(()),
+		},
+	};
 	let mut conn = indexer.db.raw_connection().await?;
 	// A hook that fails for good is left out of a second run at the same block, as in a batch.
 	let (mut skips, mut target) = (HashSet::new(), None);
@@ -762,28 +905,30 @@ async fn run_idle_hooks(
 		if cursor.is_some_and(|block| block as u64 >= synced) {
 			return Ok(());
 		}
-		let block = chain
-			.provider
-			.get_block_by_number(synced.into())
-			.await?
-			.ok_or_else(|| anyhow!("{network}: block {synced} not found"))?;
-		let ctx = BlockContext {
-			indexer,
-			chain,
-			db: &tx,
-			block_number: synced,
-			block_timestamp: block.header.timestamp,
-			previous_block: cursor.map(|block| block as u64),
-		};
-		match run_hooks(routes, &ctx, &skips).await {
-			Ok(()) => {},
-			Err(Failure::Lasting(skip, err)) => {
-				tx.rollback().await?;
-				tracing::warn!(%network, block_number = synced, ?skip, "running the hooks again without one that can't apply: {err:#}");
-				skips.insert(skip);
-				continue;
-			},
-			Err(Failure::Batch(err)) => return Err(err),
+		if !routes.hooks.is_empty() {
+			let block = chain
+				.provider
+				.get_block_by_number(synced.into())
+				.await?
+				.ok_or_else(|| anyhow!("{network}: block {synced} not found"))?;
+			let ctx = BlockContext {
+				indexer,
+				chain,
+				db: &tx,
+				block_number: synced,
+				block_timestamp: block.header.timestamp,
+				previous_block: cursor.map(|block| block as u64),
+			};
+			match run_hooks(routes, &ctx, &skips).await {
+				Ok(()) => {},
+				Err(Failure::Lasting(skip, err)) => {
+					tx.rollback().await?;
+					tracing::warn!(%network, block_number = synced, ?skip, "running the hooks again without one that can't apply: {err:#}");
+					skips.insert(skip);
+					continue;
+				},
+				Err(Failure::Batch(err)) => return Err(err),
+			}
 		}
 		// The whole block is applied, so its log index is the largest there is.
 		tx.execute(
@@ -810,22 +955,22 @@ async fn register_metadata(indexer: &Indexer, network: &str) -> anyhow::Result<S
 }
 
 /**
- * Records the synced block as the chain's `lastProcessedHeight`. Its `targetHeight` is the head
- * less the reorg-safe distance, the last block rindexer indexes.
+ * Records the synced block as the chain's `lastProcessedHeight`, and whether the chain is
+ * healthy. Its `targetHeight` is the head less the reorg-safe distance, the last block rindexer
+ * indexes, and stays as it was when the head couldn't be read.
  */
 async fn record_progress(
 	indexer: &Indexer,
-	network: &str,
+	chain: &Chain,
 	table: &str,
-	routes: &ChainRoutes,
+	synced: u64,
+	head: Option<u64>,
+	healthy: bool,
 ) -> anyhow::Result<()> {
-	let chain = indexer.chain(network)?;
-	let head = chain.provider.get_block_number().await?;
 	let mut conn = indexer.db.raw_connection().await?;
 	let tx = conn.transaction().await?;
-	let Some(synced) = synced_block(&tx, network, routes).await? else { return Ok(()) };
-	let target = head.saturating_sub(chain.config.reorg_safe_distance).max(synced);
-	crate::metadata::record_progress(&tx, table, synced, target).await?;
+	let target = head.map(|head| head.saturating_sub(chain.config.reorg_safe_distance).max(synced));
+	crate::metadata::record_progress(&tx, table, synced, target, healthy).await?;
 	tx.commit().await?;
 	Ok(())
 }

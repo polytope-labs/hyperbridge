@@ -33,7 +33,8 @@ Rust 1.98 and later.
   the migrations and create rindexer's tables, so they can all start at once on a fresh
   database. `indexer.*` holds the cursors, and `app.*` holds the served tables.
 - Each chain's RPC URL comes from an env var named after the chain: `bsc-mainnet` reads
-  `BSC_MAINNET`. For a Substrate chain, that is its substrate-eth-rpc URL.
+  `BSC_MAINNET`. For a Substrate chain, that is its substrate-eth-rpc URL. A process reads only
+  the variables of the chains it indexes, and an error names the chain.
 - A Substrate chain also needs `<CHAIN>_SUBSTRATE`, the node's own RPC. For the facade inside
   the Hyperbridge node, it is the same URL. A standalone facade serves only `eth_*`, so there is
   no default. The start fails when its URLs don't serve `system_chain`, as a standalone facade
@@ -69,8 +70,9 @@ Rust 1.98 and later.
 
 `omniplex --config <config> import-subquery` turns a copy of SubQuery's database, at
 `DATABASE_URL`, into omniplex's. Each chain then continues after the last block SubQuery
-indexed. A Substrate chain needs `<CHAIN>_SUBSTRATE` too. `omniplex/README.md` has the cutover
-steps, including the parity check against SubQuery.
+indexed. A Substrate chain needs `<CHAIN>_SUBSTRATE` too, to find its name, unless it is in
+`--new-chains`. `omniplex/README.md` has the cutover steps, including the parity check against
+SubQuery.
 
 The import runs in one transaction, so a failure leaves the copy as it was.
 
@@ -141,7 +143,9 @@ The import runs in one transaction, so a failure leaves the copy as it was.
 - **Metadata.** Each chain has its own `app._metadata_0x…` table, which omnihedron serves as one
   `_metadatas` node, as SubQuery's multichain tables were. The explorer finds a chain by `chain`
   and reads `lastProcessedHeight`. The SDK's CI waits until every chain is close to its
-  `targetHeight`.
+  `targetHeight`. It holds SubQuery's seven keys: see
+  [2026-12-01-omniplex-monitoring](2026-12-01-omniplex-monitoring.md) for `specName`,
+  `genesisHash`, `indexerHealthy` and `lastProcessedTimestamp`.
   - `chain` is the EVM chain id, or the Substrate node's `system_chain`, such as
     "Hyperbridge (Nexus)". The table is named after it, so a chain has one node.
   - A Substrate chain's table appears once its node answers `system_chain`. Until then, the
@@ -186,8 +190,9 @@ lose data are fixed instead. The deliberate differences:
   read is logged, and a later block reads it again until the day's snapshot completes.
 - The periodic pending flush only picks rows whose parent exists, so a row whose parent never
   arrives no longer blocks the rest.
-- Chain metadata holds only `chain`, `lastProcessedHeight` and `targetHeight`. SubQuery also wrote
-  keys such as `genesisHash`, `startHeight` and `indexerHealthy`, which nothing we run reads.
+- Chain metadata leaves out SubQuery's other keys, such as `startHeight` and
+  `historicalStateEnabled`. `lastProcessedTimestamp` is a JSON string, not SubQuery's number,
+  so omnihedron, which serves it as a GraphQL `String`, doesn't answer null.
 - A token that doesn't answer `symbol()` and `decimals()` is worth $0 in order and fill values.
   SubQuery failed the block, and under rindexer's retries that would stop the chain.
 - Dust isn't valued. The dust rows keep each token's symbol and raw amount, and the per-chain

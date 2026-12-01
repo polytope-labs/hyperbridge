@@ -36,6 +36,15 @@ x-omniplex: &omniplex
     DATABASE_URL: postgres://${DB_USER:-postgres}:${DB_PASS:-postgres}@postgres:5432/${DB_DATABASE:-omniplex}
   volumes:
     - omniplex-run:/omniplex/run
+  # /health fails only when a chain's synced block stays put while its tip moves
+  # (INDEXER_STALL_AFTER, 15 minutes by default), or no RPC answers for the tip that long. A
+  # quiet chain stays healthy. The image has bash but no curl or wget.
+  healthcheck:
+    test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /health HTTP/1.0\r\n\r\n' >&3 && head -1 <&3 | grep -q ' 200 '"]
+    interval: 30s
+    timeout: 5s
+    retries: 3
+    start_period: 60s
   depends_on:
     postgres:
       condition: service_healthy

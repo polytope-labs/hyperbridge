@@ -145,10 +145,21 @@ impl Config {
 }
 
 impl ChainConfig {
-	/** The RPC URLs, read from the chain's env var: `bsc-mainnet` reads `BSC_MAINNET`. */
+	/** The RPC URLs, read from the chain's env var: `bsc-mainnet` reads `BSC_MAINNET`. Read only
+	 * for a chain a command needs, so a config can list chains a deployment doesn't run. */
 	pub fn rpc_urls(&self, name: &str) -> anyhow::Result<Vec<String>> {
-		env_urls(&env_key(name))
+		chain_urls(name, &env_key(name))
 	}
+
+	/** A Substrate chain's node URLs, from `<CHAIN>_SUBSTRATE`. */
+	pub fn substrate_urls(&self, name: &str) -> anyhow::Result<Vec<String>> {
+		chain_urls(name, &format!("{}_SUBSTRATE", env_key(name)))
+	}
+}
+
+/** [`env_urls`], with an error that names the chain too. */
+fn chain_urls(chain: &str, key: &str) -> anyhow::Result<Vec<String>> {
+	env_urls(key).map_err(|e| anyhow::anyhow!("chain {chain}: {e}"))
 }
 
 pub fn env_key(name: &str) -> String {
@@ -160,7 +171,11 @@ pub fn env_key(name: &str) -> String {
  * between them, as SubQuery did: see `failover`.
  */
 pub fn env_urls(key: &str) -> anyhow::Result<Vec<String>> {
-	let value = std::env::var(key).with_context(|| format!("{key} is not set"))?;
+	let value = match std::env::var(key) {
+		Ok(value) => value,
+		Err(std::env::VarError::NotPresent) => bail!("{key} is not set"),
+		Err(std::env::VarError::NotUnicode(_)) => bail!("{key} is not valid UTF-8"),
+	};
 	let urls: Vec<String> = value
 		.split(',')
 		.map(str::trim)
@@ -191,6 +206,19 @@ mod tests {
 		);
 		assert!(read(" , ").unwrap_err().contains("empty"));
 		assert!(env_urls("INDEXER_TEST_URL_UNSET").unwrap_err().to_string().contains("not set"));
+	}
+
+	#[test]
+	fn a_missing_rpc_variable_names_its_chain() {
+		let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("config/testnet.toml");
+		let config = Config::load(&path).unwrap();
+		let chain = &config.chains["polkadex-testnet"];
+		std::env::remove_var("POLKADEX_TESTNET_SUBSTRATE");
+		let err = chain.substrate_urls("polkadex-testnet").unwrap_err();
+		assert_eq!(
+			format!("{err:#}"),
+			"chain polkadex-testnet: POLKADEX_TESTNET_SUBSTRATE is not set"
+		);
 	}
 
 	#[test]

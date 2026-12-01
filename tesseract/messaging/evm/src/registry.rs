@@ -116,7 +116,6 @@ pub const SUPPORTED_L2_CHAIN_IDS_TESTNET: &[u64] = &[
 pub const SUPPORTED_NON_L2_CHAIN_IDS_MAINNET: &[u64] = &[
 	1,   // Ethereum
 	56,  // BNB Smart Chain
-	100, // Gnosis
 	137, // Polygon
 ];
 

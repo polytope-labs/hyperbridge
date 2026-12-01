@@ -259,9 +259,34 @@ async fn a_subquery_copy_becomes_the_indexers_database() {
 	assert_eq!(
 		migrations.as_deref(),
 		Some(
-			"0000_indexer,0001_app_schema,0002_deferred_fill_points,0003_explorer,0004_governance"
+			"0000_indexer,0001_app_schema,0002_deferred_fill_points,0003_explorer,0004_governance,\
+			 0005_latest_row_indexes"
 		)
 	);
+	// SubQuery's copy never had the latest-row indexes, and the rebuilt tables do.
+	let indexes = text(
+		&db,
+		"SELECT string_agg(indexname, ',' ORDER BY indexname) FROM pg_indexes
+		 WHERE schemaname = 'app' AND indexname IN ('state_machine_update_events_latest',
+		   'vault_position_snapshots_latest', 'vault_position_snapshots_lp_lower',
+		   'i_order_v3s_referrer', 'i_order_v3_input_assets_token', 'i_order_v3_output_assets_token')",
+	)
+	.await;
+	assert_eq!(
+		indexes.as_deref(),
+		Some(
+			"i_order_v3_input_assets_token,i_order_v3_output_assets_token,i_order_v3s_referrer,\
+			 state_machine_update_events_latest,vault_position_snapshots_latest,\
+			 vault_position_snapshots_lp_lower"
+		)
+	);
+	let definition = text(
+		&db,
+		"SELECT indexdef FROM pg_indexes WHERE indexname = 'state_machine_update_events_latest'",
+	)
+	.await
+	.unwrap();
+	assert!(definition.ends_with("(chain, state_machine_id, height DESC, id)"), "{definition}");
 	// SubQuery's own tables went with its schema, and every table is keyed by `id` again.
 	let leftovers = text(
 		&db,

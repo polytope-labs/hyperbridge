@@ -1,10 +1,19 @@
 //! SubQuery's per-chain `_metadata` tables. omnihedron serves each `app._metadata_0x…` table as
 //! one `_metadatas` node. The explorer matches a node to a network by `chain` and reads its
 //! `lastProcessedHeight`. The SDK's CI waits until `lastProcessedHeight` is close to
-//! `targetHeight`. A governance entry records its progress in `governance._metadata` instead,
-//! which the governance API reads, since it follows a chain the indexer also does.
+//! `targetHeight`. Consumers that check the indexer through `_metadatas` read `indexerHealthy`
+//! and `lastProcessedTimestamp`. A governance entry records its progress in
+//! `governance._metadata` instead, which the governance API reads, since it follows a chain the
+//! indexer also does.
+//!
+//! The keys are SubQuery's: `chain`, `specName` and `genesisHash`, which name the chain;
+//! `lastProcessedHeight`, `lastProcessedTimestamp` and `targetHeight`, which say how far it is
+//! indexed; and `indexerHealthy`. The tables' names are this indexer's own hash of `chain`, not
+//! SubQuery's, so a reader must find them by prefix, as omnihedron does, not by name.
 
-use alloy::{hex, primitives::keccak256};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use alloy::{eips::BlockNumberOrTag, hex, primitives::keccak256, providers::Provider};
 use anyhow::{anyhow, Context};
 use blake2::{Blake2b512, Digest};
 use serde_json::{json, Value};
@@ -86,15 +95,89 @@ fn schema_channel() -> String {
 	hex::encode(digest)[..63].to_string()
 }
 
-/** Records how far a chain is indexed, and the block indexing is heading for. */
+/**
+ * Blocks SubQuery's Ethereum node took the genesis hash from, on chains whose RPC doesn't serve
+ * block 0: Polkadot Hub mainnet and testnet, and BEVM Canary. Every other chain's is its
+ * earliest block's.
+ */
+const GENESIS_BLOCKS: &[(u64, u64)] =
+	&[(420420419, 11_405_259), (420420417, 4_367_914), (1501, 4_157_986)];
+
+/**
+ * The chain's `specName` and `genesisHash`, as SubQuery wrote them. For an EVM chain that is
+ * `ethereum` and its genesis block's hash, or "" when the RPC has no such block. For a
+ * Substrate chain, its runtime's spec name and its block 0's hash, from its node.
+ */
+pub async fn network_meta(chain: &Chain) -> anyhow::Result<(String, String)> {
+	match chain.config.kind {
+		ChainKind::Evm => {
+			let genesis = GENESIS_BLOCKS
+				.iter()
+				.find(|(chain_id, _)| *chain_id == chain.config.chain_id)
+				.map_or(BlockNumberOrTag::Earliest, |(_, block)| BlockNumberOrTag::Number(*block));
+			let block = chain.provider.get_block_by_number(genesis).await?;
+			let hash = block.map(|block| block.header.hash.to_string()).unwrap_or_default();
+			Ok(("ethereum".into(), hash))
+		},
+		ChainKind::Substrate => {
+			let node = chain.substrate()?;
+			let version: Value = node.call("state_getRuntimeVersion", json!([])).await?;
+			let spec_name = version["specName"]
+				.as_str()
+				.ok_or_else(|| anyhow!("state_getRuntimeVersion has no specName: {version}"))?;
+			let genesis: String = node.call("chain_getBlockHash", json!([0])).await?;
+			Ok((spec_name.to_string(), genesis))
+		},
+	}
+}
+
+/** Records the `specName` and `genesisHash` that name the chain. */
+pub async fn describe(
+	db: &Transaction<'_>,
+	table: &str,
+	spec_name: &str,
+	genesis_hash: &str,
+) -> anyhow::Result<()> {
+	write(db, table, &[("specName", json!(spec_name)), ("genesisHash", json!(genesis_hash))]).await
+}
+
+/**
+ * Records how far a chain is indexed, the block indexing is heading for when the head could be
+ * read, and whether the indexer is healthy. `lastProcessedTimestamp`, in Unix milliseconds,
+ * moves only with `lastProcessedHeight`, as in SubQuery, so on a chain whose height stays put
+ * it says since when. It is a JSON string: omnihedron serves the key as a GraphQL `String` and
+ * answers null for a number, which is how SubQuery stored it. SubQuery's own query service
+ * served the same digits as a string.
+ */
 pub async fn record_progress(
 	db: &Transaction<'_>,
 	table: &str,
 	processed: u64,
-	target: u64,
+	target: Option<u64>,
+	healthy: bool,
 ) -> anyhow::Result<()> {
-	write(db, table, &[("lastProcessedHeight", json!(processed)), ("targetHeight", json!(target))])
-		.await
+	let recorded: Option<(Option<Value>, bool)> = db
+		.query_opt(
+			&format!(
+				"SELECT max(value::text) FILTER (WHERE key = 'lastProcessedHeight')::jsonb,
+				        bool_or(key = 'lastProcessedTimestamp')
+				 FROM {table}"
+			),
+			&[],
+		)
+		.await?
+		.map(|row| (row.get(0), row.get::<_, Option<bool>>(1).unwrap_or(false)));
+	let (height, has_timestamp) = recorded.unwrap_or((None, false));
+	let mut entries =
+		vec![("lastProcessedHeight", json!(processed)), ("indexerHealthy", json!(healthy))];
+	if let Some(target) = target {
+		entries.push(("targetHeight", json!(target)));
+	}
+	if !has_timestamp || height.as_ref().and_then(Value::as_u64) != Some(processed) {
+		let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+		entries.push(("lastProcessedTimestamp", json!(now.as_millis().to_string())));
+	}
+	write(db, table, &entries).await
 }
 
 async fn write(db: &Transaction<'_>, table: &str, entries: &[(&str, Value)]) -> anyhow::Result<()> {

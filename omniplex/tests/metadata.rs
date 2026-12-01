@@ -8,7 +8,7 @@ use common::{database, text};
 use futures::{channel::mpsc::UnboundedReceiver, StreamExt};
 use omniplex::{
 	config::ChainConfig,
-	metadata::{record_progress, register, table, table_for, GOVERNANCE_TABLE},
+	metadata::{describe, record_progress, register, table, table_for, GOVERNANCE_TABLE},
 };
 use tokio_postgres::{AsyncMessage, NoTls};
 
@@ -18,23 +18,35 @@ async fn each_chain_keeps_one_metadata_table_omnihedron_lists() {
 	let db = client.transaction().await.unwrap();
 	let chain = "Hyperbridge (Test)";
 	register(&db, &table(chain), chain).await.unwrap();
-	record_progress(&db, &table(chain), 100, 105).await.unwrap();
+	describe(&db, &table(chain), "gargantua", "0xabc").await.unwrap();
+	record_progress(&db, &table(chain), 100, Some(105), true).await.unwrap();
 	// A restart registers again, and progress overwrites the last.
 	register(&db, &table(chain), chain).await.unwrap();
-	record_progress(&db, &table(chain), 104, 110).await.unwrap();
+	record_progress(&db, &table(chain), 104, Some(110), false).await.unwrap();
 
+	// SubQuery's seven keys, with the timestamp left out since it is the time of the write.
 	let rows = text(
 		&db,
 		&format!(
-			"SELECT string_agg(key || '=' || value::text, ',' ORDER BY key) FROM {}",
+			"SELECT string_agg(key || '=' || value::text, ',' ORDER BY key) FROM {}
+			 WHERE key <> 'lastProcessedTimestamp'",
 			table(chain)
 		),
 	)
 	.await;
 	assert_eq!(
 		rows.as_deref(),
-		Some(r#"chain="Hyperbridge (Test)",lastProcessedHeight=104,targetHeight=110"#)
+		Some(
+			r#"chain="Hyperbridge (Test)",genesisHash="0xabc",indexerHealthy=false,lastProcessedHeight=104,specName="gargantua",targetHeight=110"#
+		)
 	);
+	// A string, which omnihedron's `String` field serves, of Unix milliseconds.
+	let timestamp = format!(
+		"SELECT jsonb_typeof(value) || ' ' || ((value #>> '{{}}')::numeric > 1.7e12)::text
+		 FROM {} WHERE key = 'lastProcessedTimestamp'",
+		table(chain)
+	);
+	assert_eq!(text(&db, &timestamp).await.as_deref(), Some("string true"));
 
 	// omnihedron serves every `_metadata_0x…` table, and the plain `_metadata` one first. With no
 	// rows, a plain table would answer `_metadata` with nulls and add a node whose `chain` is null.
@@ -74,13 +86,48 @@ async fn the_governance_entry_keeps_its_progress_apart_from_the_indexers() {
 	assert_eq!((indexer.as_str(), governance.as_str()), (table(chain).as_str(), GOVERNANCE_TABLE));
 
 	register(&db, &indexer, chain).await.unwrap();
-	record_progress(&db, &indexer, 12_000_000, 12_000_010).await.unwrap();
+	record_progress(&db, &indexer, 12_000_000, Some(12_000_010), true)
+		.await
+		.unwrap();
 	register(&db, &governance, chain).await.unwrap();
-	record_progress(&db, &governance, 6_000_000, 12_000_010).await.unwrap();
+	record_progress(&db, &governance, 6_000_000, Some(12_000_010), true)
+		.await
+		.unwrap();
 	let height =
 		|table: &str| format!("SELECT value::text FROM {table} WHERE key = 'lastProcessedHeight'");
 	assert_eq!(text(&db, &height(&indexer)).await.as_deref(), Some("12000000"));
 	assert_eq!(text(&db, &height(&governance)).await.as_deref(), Some("6000000"));
+}
+
+/** `lastProcessedTimestamp` is when `lastProcessedHeight` last moved, in Unix milliseconds, so
+ * on a chain whose height stays put it says since when. */
+#[tokio::test]
+async fn the_processed_timestamp_moves_with_the_height() {
+	let Some(mut client) = database().await else { return };
+	let db = client.transaction().await.unwrap();
+	let chain = "Hyperbridge (Timestamp Test)";
+	register(&db, &table(chain), chain).await.unwrap();
+	let timestamp = format!(
+		"SELECT value #>> '{{}}' FROM {} WHERE key = 'lastProcessedTimestamp'",
+		table(chain)
+	);
+	// Stand-in for a write long ago, which the next writes would show over.
+	let set_old = format!(
+		"UPDATE {} SET value = '\"1000\"' WHERE key = 'lastProcessedTimestamp'",
+		table(chain)
+	);
+
+	record_progress(&db, &table(chain), 100, Some(100), true).await.unwrap();
+	db.batch_execute(&set_old).await.unwrap();
+	record_progress(&db, &table(chain), 100, None, true).await.unwrap();
+	assert_eq!(text(&db, &timestamp).await.as_deref(), Some("1000"), "the height stayed put");
+
+	record_progress(&db, &table(chain), 101, Some(101), true).await.unwrap();
+	let moved: u64 = text(&db, &timestamp).await.unwrap().parse().unwrap();
+	assert!(moved > 1_700_000_000_000, "{moved}");
+	// The head couldn't be read, so the target stays.
+	let target = format!("SELECT value::text FROM {} WHERE key = 'targetHeight'", table(chain));
+	assert_eq!(text(&db, &target).await.as_deref(), Some("101"));
 }
 
 /** The next notification within two seconds. */

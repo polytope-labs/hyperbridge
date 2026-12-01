@@ -647,11 +647,10 @@ pub fn spawn_upkeep(
 			(indexer.clone(), network.clone(), chain_routes.clone(), health.clone());
 		tokio::spawn(async move {
 			let mut interval = tokio::time::interval(UPKEEP_INTERVAL);
-			let mut metadata_table = None;
+			let mut metadata = Metadata::default();
 			loop {
 				interval.tick().await;
-				metadata_table =
-					upkeep(&indexer, &network, &chain_routes, &health, metadata_table).await;
+				upkeep(&indexer, &network, &chain_routes, &health, &mut metadata).await;
 			}
 		});
 	}
@@ -667,26 +666,34 @@ pub async fn finish_upkeep(
 	health: &Health,
 ) {
 	for (network, chain_routes) in routes {
-		upkeep(indexer, network, chain_routes, health, None).await;
+		upkeep(indexer, network, chain_routes, health, &mut Metadata::default()).await;
 	}
 }
 
-/** Runs the idle hooks and records the chain's progress, returning its metadata table once it
- * is known. */
+/** What a chain's upkeep has written to its metadata so far. */
+#[derive(Default)]
+struct Metadata {
+	/** The table, once the chain's name is known. */
+	table: Option<String>,
+	/** Whether `specName` and `genesisHash` are written. */
+	described: bool,
+}
+
+/** Runs the idle hooks and records the chain's progress. */
 async fn upkeep(
 	indexer: &Indexer,
 	network: &str,
 	routes: &ChainRoutes,
 	health: &Health,
-	metadata_table: Option<String>,
-) -> Option<String> {
+	metadata: &mut Metadata,
+) {
 	let keeps_metadata = !indexer.config.explorer;
 	if keeps_metadata && !routes.hooks.is_empty() {
 		if let Err(err) = run_idle_hooks(indexer, network, routes).await {
 			tracing::warn!(%network, "idle hooks failed: {err:#}");
 		}
 	}
-	let chain = indexer.chain(network).ok()?;
+	let Ok(chain) = indexer.chain(network) else { return };
 	let head = match chain.provider.get_block_number().await {
 		Ok(head) => Some(head),
 		Err(err) => {
@@ -698,29 +705,47 @@ async fn upkeep(
 		Ok(synced) => synced,
 		Err(err) => {
 			tracing::warn!(%network, "reading the synced block failed: {err:#}");
-			return metadata_table;
+			return;
 		},
 	};
 	health.observe(network, synced, head, chain.config.reorg_safe_distance);
 	if !keeps_metadata {
-		return None;
+		return;
 	}
-	let table = match metadata_table {
-		Some(table) => table,
+	let table = match &metadata.table {
+		Some(table) => table.clone(),
 		None => match register_metadata(indexer, network).await {
-			Ok(table) => table,
+			Ok(table) => metadata.table.insert(table).clone(),
 			Err(err) => {
 				tracing::warn!(%network, "metadata registration failed: {err:#}");
-				return None;
+				return;
 			},
 		},
 	};
-	if let (Some(synced), Some(head)) = (synced, head) {
-		if let Err(err) = record_progress(indexer, chain, &table, synced, head).await {
+	// Apart from the progress, so an RPC that can't serve the genesis block holds up nothing.
+	if !metadata.described {
+		match describe_metadata(indexer, chain, &table).await {
+			Ok(()) => metadata.described = true,
+			Err(err) =>
+				tracing::warn!(%network, "recording specName and genesisHash failed: {err:#}"),
+		}
+	}
+	if let Some(synced) = synced {
+		let healthy = health.chain(network).healthy;
+		if let Err(err) = record_progress(indexer, chain, &table, synced, head, healthy).await {
 			tracing::warn!(%network, "metadata update failed: {err:#}");
 		}
 	}
-	Some(table)
+}
+
+/** Records the chain's `specName` and `genesisHash` in its metadata `table`. */
+async fn describe_metadata(indexer: &Indexer, chain: &Chain, table: &str) -> anyhow::Result<()> {
+	let (spec_name, genesis_hash) = crate::metadata::network_meta(chain).await?;
+	let mut conn = indexer.db.raw_connection().await?;
+	let tx = conn.transaction().await?;
+	crate::metadata::describe(&tx, table, &spec_name, &genesis_hash).await?;
+	tx.commit().await?;
+	Ok(())
 }
 
 /** The block rindexer has synced the chain to, in a transaction of its own. */
@@ -893,20 +918,22 @@ async fn register_metadata(indexer: &Indexer, network: &str) -> anyhow::Result<S
 }
 
 /**
- * Records the synced block as the chain's `lastProcessedHeight`. Its `targetHeight` is the head
- * less the reorg-safe distance, the last block rindexer indexes.
+ * Records the synced block as the chain's `lastProcessedHeight`, and whether the chain is
+ * healthy. Its `targetHeight` is the head less the reorg-safe distance, the last block rindexer
+ * indexes, and stays as it was when the head couldn't be read.
  */
 async fn record_progress(
 	indexer: &Indexer,
 	chain: &Chain,
 	table: &str,
 	synced: u64,
-	head: u64,
+	head: Option<u64>,
+	healthy: bool,
 ) -> anyhow::Result<()> {
 	let mut conn = indexer.db.raw_connection().await?;
 	let tx = conn.transaction().await?;
-	let target = head.saturating_sub(chain.config.reorg_safe_distance).max(synced);
-	crate::metadata::record_progress(&tx, table, synced, target).await?;
+	let target = head.map(|head| head.saturating_sub(chain.config.reorg_safe_distance).max(synced));
+	crate::metadata::record_progress(&tx, table, synced, target, healthy).await?;
 	tx.commit().await?;
 	Ok(())
 }

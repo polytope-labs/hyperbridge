@@ -22,7 +22,7 @@ use tracing::{field::Field, Event, Level, Subscriber};
 use tracing_subscriber::{
 	field::Visit,
 	filter::LevelFilter,
-	fmt::{format::Writer, FmtContext, FormatEvent, FormatFields},
+	fmt::{format::Writer, FmtContext, FormatEvent, FormatFields, MakeWriter},
 	registry::LookupSpan,
 	EnvFilter,
 };
@@ -39,20 +39,45 @@ pub enum LogFormat {
 
 /** Installs the process's logger. Call it before anything logs. */
 pub fn init(format: LogFormat) {
+	let no_color = std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
+	let ansi = format == LogFormat::Text && std::io::stdout().is_terminal() && !no_color;
+	// rindexer installs its own logger when it starts; it finds this one and keeps it.
+	let _ = tracing::subscriber::set_global_default(subscriber(format, ansi, std::io::stdout));
+}
+
+/** The logger [`init`] installs, writing its lines to `writer`. */
+pub fn subscriber<W>(format: LogFormat, ansi: bool, writer: W) -> impl Subscriber + Send + Sync
+where
+	W: for<'a> MakeWriter<'a> + Send + Sync + 'static,
+{
 	let filter = EnvFilter::try_from_env("RINDEXER_LOG")
 		.or_else(|_| EnvFilter::try_from_default_env())
 		.unwrap_or_else(|_| EnvFilter::new("info"));
 	let max_level = filter.max_level_hint().unwrap_or(LevelFilter::TRACE);
-	let no_color = std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
-	let ansi = format == LogFormat::Text && std::io::stdout().is_terminal() && !no_color;
-	let subscriber = tracing_subscriber::fmt()
+	tracing_subscriber::fmt()
 		.with_env_filter(filter)
-		.with_writer(std::io::stdout)
+		.with_writer(writer)
 		.with_ansi(ansi)
 		.event_format(Lines { format, max_level })
-		.finish();
-	// rindexer installs its own logger when it starts; it finds this one and keeps it.
-	let _ = tracing::subscriber::set_global_default(subscriber);
+		.finish()
+}
+
+/**
+ * Logs a panic, with a backtrace when `RUST_BACKTRACE` asks for one, through the logger, so it
+ * is redacted and in the chosen format like every other line. std's own hook printed it to
+ * stderr as it was.
+ */
+pub fn log_panics() {
+	std::panic::set_hook(Box::new(|panic| {
+		let thread = std::thread::current();
+		let thread = thread.name().unwrap_or("unnamed");
+		let backtrace = std::backtrace::Backtrace::capture();
+		match backtrace.status() {
+			std::backtrace::BacktraceStatus::Captured =>
+				tracing::error!(target: "omniplex::panic", thread, %backtrace, "{panic}"),
+			_ => tracing::error!(target: "omniplex::panic", thread, "{panic}"),
+		}
+	}));
 }
 
 /** Writes each event as one line in `format`, at its level as [`level_of`] reads it. */

@@ -310,7 +310,10 @@ pub async fn import_subquery(config_path: &Path, new_chains: &[String]) -> anyho
 		let node = match chain.kind {
 			ChainKind::Substrate => {
 				let key = format!("{}_SUBSTRATE", env_key(network));
-				if new_chains.contains(network) && std::env::var_os(&key).is_none() {
+				// An env file's `KEY=` line sets it empty, which counts as unset.
+				let unset = std::env::var_os(&key)
+					.is_none_or(|value| value.to_string_lossy().trim().is_empty());
+				if new_chains.contains(network) && unset {
 					tracing::info!(%network, "{key} is not set, so the new chain goes unnamed");
 					continue;
 				}

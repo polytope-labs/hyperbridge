@@ -332,10 +332,13 @@ fn chain_cursors(
 		let new = new_chains.contains(network);
 		let Some(name) = names.get(network) else {
 			// A new chain whose node wasn't given: SubQuery may still know it under a name of its
-			// own, which only a height no other chain claims could be.
+			// own, which only a height no other chain claims could be. Chains dropped from the
+			// config leave such heights too. An EVM chain's name is its decimal chain id, and a
+			// Substrate node's `system_chain` never is, so only the others could be this chain's.
 			let unclaimed: Vec<&String> = heights
 				.keys()
 				.filter(|name| !names.values().any(|known| known == *name))
+				.filter(|name| !name.bytes().all(|b| b.is_ascii_digit()))
 				.collect();
 			match (new, unclaimed.is_empty()) {
 				(true, true) => continue,
@@ -503,8 +506,12 @@ mod tests {
 		let names =
 			map(&[("hyperbridge-gargantua", "Hyperbridge (Gargantua)"), ("bsc-chapel", "97")]);
 		let new = vec!["polkadex-testnet".to_string()];
-		let heights =
-			BTreeMap::from([("Hyperbridge (Gargantua)".to_string(), 10), ("97".to_string(), 20)]);
+		// A chain dropped from the config, Optimism Sepolia, left its height too.
+		let heights = BTreeMap::from([
+			("Hyperbridge (Gargantua)".to_string(), 10),
+			("97".to_string(), 20),
+			("11155420".to_string(), 40),
+		]);
 		let cursors = chain_cursors(&config, &names, &new, &heights).unwrap();
 		let expected = [("bsc-chapel".to_string(), 20), ("hyperbridge-gargantua".to_string(), 10)];
 		assert_eq!(cursors, BTreeMap::from(expected));

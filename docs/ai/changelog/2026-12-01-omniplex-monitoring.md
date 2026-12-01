@@ -83,9 +83,12 @@ and, per key, `WHERE <filter> AND key = … ORDER BY <orderBy>, id LIMIT 1`. Sub
 ## RPC variables
 
 A run reads the RPC variables of the chains it indexes only. `import-subquery` reads a chain's
-`<CHAIN>_SUBSTRATE` unless the chain is in `--new-chains` and the variable is unset; such a
-chain has no name, and the import then refuses if SubQuery holds a height no configured chain
-claims. A missing variable's error names its chain: `chain sepolia: SEPOLIA is not set`.
+`<CHAIN>_SUBSTRATE` unless the chain is in `--new-chains` and the variable is unset or empty, as
+an env file's `KEY=` line leaves it. Such a chain has no name, so the import refuses if SubQuery
+holds a height under a name that no configured chain claims and that isn't a decimal chain id:
+only a Substrate chain's `system_chain` could be the new chain's. Chains dropped from the config
+leave their heights behind, and the EVM ones are passed over. A missing variable's error names
+its chain: `chain sepolia: SEPOLIA is not set`.
 
 ## Logs
 
@@ -99,6 +102,7 @@ claims. A missing variable's error names its chain: `chain sepolia: SEPOLIA is n
   of retries stays an error.
 - rindexer's "free public nodes do this a lot" advice is dropped.
 - A URL in a line keeps its scheme and host only, so RPC keys don't reach the log store.
+  An error that ends the process, and a panic, are logged the same way, not printed by std.
 - The solver watchlist poller starts only in the process that indexes Hyperbridge with
   `HYPERFX_ORDERBOOK_URL` set, and says why not once.
 

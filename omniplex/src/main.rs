@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{path::PathBuf, process::ExitCode};
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
@@ -51,14 +51,30 @@ enum Command {
 	},
 }
 
+/**
+ * Runs the command. Its error, and any panic, goes through the logger, so it is redacted and
+ * in the chosen format: std would print it to stderr as it is, RPC URLs and their keys
+ * included, as rindexer's connection errors carry them.
+ */
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> ExitCode {
+	let cli = Cli::parse();
+	omniplex::logging::init(cli.log_format);
+	omniplex::logging::log_panics();
+	match run(cli).await {
+		Ok(()) => ExitCode::SUCCESS,
+		Err(err) => {
+			tracing::error!("{err:#}");
+			ExitCode::FAILURE
+		},
+	}
+}
+
+async fn run(cli: Cli) -> anyhow::Result<()> {
 	// rindexer and reqwest compile in different rustls backends, so pick one for the process.
 	rustls::crypto::ring::default_provider()
 		.install_default()
 		.map_err(|_| anyhow::anyhow!("a rustls crypto provider was already installed"))?;
-	let cli = Cli::parse();
-	omniplex::logging::init(cli.log_format);
 	let config = || cli.config.as_deref().context("--config or INDEXER_CONFIG is required");
 	match cli.command {
 		None => {

@@ -22,7 +22,7 @@ use rindexer::{
 };
 use tokio::sync::broadcast::Sender;
 
-use crate::{errors::is_answer, failover::Failover};
+use crate::{errors::is_answer, failover::Failover, metrics::RpcLabels};
 
 /** Public RPCs cap the addresses in one `eth_getLogs` (publicnode allows 10), so larger address
  * sets are split into concurrent requests, as rindexer's own fetcher does. */
@@ -80,6 +80,7 @@ pub struct AllTopicsProvider {
 	/** The highest tip block seen. A window that ends below it is history, with no tip to
 	 * check. */
 	tip_seen: AtomicU64,
+	labels: RpcLabels,
 }
 
 impl AllTopicsProvider {
@@ -97,6 +98,28 @@ impl AllTopicsProvider {
 			topics,
 			reorg_safe_distance,
 			tip_seen: AtomicU64::new(0),
+			labels: Default::default(),
+		}
+	}
+
+	/** Counts each request in the RPC metrics under `labels`, by the position of the client's
+	 * URL among the chain's. */
+	pub fn with_labels(mut self, labels: RpcLabels) -> Self {
+		self.labels = labels;
+		self
+	}
+
+	/** Counts a request sent again to every client, after each failed it. */
+	fn retry_all(&self, method: &str) {
+		for (position, _) in &self.clients {
+			self.labels.retry(*position, method);
+		}
+	}
+
+	/** Counts a request sent again to the client that answered it last. */
+	fn retry_current(&self, method: &str) {
+		if let Some(index) = self.failover.order(self.clients.len()).next() {
+			self.labels.retry(self.clients[index].0, method);
 		}
 	}
 
@@ -106,15 +129,21 @@ impl AllTopicsProvider {
 	 * each gets [`ATTEMPT_TIMEOUT`]. When none answers, the error is the first RPC's answer
 	 * there was, such as a revert or a range limit, which says more than no answer.
 	 */
-	async fn first_answer<'a, T, F, Fut>(&'a self, call: F) -> Result<T, ProviderError>
+	async fn first_answer<'a, T, F, Fut>(
+		&'a self,
+		method: &str,
+		call: F,
+	) -> Result<T, ProviderError>
 	where
 		F: Fn(&'a JsonRpcCachedProvider) -> Fut,
 		Fut: Future<Output = Result<T, ProviderError>>,
 	{
 		let several = self.clients.len() > 1;
 		let mut failure: Option<ProviderError> = None;
-		for index in self.failover.order(self.clients.len()) {
+		let order: Vec<usize> = self.failover.order(self.clients.len()).collect();
+		for (attempt, &index) in order.iter().enumerate() {
 			let (position, client) = &self.clients[index];
+			self.labels.request(*position, method);
 			let result = match several {
 				false => call(client).await,
 				true => tokio::time::timeout(self.attempt_timeout, call(client))
@@ -132,6 +161,10 @@ impl AllTopicsProvider {
 					return Ok(value);
 				},
 				Err(err) => {
+					self.labels.error(*position, method);
+					if attempt + 1 < order.len() {
+						self.labels.retry(*position, method);
+					}
 					if several {
 						tracing::warn!(rpc = position, "RPC failed, trying the next: {err}");
 					}
@@ -163,6 +196,7 @@ impl AllTopicsProvider {
 			match self.request_logs(addresses, from, to, short, tip).await {
 				Ok(found) => logs.extend(found),
 				Err(err) if short && from < to && limits_the_range(&err) => {
+					self.retry_all("eth_getLogs");
 					let middle = from + (to - from) / 2;
 					ranges.push((middle + 1, to));
 					ranges.push((from, middle));
@@ -194,7 +228,7 @@ impl AllTopicsProvider {
 		let (mut errors, mut tip_checks) = (0u32, 0u32);
 		loop {
 			let answer = self
-				.first_answer(|client| {
+				.first_answer("eth_getLogs", |client| {
 					let request = &request;
 					async move { Ok(client.get_inner_provider().get_logs(request).await?) }
 				})
@@ -234,9 +268,11 @@ impl AllTopicsProvider {
 						// Nothing settled the tip, so the answer stands, as rindexer took it.
 						Ok(None) | Err(_) => return Ok(logs),
 					}
+					self.retry_current("eth_getLogs");
 					tokio::time::sleep(TIP_RETRY_DELAY * tip_checks).await;
 				},
 				Err(err) if short && !(from < to && limits_the_range(&err)) => {
+					self.retry_all("eth_getLogs");
 					errors += 1;
 					let delay = retry_delay(errors);
 					tracing::warn!(from, to, "eth_getLogs failed, retrying in {delay:?}: {err}");
@@ -262,7 +298,7 @@ impl AllTopicsProvider {
 			.event_signature(self.topics.clone())
 			.at_block_hash(tip.header.hash);
 		let answer = self
-			.first_answer(|client| {
+			.first_answer("eth_getLogs", |client| {
 				let request = &request;
 				async move { Ok(client.get_inner_provider().get_logs(request).await?) }
 			})
@@ -297,6 +333,7 @@ impl AllTopicsProvider {
 			if !short {
 				return Err(ProviderError::CustomError(format!("no RPC has the tip block {to}")));
 			}
+			self.retry_all("eth_getBlockByNumber");
 			misses += 1;
 			let delay = retry_delay(misses);
 			tracing::warn!(to, "no RPC has the tip block, reading it again in {delay:?}");
@@ -311,7 +348,7 @@ impl AllTopicsProvider {
 	async fn block_at(&self, number: u64) -> Option<Arc<AnyRpcBlock>> {
 		for attempt in 1..=TIP_RETRIES + 1 {
 			let answer = self
-				.first_answer(|client| async move {
+				.first_answer("eth_getBlockByNumber", |client| async move {
 					let block =
 						client.get_inner_provider().get_block_by_number(number.into()).await?;
 					block.map(Arc::new).ok_or_else(|| {
@@ -324,6 +361,7 @@ impl AllTopicsProvider {
 				Err(err) => tracing::warn!(number, "reading the block failed: {err}"),
 			}
 			if attempt <= TIP_RETRIES {
+				self.retry_all("eth_getBlockByNumber");
 				tokio::time::sleep(TIP_RETRY_DELAY * attempt).await;
 			}
 		}
@@ -409,7 +447,9 @@ impl ChainProvider for AllTopicsProvider {
 	}
 
 	async fn get_latest_block(&self) -> Result<Option<Arc<AnyRpcBlock>>, ProviderError> {
-		let block = self.first_answer(|client| client.get_latest_block()).await?;
+		let block = self
+			.first_answer("eth_getBlockByNumber", |client| client.get_latest_block())
+			.await?;
 		if let Some(block) = &block {
 			self.tip_seen.fetch_max(block.header.number, Ordering::Relaxed);
 		}
@@ -417,7 +457,7 @@ impl ChainProvider for AllTopicsProvider {
 	}
 
 	async fn get_block_number(&self) -> Result<U64, ProviderError> {
-		self.first_answer(|client| client.get_block_number()).await
+		self.first_answer("eth_blockNumber", |client| client.get_block_number()).await
 	}
 
 	async fn get_logs(&self, filter: &RindexerEventFilter) -> Result<Vec<Log>, ProviderError> {
@@ -449,8 +489,10 @@ impl ChainProvider for AllTopicsProvider {
 		block_numbers: &[U64],
 		include_txs: bool,
 	) -> Result<Vec<AnyRpcBlock>, ProviderError> {
-		self.first_answer(|client| client.get_block_by_number_batch(block_numbers, include_txs))
-			.await
+		self.first_answer("eth_getBlockByNumber", |client| {
+			client.get_block_by_number_batch(block_numbers, include_txs)
+		})
+		.await
 	}
 
 	async fn get_block_by_number_batch_with_size(
@@ -459,7 +501,7 @@ impl ChainProvider for AllTopicsProvider {
 		include_txs: bool,
 		rpc_batch_size: Option<usize>,
 	) -> Result<Vec<AnyRpcBlock>, ProviderError> {
-		self.first_answer(|client| {
+		self.first_answer("eth_getBlockByNumber", |client| {
 			client.get_block_by_number_batch_with_size(block_numbers, include_txs, rpc_batch_size)
 		})
 		.await
@@ -469,22 +511,28 @@ impl ChainProvider for AllTopicsProvider {
 		&self,
 		hashes: &[TxHash],
 	) -> Result<Vec<AnyTransactionReceipt>, ProviderError> {
-		self.first_answer(|client| client.get_tx_receipts_batch(hashes)).await
+		self.first_answer("eth_getTransactionReceipt", |client| {
+			client.get_tx_receipts_batch(hashes)
+		})
+		.await
 	}
 
 	async fn trace_block(
 		&self,
 		block_number: U64,
 	) -> Result<Vec<LocalizedTransactionTrace>, ProviderError> {
-		self.first_answer(|client| client.trace_block(block_number)).await
+		self.first_answer("trace_block", |client| client.trace_block(block_number))
+			.await
 	}
 
 	async fn debug_trace_block_by_number(
 		&self,
 		block_number: U64,
 	) -> Result<Vec<LocalizedTransactionTrace>, ProviderError> {
-		self.first_answer(|client| client.debug_trace_block_by_number(block_number))
-			.await
+		self.first_answer("debug_traceBlockByNumber", |client| {
+			client.debug_trace_block_by_number(block_number)
+		})
+		.await
 	}
 
 	async fn eth_call(
@@ -493,7 +541,7 @@ impl ChainProvider for AllTopicsProvider {
 		data: Bytes,
 		block_number: u64,
 	) -> Result<String, ProviderError> {
-		self.first_answer(|client| client.eth_call(to, data.clone(), block_number))
+		self.first_answer("eth_call", |client| client.eth_call(to, data.clone(), block_number))
 			.await
 	}
 
@@ -502,7 +550,8 @@ impl ChainProvider for AllTopicsProvider {
 		to: alloy::primitives::Address,
 		data: Bytes,
 	) -> Result<String, ProviderError> {
-		self.first_answer(|client| client.eth_call_latest(to, data.clone())).await
+		self.first_answer("eth_call", |client| client.eth_call_latest(to, data.clone()))
+			.await
 	}
 }
 

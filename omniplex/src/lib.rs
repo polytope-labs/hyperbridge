@@ -7,6 +7,7 @@ pub mod failover;
 pub mod handlers;
 pub mod manifest;
 pub mod metadata;
+pub mod metrics;
 pub mod provider;
 pub mod registry;
 pub mod services;
@@ -37,6 +38,16 @@ use crate::{
 /** How long each of a chain's several nodes gets at startup to answer the chain-id check of
  * rindexer's client. */
 const CLIENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/** How a run reports on itself. */
+#[derive(Debug, Clone)]
+pub struct RunOptions {
+	/** Where `/metrics` and `/health` are served, if anywhere. */
+	pub metrics_listen: Option<std::net::SocketAddr>,
+	/** How long a chain's synced block may stay put while its tip moves before the chain is
+	 * unhealthy. */
+	pub stall_after: std::time::Duration,
+}
 
 /** Services shared by every handler. */
 pub struct Indexer {
@@ -94,6 +105,7 @@ pub async fn run(
 	run_dir: &Path,
 	selected: &[String],
 	end_blocks: &[(String, u64)],
+	options: &RunOptions,
 ) -> anyhow::Result<()> {
 	let mut config = Config::load(config_path)?;
 	for name in selected {
@@ -109,6 +121,12 @@ pub async fn run(
 		chain.end_block = Some(*block);
 	}
 	let indexed = indexed_chains(&config, selected, end_blocks);
+	// Up before anything can stall, so a process that is stuck starting is seen too.
+	let health =
+		Arc::new(metrics::Health::new(indexed.iter().map(|c| c.to_string()), options.stall_after));
+	if let Some(listen) = options.metrics_listen {
+		metrics::serve(listen, health.clone()).await?;
+	}
 
 	// Each chain's batch holds a connection for its transaction, and rindexer's default pool
 	// is 10. Leave room for each chain's upkeep, the flusher and the watchlist.
@@ -219,10 +237,10 @@ pub async fn run(
 		}
 		let topics = routes[&network.name].topics().into_iter().collect();
 		let distance = chain.config.reorg_safe_distance;
-		providers.insert(
-			network.name.clone(),
-			Arc::new(provider::AllTopicsProvider::new(clients, topics, distance)),
-		);
+		let labels = metrics::RpcLabels::new(&network.name, &chain.rpc_urls);
+		let provider =
+			provider::AllTopicsProvider::new(clients, topics, distance).with_labels(labels);
+		providers.insert(network.name.clone(), Arc::new(provider));
 	}
 
 	let indexer = Arc::new(Indexer {
@@ -248,9 +266,7 @@ pub async fn run(
 		&providers,
 		&mut registry,
 	)?;
-	if !explorer {
-		registry::spawn_upkeep(indexer.clone(), &routes);
-	}
+	registry::spawn_upkeep(indexer.clone(), &routes, health.clone());
 
 	start_rindexer(StartDetails {
 		manifest_path: &manifest_path,
@@ -267,7 +283,7 @@ pub async fn run(
 	.map_err(|e| anyhow!("rindexer: {e:?}"))?;
 	// With end blocks nothing goes live, so rindexer returns once history is done.
 	if !end_blocks.is_empty() && !explorer {
-		registry::finish_upkeep(&indexer, &routes).await;
+		registry::finish_upkeep(&indexer, &routes, &health).await;
 	}
 	Ok(())
 }

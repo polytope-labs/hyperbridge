@@ -21,8 +21,9 @@ use alloy::{
 };
 use tower_service::Service;
 
-use crate::errors::{
-	error_answer, is_answer, is_failed_execution, is_refusal, lacks_method, not_served,
+use crate::{
+	errors::{error_answer, is_answer, is_failed_execution, is_refusal, lacks_method, not_served},
+	metrics::RpcLabels,
 };
 
 /** The method that runs a contract. Its error answer is the call's own failure. */
@@ -68,11 +69,36 @@ impl Failover {
 pub struct FailoverTransport {
 	transports: Arc<Vec<Http<reqwest::Client>>>,
 	failover: Arc<Failover>,
+	labels: RpcLabels,
+	/** Whether the client's retry layer sends an outcome again, for the retry count. */
+	retried: fn(&TransportError) -> bool,
 }
 
 impl FailoverTransport {
 	pub fn new(transports: Vec<Http<reqwest::Client>>) -> Self {
-		Self { transports: Arc::new(transports), failover: Default::default() }
+		Self {
+			transports: Arc::new(transports),
+			failover: Default::default(),
+			labels: Default::default(),
+			retried: |_| false,
+		}
+	}
+
+	/** Counts each attempt in the RPC metrics under `labels`, with an outcome the client's
+	 * retry layer sends again, by `retried`, counted as a retry. */
+	pub fn with_metrics(mut self, labels: RpcLabels, retried: fn(&TransportError) -> bool) -> Self {
+		self.labels = labels;
+		self.retried = retried;
+		self
+	}
+}
+
+/** The method a request's metrics name: its own, or `batch` for several. */
+fn method_label(request: &RequestPacket) -> String {
+	let mut methods = request.method_names();
+	match (methods.next(), methods.next()) {
+		(Some(method), None) => method.to_string(),
+		_ => "batch".to_string(),
 	}
 }
 
@@ -90,11 +116,14 @@ impl Service<RequestPacket> for FailoverTransport {
 		Box::pin(async move {
 			let several = this.transports.len() > 1;
 			let is_call = request.method_names().all(|method| method == CALL);
+			let method = method_label(&request);
 			let (mut unserved, mut failure, mut refused, mut lacking) = (None, None, None, None);
 			// Whether an RPC before this one failed, rather than only refused the request.
 			let mut failed_over = false;
-			for index in this.failover.order(this.transports.len()) {
+			let order: Vec<usize> = this.failover.order(this.transports.len()).collect();
+			for (attempt, &index) in order.iter().enumerate() {
 				let mut transport = this.transports[index].clone();
+				this.labels.request(index, &method);
 				let outcome = transport.call(request.clone()).await;
 				let answer = match &outcome {
 					Ok(response) => response.as_error().cloned(),
@@ -111,6 +140,10 @@ impl Service<RequestPacket> for FailoverTransport {
 						this.failover.answered(index);
 					}
 					return outcome;
+				}
+				this.labels.error(index, &method);
+				if attempt + 1 < order.len() {
+					this.labels.retry(index, &method);
 				}
 				// An HTTP error says the RPC itself is unwell or unwilling, whatever its body.
 				let refused_only =
@@ -131,20 +164,30 @@ impl Service<RequestPacket> for FailoverTransport {
 					tracing::warn!(rpc = index, "RPC {problem}, trying the next: {reason}");
 				}
 				// The first outcome of each kind is kept, unless a later failure says more.
-				let says_more =
-					|kept: &Result<ResponsePacket, TransportError>| match (kept, &outcome) {
-						(Err(kept), Err(err)) => retry_rank(kept) < retry_rank(err),
-						_ => false,
-					};
+				let says_more = |(_, kept): &(usize, Result<ResponsePacket, TransportError>)| match (
+					kept, &outcome,
+				) {
+					(Err(kept), Err(err)) => retry_rank(kept) < retry_rank(err),
+					_ => false,
+				};
 				if kept.as_ref().is_none_or(says_more) {
-					*kept = Some(outcome);
+					*kept = Some((index, outcome));
 				}
 			}
-			unserved
-				.or(failure)
-				.or(refused)
-				.or(lacking)
-				.unwrap_or_else(|| Err(TransportErrorKind::custom_str("no RPC URLs")))
+			let Some((index, outcome)) = unserved.or(failure).or(refused).or(lacking) else {
+				return Err(TransportErrorKind::custom_str("no RPC URLs"));
+			};
+			// The retry layer reads an error answer as an error too.
+			let retried = match &outcome {
+				Ok(response) => response.as_error().is_some_and(|answer| {
+					(this.retried)(&TransportError::ErrorResp(answer.clone()))
+				}),
+				Err(err) => (this.retried)(err),
+			};
+			if retried {
+				this.labels.retry(index, &method);
+			}
+			outcome
 		})
 	}
 }

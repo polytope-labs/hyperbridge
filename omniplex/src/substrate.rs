@@ -19,6 +19,7 @@ use crate::{
 	chains::Chain,
 	errors::{is_transient, lacks_method, not_served, Retry},
 	failover::Failover,
+	metrics::RpcLabels,
 };
 
 sol! {
@@ -139,6 +140,7 @@ pub struct SubstrateRpc {
 	urls: Arc<Vec<String>>,
 	failover: Arc<Failover>,
 	http: reqwest::Client,
+	labels: RpcLabels,
 }
 
 impl SubstrateRpc {
@@ -157,7 +159,18 @@ impl SubstrateRpc {
 				}
 			})
 			.collect();
-		Self { urls: Arc::new(urls), failover: Default::default(), http }
+		Self {
+			urls: Arc::new(urls),
+			failover: Default::default(),
+			http,
+			labels: Default::default(),
+		}
+	}
+
+	/** Counts each request in the RPC metrics under `labels`. */
+	pub fn with_labels(mut self, labels: RpcLabels) -> Self {
+		self.labels = labels;
+		self
 	}
 
 	/**
@@ -190,7 +203,10 @@ impl SubstrateRpc {
 		let mut attempt = 0;
 		let response: Value = 'answered: loop {
 			let (mut unserved, mut lacking, mut failure) = (None, None, None);
-			for index in self.failover.order(self.urls.len()) {
+			let order: Vec<usize> = self.failover.order(self.urls.len()).collect();
+			let mut failed = vec![];
+			for (position, &index) in order.iter().enumerate() {
+				self.labels.request(index, method);
 				match self.post(index, &body).await {
 					Ok(response) => match error_of(&response).map(error_answer) {
 						Some(answer) if lacks_method(&answer) => {
@@ -212,7 +228,12 @@ impl SubstrateRpc {
 					},
 					Err(err) => {
 						failure.get_or_insert(err);
+						failed.push(index);
 					},
+				}
+				self.labels.error(index, method);
+				if position + 1 < order.len() {
+					self.labels.retry(index, method);
 				}
 			}
 			if let Some(response) = unserved {
@@ -225,6 +246,10 @@ impl SubstrateRpc {
 			};
 			if attempt == 3 {
 				return Err(anyhow::Error::new(err).context(method.to_string()));
+			}
+			// The last node to fail is sent the request again too.
+			if let Some(&last) = failed.last().filter(|last| Some(*last) == order.last()) {
+				self.labels.retry(last, method);
 			}
 			tracing::warn!(method, "substrate rpc failed, retrying: {err}");
 			tokio::time::sleep(delay).await;

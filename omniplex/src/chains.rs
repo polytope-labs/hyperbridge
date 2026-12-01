@@ -14,6 +14,7 @@ use crate::{
 	config::{env_key, env_urls, ChainConfig, ChainKind},
 	errors::is_failed_execution,
 	failover::FailoverTransport,
+	metrics::RpcLabels,
 	substrate::SubstrateRpc,
 };
 
@@ -46,11 +47,13 @@ impl Chain {
 		http: &reqwest::Client,
 	) -> anyhow::Result<Self> {
 		let rpc_urls = config.rpc_urls(name)?;
-		let provider = reader(&rpc_urls)?;
+		let provider = reader(&rpc_urls, RpcLabels::new(name, &rpc_urls))?;
 		let substrate = match config.kind {
 			ChainKind::Substrate => {
 				let urls = env_urls(&format!("{}_SUBSTRATE", env_key(name)))?;
-				Some(SubstrateRpc::new(&urls, http.clone()))
+				Some(
+					SubstrateRpc::new(&urls, http.clone()).with_labels(RpcLabels::new(name, &urls)),
+				)
 			},
 			ChainKind::Evm => None,
 		};
@@ -72,7 +75,7 @@ impl Chain {
  * The client handlers read with: every request times out and fails over between the URLs, and
  * rate limits are retried.
  */
-fn reader(urls: &[String]) -> anyhow::Result<DynProvider> {
+fn reader(urls: &[String], labels: RpcLabels) -> anyhow::Result<DynProvider> {
 	// alloy's own reqwest, which its HTTP transport takes.
 	let http = alloy::transports::http::reqwest::Client::builder()
 		.timeout(REQUEST_TIMEOUT)
@@ -87,9 +90,9 @@ fn reader(urls: &[String]) -> anyhow::Result<DynProvider> {
 		COMPUTE_UNITS_PER_SECOND,
 		RateLimits,
 	);
-	let client = ClientBuilder::default()
-		.layer(retries)
-		.transport(FailoverTransport::new(transports), false);
+	let transport =
+		FailoverTransport::new(transports).with_metrics(labels, |err| RateLimits.should_retry(err));
+	let client = ClientBuilder::default().layer(retries).transport(transport, false);
 	Ok(ProviderBuilder::new().connect_client(client).erased())
 }
 

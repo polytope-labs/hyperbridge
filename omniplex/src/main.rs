@@ -20,6 +20,14 @@ struct Cli {
 	/// commas. For checking parity with SubQuery at a copy's heights.
 	#[arg(long, env = "INDEXER_END_BLOCKS", value_delimiter = ',', value_parser = parse_end_block)]
 	end_blocks: Vec<(String, u64)>,
+	/// Where a run serves Prometheus `/metrics` and `/health`, or `off`. Processes that share a
+	/// host need an address each.
+	#[arg(long, env = "INDEXER_METRICS_LISTEN", default_value = "0.0.0.0:8080")]
+	metrics_listen: String,
+	/// Seconds a chain's synced block may stay put while its tip moves before `/health` fails.
+	/// A quiet chain, whose tip doesn't move, never fails it.
+	#[arg(long, env = "INDEXER_STALL_AFTER", default_value_t = 900)]
+	stall_after: u64,
 	#[command(subcommand)]
 	command: Option<Command>,
 }
@@ -49,7 +57,15 @@ async fn main() -> anyhow::Result<()> {
 	let cli = Cli::parse();
 	let config = || cli.config.as_deref().context("--config or INDEXER_CONFIG is required");
 	match cli.command {
-		None => omniplex::run(config()?, &cli.run_dir, &cli.chains, &cli.end_blocks).await,
+		None => {
+			let metrics_listen = omniplex::metrics::parse_listen(&cli.metrics_listen)
+				.map_err(|e| anyhow::anyhow!("--metrics-listen: {e}"))?;
+			let options = omniplex::RunOptions {
+				metrics_listen,
+				stall_after: std::time::Duration::from_secs(cli.stall_after),
+			};
+			omniplex::run(config()?, &cli.run_dir, &cli.chains, &cli.end_blocks, &options).await
+		},
 		Some(Command::ImportSubquery { ref new_chains }) =>
 			omniplex::import_subquery(config()?, new_chains).await,
 		Some(Command::ExplorerApi { listen }) => omniplex::explorer_api::serve(listen).await,

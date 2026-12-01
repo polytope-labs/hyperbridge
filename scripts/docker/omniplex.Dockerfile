@@ -9,4 +9,7 @@ COPY ./omniplex/config ./config
 
 ENV INDEXER_RUN_DIR=/omniplex/run
 
+# Prometheus /metrics and /health (INDEXER_METRICS_LISTEN).
+EXPOSE 8080
+
 ENTRYPOINT ["omniplex"]

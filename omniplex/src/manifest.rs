@@ -113,6 +113,10 @@ pub fn build(
 		"networks": networks,
 		"storage": { "postgres": { "enabled": true, "disable_create_tables": true } },
 		"contracts": contracts,
+		// rindexer always starts a health server, on 8080 unless told otherwise. Omniplex
+		// serves its own `/health` and `/metrics`, rindexer's metrics included, so rindexer's
+		// takes a free port instead of colliding with it or with another process.
+		"global": { "health_port": 0 },
 	})
 }
 

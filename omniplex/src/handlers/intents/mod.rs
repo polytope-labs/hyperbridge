@@ -424,7 +424,7 @@ pub fn filled_commitment(log: &alloy::primitives::Log) -> Option<B256> {
 	None
 }
 
-struct OrderFilled;
+pub struct OrderFilled;
 
 #[async_trait]
 impl EventHandler for OrderFilled {
@@ -437,7 +437,7 @@ impl EventHandler for OrderFilled {
 	}
 }
 
-struct PartialFill;
+pub struct PartialFill;
 
 #[async_trait]
 impl EventHandler for PartialFill {
@@ -581,7 +581,8 @@ impl EventHandler for DustSwept {
 	}
 }
 
-struct BidPlaced;
+/** `intentsCoprocessor.BidPlaced` on Hyperbridge: one `filler_bids` row per bid. */
+pub struct BidPlaced;
 
 #[async_trait]
 impl EventHandler for BidPlaced {

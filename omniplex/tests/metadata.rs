@@ -116,20 +116,53 @@ async fn listen(url: &str) -> (tokio_postgres::Client, UnboundedReceiver<String>
 	(listener, notifications)
 }
 
+/**
+ * A database of a notify test's own. LISTEN and NOTIFY are per database, so tests running at
+ * once don't hear each other's notifications.
+ */
+struct OwnDatabase {
+	admin: tokio_postgres::Client,
+	name: String,
+	url: String,
+}
+
+impl OwnDatabase {
+	async fn create(test: &str) -> Option<Self> {
+		let url = std::env::var("INDEXER_TEST_DATABASE_URL").ok()?;
+		let (admin, connection) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+		tokio::spawn(connection);
+		let name = format!("notify_{test}_{}", std::process::id());
+		admin
+			.batch_execute(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
+			.await
+			.unwrap();
+		admin.batch_execute(&format!("CREATE DATABASE {name}")).await.unwrap();
+		let url = format!("{}/{name}", url.rsplit_once('/').unwrap().0);
+		Some(Self { admin, name, url })
+	}
+
+	async fn client(&self) -> tokio_postgres::Client {
+		let (client, connection) = tokio_postgres::connect(&self.url, NoTls).await.unwrap();
+		tokio::spawn(connection);
+		client
+	}
+
+	async fn drop(self) {
+		let drop = format!("DROP DATABASE {} WITH (FORCE)", self.name);
+		self.admin.batch_execute(&drop).await.unwrap();
+	}
+}
+
 /** omnihedron reads the schema at startup, so a new chain's table is announced on the channel
  * omnihedron listens on, and only when the table is new. */
 #[tokio::test]
 async fn a_new_metadata_table_tells_omnihedron_to_reload() {
-	let Ok(url) = std::env::var("INDEXER_TEST_DATABASE_URL") else { return };
-	let Some(mut client) = database().await else { return };
-	let (_listener, mut notifications) = listen(&url).await;
+	let Some(database) = OwnDatabase::create("metadata_table").await else { return };
+	let mut client = database.client().await;
+	omniplex::db::apply_migrations(&mut client).await.unwrap();
+	let (_listener, mut notifications) = listen(&database.url).await;
 
 	let chain = "Hyperbridge (Notify Test)";
-	client
-		.batch_execute(&format!("DROP TABLE IF EXISTS {}", table(chain)))
-		.await
-		.unwrap();
-
 	let db = client.transaction().await.unwrap();
 	register(&db, &table(chain), chain).await.unwrap();
 	db.commit().await.unwrap();
@@ -139,8 +172,7 @@ async fn a_new_metadata_table_tells_omnihedron_to_reload() {
 	register(&db, &table(chain), chain).await.unwrap();
 	db.commit().await.unwrap();
 	assert_eq!(next(&mut notifications).await, None, "an existing table is not announced");
-
-	client.batch_execute(&format!("DROP TABLE {}", table(chain))).await.unwrap();
+	database.drop().await;
 }
 
 /**
@@ -150,16 +182,13 @@ async fn a_new_metadata_table_tells_omnihedron_to_reload() {
  */
 #[tokio::test]
 async fn an_applied_migration_tells_omnihedron_to_reload() {
-	let Ok(url) = std::env::var("INDEXER_TEST_DATABASE_URL") else { return };
-	let Some(mut client) = database().await else { return };
-	let (_listener, mut notifications) = listen(&url).await;
-	// 0005 drops a NOT NULL and sets comments, so it applies again just as it did.
-	client
-		.execute("DELETE FROM indexer.migrations WHERE name = '0005_orderbook_bids'", &[])
-		.await
-		.unwrap();
+	let Some(database) = OwnDatabase::create("migrations").await else { return };
+	let (_listener, mut notifications) = listen(&database.url).await;
+	let mut client = database.client().await;
 	omniplex::db::apply_migrations(&mut client).await.unwrap();
 	assert_eq!(next(&mut notifications).await.as_deref(), Some("schema_updated"));
+	assert_eq!(next(&mut notifications).await, None, "one notification for the run");
 	omniplex::db::apply_migrations(&mut client).await.unwrap();
 	assert_eq!(next(&mut notifications).await, None, "nothing applied, nothing announced");
+	database.drop().await;
 }

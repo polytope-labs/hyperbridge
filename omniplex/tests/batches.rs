@@ -406,7 +406,7 @@ async fn a_batch_reads_its_recent_fills_bids_in_one_request() {
 	op.extend(Vec::<u8>::new().encode());
 	op.extend(vec![9u8; 65].encode());
 	let (url, requests) = orderbook(format!(
-		r#"{{"data":{{"serverInfo":{{"bidTtlSecs":600}},"c0":[{{"userOp":"0x{}"}}]}}}}"#,
+		r#"{{"data":{{"serverInfo":{{"bidTtlSecs":600}},"c0":[{{"leg":0,"userOp":"0x{}"}}]}}}}"#,
 		hex::encode(op)
 	))
 	.await;

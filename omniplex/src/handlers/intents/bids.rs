@@ -4,20 +4,28 @@
 
 use std::{
 	collections::{HashMap, HashSet},
-	sync::atomic::Ordering,
+	fmt,
+	ops::RangeInclusive,
 	time::{Duration, Instant},
 };
 
 use alloy::primitives::{keccak256, Address, B256};
 use codec::{Compact, Decode, DecodeAll};
-use serde::Deserialize;
+use futures::{future::BoxFuture, FutureExt, StreamExt};
+use serde::{
+	de::{IgnoredAny, MapAccess, SeqAccess, Visitor},
+	Deserialize, Deserializer,
+};
 use serde_json::{json, Value};
 use tokio_postgres::Transaction;
 
 use crate::{
 	chains::Chain,
 	registry::LogMeta,
-	services::prices::Orderbook,
+	services::{
+		lenient::{Object, Scalar},
+		prices::{GraphqlAnswer, GraphqlFailure, Orderbook, MAX_ANSWER_BYTES},
+	},
 	substrate::{ss58, SubstrateRpc},
 };
 
@@ -164,16 +172,28 @@ pub async fn drop_orderbook_copy(
 
 /** How long the orderbook serves a bid, until it reports its own `serverInfo.bidTtlSecs`. */
 pub const DEFAULT_BID_TTL_SECS: u64 = 600;
+/**
+ * The bounds a reported `bidTtlSecs` is held to. Past the upper one, a chain catching up on
+ * history would ask about every fill; below the lower one, live fills would go unread.
+ */
+pub const BID_TTL_BOUNDS: RangeInclusive<u64> = 60..=3600;
 /** The most bids stored on one order from one read. The orderbook serves them best first. */
 pub const MAX_ORDERBOOK_BIDS: usize = 64;
-/** How many orders one request reads the bids of. */
-pub const ORDERS_PER_REQUEST: usize = 50;
+/** The most of those from one solver on one leg, so one solver's bids can't hide the rest. */
+pub const MAX_BIDS_PER_SOLVER_LEG: usize = 8;
+/** How many orders one request reads the bids of. An answer too large is read in halves. */
+pub const ORDERS_PER_REQUEST: usize = 10;
+/** How many requests a read has in flight at once. */
+const CONCURRENT_REQUESTS: usize = 4;
 /**
- * How long a read of orders' bids may take. It runs before the batch's transactions open, so
- * the chain's indexing waits on it.
+ * How long a whole read of a batch's bids may take. It runs before the batch's transactions
+ * open, so the chain's indexing waits on it.
  */
-const BIDS_TIMEOUT: Duration = Duration::from_secs(2);
-/** How long reads of orders' bids stop after one fails, so a dead orderbook costs one wait. */
+pub const BIDS_DEADLINE: Duration = Duration::from_secs(3);
+/**
+ * How long reads stop after one couldn't reach the orderbook, for every chain, so an outage
+ * costs one wait.
+ */
 pub const BIDS_FAILURE_PAUSE: Duration = Duration::from_secs(10);
 
 /** The bids the orderbook served on the orders a batch fills, by commitment. */
@@ -183,7 +203,7 @@ pub type OrderbookBids = HashMap<B256, Vec<OrderbookBid>>;
 fn bids_query(count: usize) -> String {
 	let params: Vec<String> = (0..count).map(|i| format!("$c{i}: Bytes!")).collect();
 	let fields: Vec<String> = (0..count)
-		.map(|i| format!("c{i}: bids(commitment: $c{i}) {{ userOp }}"))
+		.map(|i| format!("c{i}: bids(commitment: $c{i}) {{ leg userOp }}"))
 		.collect();
 	format!(
 		"query Bids({}) {{ serverInfo {{ bidTtlSecs }} {} }}",
@@ -192,16 +212,154 @@ fn bids_query(count: usize) -> String {
 	)
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ServerInfo {
-	bid_ttl_secs: u64,
+/**
+ * A bids query's `data`: the TTL `serverInfo` reports, and each order's bids by the index in
+ * its alias. Read without failing on any one order's value, and without keeping what it skips.
+ */
+#[derive(Default)]
+struct BidsData {
+	ttl_secs: Option<u64>,
+	orders: HashMap<usize, ServedBids>,
 }
 
-#[derive(Deserialize)]
+impl<'de> Deserialize<'de> for BidsData {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		struct DataVisitor;
+
+		impl<'de> Visitor<'de> for DataVisitor {
+			type Value = BidsData;
+
+			fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+				f.write_str("a bids query's data")
+			}
+
+			fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<BidsData, A::Error> {
+				let mut data = BidsData::default();
+				while let Some(key) = map.next_key::<String>()? {
+					let order = key.strip_prefix('c').and_then(|index| index.parse::<usize>().ok());
+					if key == "serverInfo" {
+						let info = map.next_value::<Object<ServerInfo>>()?;
+						data.ttl_secs = info.0.and_then(|info| info.bid_ttl_secs.int());
+					} else if let Some(index) = order {
+						data.orders.insert(index, map.next_value()?);
+					} else {
+						map.next_value::<IgnoredAny>()?;
+					}
+				}
+				Ok(data)
+			}
+		}
+
+		deserializer.deserialize_map(DataVisitor)
+	}
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ServerInfo {
+	#[serde(default)]
+	bid_ttl_secs: Scalar,
+}
+
+#[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ServedBid {
-	user_op: String,
+	#[serde(default)]
+	leg: Scalar,
+	#[serde(default)]
+	user_op: Scalar,
+}
+
+impl ServedBid {
+	/** The bid and the leg it quotes, or `None` for an entry that isn't a decodable bid. */
+	fn decode(self) -> Option<(OrderbookBid, u64)> {
+		let leg = self.leg.int()?;
+		let op = hex::decode(self.user_op.text()?.trim_start_matches("0x")).ok()?;
+		Some((OrderbookBid::decode(op)?, leg))
+	}
+}
+
+/**
+ * One order's bids as the orderbook served them, best first, kept within
+ * [`MAX_BIDS_PER_SOLVER_LEG`] and [`MAX_ORDERBOOK_BIDS`] as they're read.
+ */
+#[derive(Debug, Default)]
+struct ServedBids {
+	bids: Vec<OrderbookBid>,
+	/** Entries that weren't a bid, such as an op that doesn't decode. A value that isn't a list
+	 * counts as one. */
+	skipped: usize,
+	/** Bids left out by the caps. */
+	capped: usize,
+}
+
+impl<'de> Deserialize<'de> for ServedBids {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		struct BidsVisitor;
+
+		impl<'de> Visitor<'de> for BidsVisitor {
+			type Value = ServedBids;
+
+			fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+				f.write_str("an order's bids")
+			}
+
+			fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<ServedBids, A::Error> {
+				let mut served = ServedBids::default();
+				let mut per_solver_leg: HashMap<(Address, u64), usize> = HashMap::new();
+				while let Some(entry) = seq.next_element::<Object<ServedBid>>()? {
+					let Some((bid, leg)) = entry.0.and_then(ServedBid::decode) else {
+						served.skipped += 1;
+						continue;
+					};
+					let share = per_solver_leg.entry((bid.solver, leg)).or_default();
+					if served.bids.len() >= MAX_ORDERBOOK_BIDS || *share >= MAX_BIDS_PER_SOLVER_LEG
+					{
+						served.capped += 1;
+						continue;
+					}
+					*share += 1;
+					served.bids.push(bid);
+				}
+				Ok(served)
+			}
+
+			fn visit_unit<E>(self) -> Result<ServedBids, E> {
+				Ok(ServedBids::default())
+			}
+
+			fn visit_none<E>(self) -> Result<ServedBids, E> {
+				Ok(ServedBids::default())
+			}
+
+			fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<ServedBids, A::Error> {
+				while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+				Ok(ServedBids { skipped: 1, ..Default::default() })
+			}
+
+			fn visit_str<E>(self, _: &str) -> Result<ServedBids, E> {
+				Ok(ServedBids { skipped: 1, ..Default::default() })
+			}
+
+			fn visit_u64<E>(self, _: u64) -> Result<ServedBids, E> {
+				Ok(ServedBids { skipped: 1, ..Default::default() })
+			}
+
+			fn visit_i64<E>(self, _: i64) -> Result<ServedBids, E> {
+				Ok(ServedBids { skipped: 1, ..Default::default() })
+			}
+
+			fn visit_f64<E>(self, _: f64) -> Result<ServedBids, E> {
+				Ok(ServedBids { skipped: 1, ..Default::default() })
+			}
+
+			fn visit_bool<E>(self, _: bool) -> Result<ServedBids, E> {
+				Ok(ServedBids { skipped: 1, ..Default::default() })
+			}
+		}
+
+		deserializer.deserialize_any(BidsVisitor)
+	}
 }
 
 /** A bid's `PackedUserOperation`, SCALE-encoded as Hyperbridge and the orderbook both take it. */
@@ -248,19 +406,23 @@ impl OrderbookBid {
  *
  * The orderbook serves a bid for `serverInfo.bidTtlSecs` from receipt, then deletes it, so it
  * holds no bid on an older fill, and a chain still in its history sends no requests. Each
- * order is read once, [`ORDERS_PER_REQUEST`] to a request, and keeps its first
- * [`MAX_ORDERBOOK_BIDS`] bids. The read is best-effort, as the orderbook's prices are: a
- * failure is logged, the orders keep the bids Hyperbridge has, and reads stop for
- * [`BIDS_FAILURE_PAUSE`]. An op that doesn't decode is skipped on its own.
+ * order is read once, [`ORDERS_PER_REQUEST`] to a request and [`CONCURRENT_REQUESTS`]
+ * requests at a time, all within [`BIDS_DEADLINE`].
+ *
+ * The read is best-effort, as the orderbook's prices are. An order or a bid the answer can't
+ * give is skipped on its own, and an answer carrying `errors` still gives its `data`. Only a
+ * read that can't reach the orderbook, or runs out of time, stops reads for
+ * [`BIDS_FAILURE_PAUSE`]; the orders it misses keep the bids Hyperbridge has.
  */
 pub async fn read_orderbook_bids(
 	orderbook: &Orderbook,
 	fills: impl IntoIterator<Item = (B256, u64)>,
 	now: u64,
 ) -> OrderbookBids {
-	let ttl = match orderbook.bid_ttl_secs.load(Ordering::Relaxed) {
-		0 => DEFAULT_BID_TTL_SECS,
-		ttl => ttl,
+	let (ttl, paused) = {
+		let reads = orderbook.bid_reads.lock().unwrap();
+		let paused = reads.paused_until.is_some_and(|until| until > Instant::now());
+		(reads.ttl_secs.unwrap_or(DEFAULT_BID_TTL_SECS), paused)
 	};
 	let mut seen = HashSet::new();
 	let orders: Vec<B256> = fills
@@ -271,69 +433,119 @@ pub async fn read_orderbook_bids(
 		.map(|(commitment, _)| commitment)
 		.collect();
 	let mut bids = OrderbookBids::new();
-	for chunk in orders.chunks(ORDERS_PER_REQUEST) {
-		let paused_until = *orderbook.bids_paused_until.lock().unwrap();
-		if paused_until.is_some_and(|until| until > Instant::now()) {
-			tracing::debug!(orders = chunk.len(), "orderbook bids not read: a recent read failed");
-			break;
+	if orders.is_empty() {
+		return bids;
+	}
+	if paused {
+		tracing::debug!(orders = orders.len(), "orderbook bids not read: a recent read failed");
+		return bids;
+	}
+	let deadline = tokio::time::Instant::now() + BIDS_DEADLINE;
+	let requests: Vec<_> = orders
+		.chunks(ORDERS_PER_REQUEST)
+		.map(|chunk| read_or_split(orderbook, chunk))
+		.collect();
+	let mut reads = futures::stream::iter(requests).buffer_unordered(CONCURRENT_REQUESTS);
+	let unreachable = loop {
+		match tokio::time::timeout_at(deadline, reads.next()).await {
+			Ok(Some(Ok(read))) => bids.extend(read),
+			Ok(Some(Err(err))) => break Some(format!("{err:#}")),
+			Ok(None) => break None,
+			Err(_) => break Some(format!("no answer within {}s", BIDS_DEADLINE.as_secs())),
 		}
-		match read_chunk(orderbook, chunk).await {
-			Ok(Some(read)) => bids.extend(read),
-			Ok(None) => break,
-			Err(err) => {
-				tracing::warn!(
-					orders = chunk.len(),
-					"could not read the orderbook's bids, pausing reads for {}s: {err:#}",
-					BIDS_FAILURE_PAUSE.as_secs()
-				);
-				*orderbook.bids_paused_until.lock().unwrap() =
-					Some(Instant::now() + BIDS_FAILURE_PAUSE);
-				break;
-			},
-		}
+	};
+	if let Some(reason) = unreachable {
+		tracing::warn!(
+			orders = orders.len(),
+			"could not read the orderbook's bids, pausing reads for {}s: {reason}",
+			BIDS_FAILURE_PAUSE.as_secs()
+		);
+		orderbook.bid_reads.lock().unwrap().paused_until =
+			Some(Instant::now() + BIDS_FAILURE_PAUSE);
 	}
 	bids
 }
 
-/** One request for `orders`' bids, or `None` when `HYPERFX_ORDERBOOK_URL` is unset. */
-async fn read_chunk(
-	orderbook: &Orderbook,
-	orders: &[B256],
-) -> anyhow::Result<Option<OrderbookBids>> {
-	let variables: serde_json::Map<String, Value> = orders
-		.iter()
-		.enumerate()
-		.map(|(i, commitment)| (format!("c{i}"), json!(commitment)))
-		.collect();
-	let Some(mut data) = orderbook
-		.graphql(&bids_query(orders.len()), Value::Object(variables), BIDS_TIMEOUT)
-		.await?
-	else {
-		return Ok(None);
-	};
-	let server_info: ServerInfo = serde_json::from_value(data["serverInfo"].take())?;
-	orderbook.bid_ttl_secs.store(server_info.bid_ttl_secs, Ordering::Relaxed);
-	let mut read = OrderbookBids::new();
-	for (i, commitment) in orders.iter().enumerate() {
-		let served: Vec<ServedBid> = serde_json::from_value(data[format!("c{i}")].take())?;
-		let bids: Vec<OrderbookBid> = served
-			.into_iter()
-			.filter_map(|served| {
-				let bid = hex::decode(served.user_op.trim_start_matches("0x"))
-					.ok()
-					.and_then(OrderbookBid::decode);
-				if bid.is_none() {
-					tracing::warn!(%commitment, "skipping an orderbook bid whose op doesn't decode");
-				}
-				bid
-			})
-			.take(MAX_ORDERBOOK_BIDS)
+/**
+ * One request for `orders`' bids. An answer over [`MAX_ANSWER_BYTES`] is read again in
+ * halves, down to one order, so one busy order costs only itself. Errs only when the
+ * orderbook can't be reached.
+ */
+fn read_or_split<'a>(
+	orderbook: &'a Orderbook,
+	orders: &'a [B256],
+) -> BoxFuture<'a, Result<OrderbookBids, reqwest::Error>> {
+	async move {
+		let variables: serde_json::Map<String, Value> = orders
+			.iter()
+			.enumerate()
+			.map(|(i, commitment)| (format!("c{i}"), json!(commitment)))
 			.collect();
-		if !bids.is_empty() {
-			read.insert(*commitment, bids);
+		let query = bids_query(orders.len());
+		let answer = orderbook.graphql(&query, Value::Object(variables), BIDS_DEADLINE).await;
+		match answer {
+			Ok(None) => Ok(OrderbookBids::new()),
+			Ok(Some(answer)) => Ok(take_answer(orderbook, orders, answer)),
+			Err(GraphqlFailure::Unreachable(err)) => Err(err),
+			Err(GraphqlFailure::TooLarge) if orders.len() > 1 => {
+				let (left, right) = orders.split_at(orders.len() / 2);
+				let (mut left, right) = futures::try_join!(
+					read_or_split(orderbook, left),
+					read_or_split(orderbook, right)
+				)?;
+				left.extend(right);
+				Ok(left)
+			},
+			Err(GraphqlFailure::TooLarge) => {
+				tracing::warn!(
+					commitment = %orders[0],
+					"the orderbook's bids on the order are over {MAX_ANSWER_BYTES} bytes; none stored"
+				);
+				Ok(OrderbookBids::new())
+			},
+			Err(failure @ GraphqlFailure::Malformed(_)) => {
+				tracing::warn!(
+					orders = orders.len(),
+					"could not read the orderbook's bids: {failure}"
+				);
+				Ok(OrderbookBids::new())
+			},
 		}
 	}
-	Ok(Some(read))
+	.boxed()
+}
+
+/** The bids an answer gives on `orders`, logging once per order what it left out. */
+fn take_answer(
+	orderbook: &Orderbook,
+	orders: &[B256],
+	answer: GraphqlAnswer<BidsData>,
+) -> OrderbookBids {
+	if let Some(summary) = answer.error_summary() {
+		tracing::warn!(
+			orders = orders.len(),
+			"the orderbook's bids answer has errors: {summary:?}"
+		);
+	}
+	let Some(data) = answer.data else { return OrderbookBids::new() };
+	if let Some(ttl) = data.ttl_secs {
+		let ttl = ttl.clamp(*BID_TTL_BOUNDS.start(), *BID_TTL_BOUNDS.end());
+		orderbook.bid_reads.lock().unwrap().ttl_secs = Some(ttl);
+	}
+	let mut read = OrderbookBids::new();
+	for (index, served) in data.orders {
+		let Some(commitment) = orders.get(index) else { continue };
+		if served.skipped > 0 {
+			tracing::warn!(%commitment, entries = served.skipped, "skipped orderbook entries that aren't bids");
+		}
+		if served.capped > 0 {
+			tracing::debug!(%commitment, bids = served.capped, "orderbook bids past the caps not stored");
+		}
+		if !served.bids.is_empty() {
+			read.insert(*commitment, served.bids);
+		}
+	}
+	read
 }
 
 /**
@@ -436,63 +648,227 @@ mod tests {
 		assert_eq!(
 			bids_query(2),
 			"query Bids($c0: Bytes!, $c1: Bytes!) { serverInfo { bidTtlSecs } \
-			 c0: bids(commitment: $c0) { userOp } c1: bids(commitment: $c1) { userOp } }"
+			 c0: bids(commitment: $c0) { leg userOp } c1: bids(commitment: $c1) { leg userOp } }"
 		);
+	}
+
+	/**
+	 * An orderbook on a local port that answers each request as `answer` says, from the
+	 * commitments it asks about. Returns the URL and a count of the requests.
+	 */
+	async fn orderbook_answering(
+		answer: impl Fn(Vec<String>) -> (u16, String) + Clone + Send + Sync + 'static,
+	) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+		use std::sync::{atomic::AtomicUsize, Arc};
+		let requests = Arc::new(AtomicUsize::new(0));
+		let counted = requests.clone();
+		let app = axum::Router::new().fallback(move |axum::Json(request): axum::Json<Value>| {
+			let (answer, counted) = (answer.clone(), counted.clone());
+			async move {
+				counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+				let variables = request["variables"].as_object().cloned().unwrap_or_default();
+				let mut orders: Vec<(usize, String)> = variables
+					.into_iter()
+					.map(|(name, value)| {
+						(name[1..].parse().unwrap(), value.as_str().unwrap().to_string())
+					})
+					.collect();
+				orders.sort();
+				let (status, body) = answer(orders.into_iter().map(|(_, c)| c).collect());
+				let status = axum::http::StatusCode::from_u16(status).unwrap();
+				(status, [("content-type", "application/json")], body)
+			}
+		});
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let url = format!("http://{}/graphql", listener.local_addr().unwrap());
+		tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+		(url, requests)
+	}
+
+	/** `data` giving each of `orders` the entries `entries(order)` returns, as JSON text. */
+	fn data(ttl: u64, orders: &[String], entries: impl Fn(&str) -> String) -> String {
+		let aliases: Vec<String> = orders
+			.iter()
+			.enumerate()
+			.map(|(i, order)| format!(r#""c{i}":{}"#, entries(order)))
+			.collect();
+		format!(r#"{{"serverInfo":{{"bidTtlSecs":{ttl}}},{}}}"#, aliases.join(","))
+	}
+
+	fn entry(leg: u64, op: &[u8]) -> String {
+		format!(r#"{{"leg":{leg},"userOp":"0x{}"}}"#, hex::encode(op))
+	}
+
+	fn paused(orderbook: &Orderbook) -> bool {
+		orderbook.bid_reads.lock().unwrap().paused_until.is_some()
 	}
 
 	#[tokio::test]
 	async fn orderbook_bids_are_read_once_per_order_while_the_orderbook_serves_them() {
-		use crate::failover::tests::{MockRpc, Reply};
 		let op = user_op(Address::repeat_byte(0xab), b"fillOrder");
-		let many: Vec<String> = (0..70u8)
-			.map(|i| {
-				format!(
-					r#"{{"userOp":"0x{}"}}"#,
-					hex::encode(user_op(Address::repeat_byte(i), b"x"))
-				)
-			})
-			.collect();
-		// The mock answers every request alike, so a request for more than two orders, or for
-		// one twice, would find no `c2` and fail.
-		let body = format!(
-			r#"{{"data":{{"serverInfo":{{"bidTtlSecs":900}},"c0":[{{"userOp":"0x{}"}},{{"userOp":"0x1234"}}],"c1":[{}]}}}}"#,
-			hex::encode(&op),
-			many.join(",")
-		);
-		let body: &'static str = Box::leak(body.into_boxed_str());
-		let mock = MockRpc::start(Reply::Body(body)).await;
-		let orderbook = Orderbook::new(Some(mock.url.clone()), reqwest::Client::new());
+		let entries = format!("[{},{{\"leg\":0,\"userOp\":\"0x1234\"}}]", entry(0, &op));
+		let (url, requests) = orderbook_answering(move |orders| {
+			(200, format!(r#"{{"data":{}}}"#, data(900, &orders, |_| entries.clone())))
+		})
+		.await;
+		let orderbook = Orderbook::new(Some(url), reqwest::Client::new());
 		let (a, b, old) = (B256::repeat_byte(1), B256::repeat_byte(2), B256::repeat_byte(3));
 		let now = 1_800_000_000;
 
 		// Past the default TTL nothing is asked, so the orderbook's own TTL is still unknown.
 		assert!(read_orderbook_bids(&orderbook, [(old, now - 700)], now).await.is_empty());
-		assert_eq!(orderbook.bid_ttl_secs.load(Ordering::Relaxed), 0);
-		// A partial and a full fill of `a`, a fill of `b`, and an old fill: `a` and `b` are read.
+		assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 0);
+		assert_eq!(orderbook.bid_reads.lock().unwrap().ttl_secs, None);
+		// A partial and a full fill of `a`, a fill of `b`, and an old fill: `a` and `b` are read,
+		// in one request, each without the op that doesn't decode.
 		let fills = [(a, now - 10), (b, now - 5), (a, now), (old, now - 700)];
 		let read = read_orderbook_bids(&orderbook, fills, now).await;
-		assert_eq!(read.len(), 2);
-		// The op that doesn't decode is skipped, and `b` keeps its best 64 of 70.
-		assert_eq!(read[&a], vec![OrderbookBid::decode(op.clone()).unwrap()]);
-		assert_eq!(read[&b].len(), MAX_ORDERBOOK_BIDS);
-		assert_eq!(read[&b][0].solver, Address::repeat_byte(0));
+		assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+		let expected = vec![OrderbookBid::decode(op.clone()).unwrap()];
+		assert_eq!((read.len(), &read[&a], &read[&b]), (2, &expected, &expected));
 		// The orderbook's own TTL now decides which fills are read.
-		assert_eq!(orderbook.bid_ttl_secs.load(Ordering::Relaxed), 900);
+		assert_eq!(orderbook.bid_reads.lock().unwrap().ttl_secs, Some(900));
 		assert_eq!(read_orderbook_bids(&orderbook, [(a, now - 700)], now).await.len(), 1);
 		assert!(read_orderbook_bids(&orderbook, [(a, now - 901)], now).await.is_empty());
-
-		// A failed read is no bids rather than an error, and pauses reads.
-		mock.set(Reply::Body(r#"{"errors":[{"message":"down"}],"data":null}"#));
-		assert!(read_orderbook_bids(&orderbook, [(a, now)], now).await.is_empty());
-		mock.set(Reply::Body(body));
-		assert!(read_orderbook_bids(&orderbook, [(a, now)], now).await.is_empty());
-		*orderbook.bids_paused_until.lock().unwrap() = None;
-		assert_eq!(read_orderbook_bids(&orderbook, [(a, now)], now).await.len(), 1);
-		mock.set(Reply::Status(503));
-		assert!(read_orderbook_bids(&orderbook, [(a, now)], now).await.is_empty());
-		assert!(orderbook.bids_paused_until.lock().unwrap().is_some());
 		let unset = Orderbook::new(None, reqwest::Client::new());
 		assert!(read_orderbook_bids(&unset, [(a, now)], now).await.is_empty());
+	}
+
+	/** One solver's bids on one leg can't fill an order's share, and an order keeps 64. */
+	#[tokio::test]
+	async fn an_order_keeps_a_few_bids_per_solver_and_leg() {
+		let busy = Address::repeat_byte(0xee);
+		let mut entries: Vec<String> = (0..12u8).map(|i| entry(0, &user_op(busy, &[i]))).collect();
+		entries.extend((0..3u8).map(|i| entry(1, &user_op(busy, &[i]))));
+		entries.extend((0..70u8).map(|i| entry(0, &user_op(Address::repeat_byte(i), b"x"))));
+		let entries = format!("[{}]", entries.join(","));
+		let (url, _) = orderbook_answering(move |orders| {
+			(200, format!(r#"{{"data":{}}}"#, data(600, &orders, |_| entries.clone())))
+		})
+		.await;
+		let orderbook = Orderbook::new(Some(url), reqwest::Client::new());
+		let order = B256::repeat_byte(1);
+		let read = read_orderbook_bids(&orderbook, [(order, 0)], 0).await;
+		let bids = &read[&order];
+		assert_eq!(bids.len(), MAX_ORDERBOOK_BIDS);
+		// 8 of the busy solver's 12 on leg 0, its 3 on leg 1, then the best 53 others.
+		assert_eq!(bids.iter().filter(|bid| bid.solver == busy).count(), 11);
+		assert_eq!(bids[11].solver, Address::repeat_byte(0));
+		assert_eq!(bids[63].solver, Address::repeat_byte(52));
+	}
+
+	/**
+	 * An answer the orderbook shouldn't give costs only what it breaks: no panic, no pause, and
+	 * one order's or one bid's odd value doesn't cost the rest.
+	 */
+	#[tokio::test]
+	async fn an_odd_answer_costs_only_what_it_breaks() {
+		let op = user_op(Address::repeat_byte(0xab), b"fillOrder");
+		let good = entry(0, &op);
+		let body = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+		let current = body.clone();
+		let (url, _) = orderbook_answering(move |_| (200, current.lock().unwrap().clone())).await;
+		let orderbook = Orderbook::new(Some(url), reqwest::Client::new());
+		let orders = [B256::repeat_byte(1), B256::repeat_byte(2), B256::repeat_byte(3)];
+		let read = |answer: String| {
+			*body.lock().unwrap() = answer;
+			read_orderbook_bids(&orderbook, orders.map(|order| (order, 0)), 0)
+		};
+
+		for answer in [r#"{"data":[]}"#, r#"{"data":1}"#, "not json", r#"{"data":null}"#, "[]"] {
+			assert!(read(answer.into()).await.is_empty(), "{answer}");
+		}
+		assert!(!paused(&orderbook), "an answer that arrived doesn't pause reads");
+
+		// One order's value is null, one's isn't a list, and the last has odd entries around a bid.
+		let odd = format!(
+			r#"{{"errors":[{{"message":"line\nbreak"}}],"data":{{"serverInfo":null,"c0":null,"c1":{{"leg":0}},"c2":[7,{{}},{{"leg":"0","userOp":"0x{op}"}},{{"leg":0,"userOp":[1]}},{good}],"c9":[{good}]}}}}"#,
+			op = hex::encode(&op)
+		);
+		let bids = read(odd).await;
+		assert_eq!(bids.len(), 1);
+		assert_eq!(bids[&orders[2]], vec![OrderbookBid::decode(op).unwrap()]);
+		assert_eq!(orderbook.bid_reads.lock().unwrap().ttl_secs, None);
+	}
+
+	#[tokio::test]
+	async fn a_reported_ttl_is_held_to_its_bounds() {
+		let ttl = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+		let reported = ttl.clone();
+		let (url, _) = orderbook_answering(move |orders| {
+			let ttl = reported.load(std::sync::atomic::Ordering::SeqCst);
+			(200, format!(r#"{{"data":{}}}"#, data(ttl, &orders, |_| "[]".into())))
+		})
+		.await;
+		let orderbook = Orderbook::new(Some(url), reqwest::Client::new());
+		for (served, held) in [(0, 60), (999_999, 3600), (900, 900)] {
+			ttl.store(served, std::sync::atomic::Ordering::SeqCst);
+			read_orderbook_bids(&orderbook, [(B256::ZERO, 0)], 0).await;
+			assert_eq!(orderbook.bid_reads.lock().unwrap().ttl_secs, Some(held));
+		}
+	}
+
+	/**
+	 * An answer over the cap is read again in halves, down to one order, and only an order
+	 * whose own bids pass the cap goes without.
+	 */
+	#[tokio::test]
+	async fn an_answer_over_the_cap_is_read_again_in_halves() {
+		let op = user_op(Address::repeat_byte(0xab), b"fillOrder");
+		let good = format!("[{}]", entry(0, &op));
+		let busy = B256::repeat_byte(9).to_string();
+		let (url, requests) = orderbook_answering(move |orders| {
+			if orders.len() > 1 || orders.contains(&busy) {
+				let padding = "x".repeat(crate::services::prices::MAX_ANSWER_BYTES);
+				return (200, format!(r#"{{"data":{{"padding":"{padding}"}}}}"#));
+			}
+			(200, format!(r#"{{"data":{}}}"#, data(600, &orders, |_| good.clone())))
+		})
+		.await;
+		let orderbook = Orderbook::new(Some(url), reqwest::Client::new());
+		let orders: Vec<B256> = [1, 2, 9, 4].into_iter().map(B256::repeat_byte).collect();
+		let read = read_orderbook_bids(&orderbook, orders.iter().map(|o| (*o, 0)), 0).await;
+		// 4 orders, then 2 and 2, then each alone.
+		assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 7);
+		let mut kept: Vec<B256> = read.keys().copied().collect();
+		kept.sort();
+		assert_eq!(kept, [orders[0], orders[1], orders[3]]);
+		assert!(!paused(&orderbook));
+	}
+
+	/**
+	 * A read has one deadline for all its requests, which run together, and an orderbook that
+	 * doesn't answer, or answers with an error status, pauses reads.
+	 */
+	#[tokio::test]
+	async fn an_orderbook_that_doesnt_answer_costs_one_deadline_then_pauses_reads() {
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let url = format!("http://{}/graphql", listener.local_addr().unwrap());
+		tokio::spawn(async move {
+			let mut held = vec![];
+			while let Ok((socket, _)) = listener.accept().await {
+				held.push(socket);
+			}
+		});
+		let orderbook = Orderbook::new(Some(url), reqwest::Client::new());
+		let orders = (0..25u8).map(|i| (B256::repeat_byte(i), 0));
+		let started = Instant::now();
+		assert!(read_orderbook_bids(&orderbook, orders.clone(), 0).await.is_empty());
+		let waited = started.elapsed();
+		assert!(
+			waited >= BIDS_DEADLINE && waited < BIDS_DEADLINE + Duration::from_secs(1),
+			"{waited:?}"
+		);
+		assert!(paused(&orderbook));
+		// While paused, nothing is asked.
+		let started = Instant::now();
+		assert!(read_orderbook_bids(&orderbook, orders, 0).await.is_empty());
+		assert!(started.elapsed() < Duration::from_millis(100));
+
+		let (url, _) = orderbook_answering(|_| (503, "{}".into())).await;
+		let orderbook = Orderbook::new(Some(url), reqwest::Client::new());
+		assert!(read_orderbook_bids(&orderbook, [(B256::ZERO, 0)], 0).await.is_empty());
+		assert!(paused(&orderbook));
 	}
 
 	fn place_bid(pallet: u8, commitment: B256, bid: B256, user_op: &[u8]) -> Vec<u8> {

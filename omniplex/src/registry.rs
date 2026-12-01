@@ -626,16 +626,17 @@ async fn run_hooks(
 	Ok(())
 }
 
-/** How often each chain's idle hooks and metadata catch up. */
+/** How often each chain's hooks, cursor and metadata catch up with the synced block. */
 const UPKEEP_INTERVAL: Duration = Duration::from_secs(15);
 
 /**
  * Work that follows the block rindexer has synced to rather than the logs, every
  * [`UPKEEP_INTERVAL`] per chain. rindexer only calls back for ranges that have logs, so on a
- * quiet chain the hooks would stop: they run here when the synced block is past the chain's
- * cursor. Then the synced block and the tip go to the health check and the metrics, and the
- * chain's metadata records how far it is indexed, once the chain's name is known. An explorer
- * keeps no metadata and runs its hooks only after batches, so it only reports its progress.
+ * quiet chain the hooks would stop and the cursor would stay put: when the synced block is
+ * past the chain's cursor, the hooks run here and the cursor moves to it. Then the synced
+ * block and the tip go to the health check and the metrics, and the chain's metadata records
+ * how far it is indexed, once the chain's name is known. An explorer keeps no metadata and
+ * runs its hooks only after batches, so it only reports its progress.
  */
 pub fn spawn_upkeep(
 	indexer: Arc<Indexer>,
@@ -679,7 +680,7 @@ struct Metadata {
 	described: bool,
 }
 
-/** Runs the idle hooks and records the chain's progress. */
+/** Catches the chain's hooks and cursor up with the synced block, and records its progress. */
 async fn upkeep(
 	indexer: &Indexer,
 	network: &str,
@@ -688,9 +689,9 @@ async fn upkeep(
 	metadata: &mut Metadata,
 ) {
 	let keeps_metadata = !indexer.config.explorer;
-	if keeps_metadata && !routes.hooks.is_empty() {
-		if let Err(err) = run_idle_hooks(indexer, network, routes).await {
-			tracing::warn!(%network, "idle hooks failed: {err:#}");
+	if keeps_metadata {
+		if let Err(err) = catch_up(indexer, network, routes).await {
+			tracing::warn!(%network, "catching the cursor up to the synced block failed: {err:#}");
 		}
 	}
 	let Ok(chain) = indexer.chain(network) else { return };
@@ -841,11 +842,13 @@ async fn read_progress(
 	Ok(synced.and_then(|s| s.parse::<u64>().ok()).filter(|b| *b > 0))
 }
 
-async fn run_idle_hooks(
-	indexer: &Indexer,
-	network: &str,
-	routes: &ChainRoutes,
-) -> anyhow::Result<()> {
+/**
+ * Runs the chain's hooks at the block rindexer has synced to, when that is past the chain's
+ * cursor, and moves the cursor there. rindexer records a synced block only once every log up
+ * to it is applied, so the cursor can say the whole block is. A chain without hooks only moves
+ * its cursor, so on a quiet chain it still tells how far the chain is indexed.
+ */
+async fn catch_up(indexer: &Indexer, network: &str, routes: &ChainRoutes) -> anyhow::Result<()> {
 	let chain = indexer.chain(network)?;
 	let _writing = routes.writing.lock().await;
 	let mut conn = indexer.db.raw_connection().await?;
@@ -870,28 +873,30 @@ async fn run_idle_hooks(
 		if cursor.is_some_and(|block| block as u64 >= synced) {
 			return Ok(());
 		}
-		let block = chain
-			.provider
-			.get_block_by_number(synced.into())
-			.await?
-			.ok_or_else(|| anyhow!("{network}: block {synced} not found"))?;
-		let ctx = BlockContext {
-			indexer,
-			chain,
-			db: &tx,
-			block_number: synced,
-			block_timestamp: block.header.timestamp,
-			previous_block: cursor.map(|block| block as u64),
-		};
-		match run_hooks(routes, &ctx, &skips).await {
-			Ok(()) => {},
-			Err(Failure::Lasting(skip, err)) => {
-				tx.rollback().await?;
-				tracing::warn!(%network, block_number = synced, ?skip, "running the hooks again without one that can't apply: {err:#}");
-				skips.insert(skip);
-				continue;
-			},
-			Err(Failure::Batch(err)) => return Err(err),
+		if !routes.hooks.is_empty() {
+			let block = chain
+				.provider
+				.get_block_by_number(synced.into())
+				.await?
+				.ok_or_else(|| anyhow!("{network}: block {synced} not found"))?;
+			let ctx = BlockContext {
+				indexer,
+				chain,
+				db: &tx,
+				block_number: synced,
+				block_timestamp: block.header.timestamp,
+				previous_block: cursor.map(|block| block as u64),
+			};
+			match run_hooks(routes, &ctx, &skips).await {
+				Ok(()) => {},
+				Err(Failure::Lasting(skip, err)) => {
+					tx.rollback().await?;
+					tracing::warn!(%network, block_number = synced, ?skip, "running the hooks again without one that can't apply: {err:#}");
+					skips.insert(skip);
+					continue;
+				},
+				Err(Failure::Batch(err)) => return Err(err),
+			}
 		}
 		// The whole block is applied, so its log index is the largest there is.
 		tx.execute(

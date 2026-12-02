@@ -18,7 +18,7 @@ use crate::{
  * rindexer will. They go in a folder of `dir` named after the chains in `rpc_urls`: rindexer
  * reads the manifest again when it starts, so processes that share `dir` must not overwrite
  * each other's. Only this user can read them: the manifest holds RPC URLs, which can carry
- * keys.
+ * keys. rindexer's own health server goes on `health_port`.
  */
 pub fn write(
 	dir: &Path,
@@ -26,10 +26,11 @@ pub fn write(
 	rpc_urls: &BTreeMap<String, String>,
 	cursors: &BTreeMap<String, u64>,
 	routes: &HashMap<String, Arc<ChainRoutes>>,
+	health_port: u16,
 ) -> anyhow::Result<(PathBuf, Manifest)> {
 	let dir = dir.join(rpc_urls.keys().map(String::as_str).collect::<Vec<_>>().join("+"));
 	let abi = write_private(&dir, "stream.abi.json", &stream_abi())?;
-	let manifest = build(config, rpc_urls, cursors, routes, &abi);
+	let manifest = build(config, rpc_urls, cursors, routes, &abi, health_port);
 	// Written as JSON, which is valid YAML. serde_yaml writes numbers as maps when the build turns
 	// on serde_json's `arbitrary_precision`, as a build alongside the runtimes does.
 	let path = write_private(&dir, "rindexer.yaml", &serde_json::to_string_pretty(&manifest)?)?;
@@ -59,6 +60,7 @@ pub fn build(
 	cursors: &BTreeMap<String, u64>,
 	routes: &HashMap<String, Arc<ChainRoutes>>,
 	stream_abi: &Path,
+	health_port: u16,
 ) -> Value {
 	let networks: Vec<Value> = config
 		.chains
@@ -113,6 +115,11 @@ pub fn build(
 		"networks": networks,
 		"storage": { "postgres": { "enabled": true, "disable_create_tables": true } },
 		"contracts": contracts,
+		// rindexer always starts a health server, on 8080 unless told otherwise, and there is
+		// no turning it off. Omniplex serves its own `/health` and `/metrics`, rindexer's
+		// metrics included, and gives rindexer's a port it can't bind: see
+		// `metrics::reserve_port`.
+		"global": { "health_port": health_port },
 	})
 }
 
@@ -154,7 +161,7 @@ mod tests {
 				.collect();
 			let dir =
 				std::env::temp_dir().join(format!("indexer-manifest-{env}-{}", std::process::id()));
-			let written = write(&dir, &config, &rpc_urls, &BTreeMap::new(), &routes);
+			let written = write(&dir, &config, &rpc_urls, &BTreeMap::new(), &routes, 0);
 			let _ = std::fs::remove_dir_all(&dir);
 			let (_, manifest) = written.unwrap();
 			assert_eq!(manifest.networks.len(), config.chains.len(), "{env}");
@@ -201,7 +208,7 @@ mod tests {
 			.iter()
 			.map(|name| (name.to_string(), "http://127.0.0.1:9".into()))
 			.collect();
-		write(dir, config, &rpc_urls, &BTreeMap::new(), &routes)
+		write(dir, config, &rpc_urls, &BTreeMap::new(), &routes, 0)
 	}
 
 	/** Processes for different chains can share a run dir: each gets its own manifest. */

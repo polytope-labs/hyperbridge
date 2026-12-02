@@ -5,8 +5,10 @@ pub mod errors;
 pub mod explorer_api;
 pub mod failover;
 pub mod handlers;
+pub mod logging;
 pub mod manifest;
 pub mod metadata;
+pub mod metrics;
 pub mod provider;
 pub mod registry;
 pub mod services;
@@ -30,13 +32,23 @@ use rindexer::{
 
 use crate::{
 	chains::Chain,
-	config::{env_key, env_urls, ChainHandlers, ChainKind, Config},
+	config::{env_key, ChainHandlers, ChainKind, Config},
 	substrate::SubstrateRpc,
 };
 
 /** How long each of a chain's several nodes gets at startup to answer the chain-id check of
  * rindexer's client. */
 const CLIENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/** How a run reports on itself. */
+#[derive(Debug, Clone)]
+pub struct RunOptions {
+	/** Where `/metrics` and `/health` are served, if anywhere. */
+	pub metrics_listen: Option<std::net::SocketAddr>,
+	/** How long a chain's synced block may stay put while its tip moves before the chain is
+	 * unhealthy. */
+	pub stall_after: std::time::Duration,
+}
 
 /** Services shared by every handler. */
 pub struct Indexer {
@@ -94,6 +106,7 @@ pub async fn run(
 	run_dir: &Path,
 	selected: &[String],
 	end_blocks: &[(String, u64)],
+	options: &RunOptions,
 ) -> anyhow::Result<()> {
 	let mut config = Config::load(config_path)?;
 	for name in selected {
@@ -109,6 +122,13 @@ pub async fn run(
 		chain.end_block = Some(*block);
 	}
 	let indexed = indexed_chains(&config, selected, end_blocks);
+	// Up from the start, so a probe reaches a process that is still starting. The health clock
+	// starts with the upkeep, once indexing does.
+	let health =
+		Arc::new(metrics::Health::new(indexed.iter().map(|c| c.to_string()), options.stall_after));
+	if let Some(listen) = options.metrics_listen {
+		metrics::serve(listen, health.clone()).await?;
+	}
 
 	// Each chain's batch holds a connection for its transaction, and rindexer's default pool
 	// is 10. Leave room for each chain's upkeep, the flusher and the watchlist.
@@ -170,7 +190,7 @@ pub async fn run(
 		.collect();
 
 	let (manifest_path, manifest) =
-		manifest::write(run_dir, &config, &rpc_urls, &cursors, &routes)?;
+		manifest::write(run_dir, &config, &rpc_urls, &cursors, &routes, metrics::reserve_port()?)?;
 	db::migrate(&db, &manifest_path, &manifest).await?;
 
 	let mut providers: HashMap<String, Arc<dyn ChainProvider>> = HashMap::new();
@@ -219,10 +239,10 @@ pub async fn run(
 		}
 		let topics = routes[&network.name].topics().into_iter().collect();
 		let distance = chain.config.reorg_safe_distance;
-		providers.insert(
-			network.name.clone(),
-			Arc::new(provider::AllTopicsProvider::new(clients, topics, distance)),
-		);
+		let labels = metrics::RpcLabels::new(&network.name, &chain.rpc_urls);
+		let provider =
+			provider::AllTopicsProvider::new(clients, topics, distance).with_labels(labels);
+		providers.insert(network.name.clone(), Arc::new(provider));
 	}
 
 	let indexer = Arc::new(Indexer {
@@ -248,9 +268,7 @@ pub async fn run(
 		&providers,
 		&mut registry,
 	)?;
-	if !explorer {
-		registry::spawn_upkeep(indexer.clone(), &routes);
-	}
+	registry::spawn_upkeep(indexer.clone(), &routes, health.clone());
 
 	start_rindexer(StartDetails {
 		manifest_path: &manifest_path,
@@ -267,7 +285,7 @@ pub async fn run(
 	.map_err(|e| anyhow!("rindexer: {e:?}"))?;
 	// With end blocks nothing goes live, so rindexer returns once history is done.
 	if !end_blocks.is_empty() && !explorer {
-		registry::finish_upkeep(&indexer, &routes).await;
+		registry::finish_upkeep(&indexer, &routes, &health).await;
 	}
 	Ok(())
 }
@@ -276,7 +294,9 @@ pub async fn run(
  * Turns the copy of SubQuery's database at `DATABASE_URL` into this indexer's, so each chain
  * continues after the last block SubQuery indexed. `new_chains` are the chains SubQuery never
  * indexed, which start at their start block, as governance entries do. A Substrate chain's
- * node, at `<CHAIN>_SUBSTRATE`, gives the name SubQuery's metadata knows it by.
+ * node, at `<CHAIN>_SUBSTRATE`, gives the name SubQuery's metadata knows it by. A new chain
+ * needs no node: without one, the import checks instead that SubQuery has no height it can't
+ * place.
  */
 pub async fn import_subquery(config_path: &Path, new_chains: &[String]) -> anyhow::Result<()> {
 	let config = Config::load(config_path)?;
@@ -289,7 +309,20 @@ pub async fn import_subquery(config_path: &Path, new_chains: &[String]) -> anyho
 	for (network, chain) in indexed {
 		let node = match chain.kind {
 			ChainKind::Substrate => {
-				let urls = env_urls(&format!("{}_SUBSTRATE", env_key(network)))?;
+				let key = format!("{}_SUBSTRATE", env_key(network));
+				// An env file's `KEY=` line sets it empty, which counts as unset.
+				let unset = std::env::var_os(&key)
+					.is_none_or(|value| value.to_string_lossy().trim().is_empty());
+				if new_chains.contains(network) && unset {
+					tracing::info!(%network, "{key} is not set, so the new chain goes unnamed");
+					continue;
+				}
+				let urls = chain.substrate_urls(network).map_err(|e| {
+					anyhow!(
+						"{e}. Its node names the chain in SubQuery's metadata; if SubQuery never \
+						 indexed {network}, pass --new-chains {network}"
+					)
+				})?;
 				Some(SubstrateRpc::new(&urls, http.clone()))
 			},
 			ChainKind::Evm => None,

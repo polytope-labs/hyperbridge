@@ -11,7 +11,7 @@
 //!
 //! Rules layered on top of the relayer schema: the signer must be set,
 //! every supported chain in [`tesseract_evm::registry`] — both L2 rollups
-//! and non-L2 EVM chains (Ethereum, BNB, Gnosis, Polygon, with their
+//! and non-L2 EVM chains (Ethereum, BNB, Polygon, with their
 //! testnet counterparts) — must be configured with at least two distinct
 //! host `rpc_urls` so the byzantine handler has independent providers
 //! to quorum across. Only L2 chains additionally need a
@@ -517,6 +517,23 @@ mod tests {
 				chains,
 				relayer: RelayerConfig::default(),
 			}
+		}
+
+		#[test]
+		fn validate_accepts_a_mainnet_collator_config_without_gnosis() {
+			let mut cfg = complete_testnet_collator_config();
+			cfg.chains = [1u32, 56, 137, 42161, 8453]
+				.into_iter()
+				.map(|chain_id| {
+					let rpcs = [
+						format!("https://{chain_id}.alchemy.com/v2/k"),
+						format!("https://{chain_id}.infura.io/v3/k"),
+					];
+					let rpcs = rpcs.iter().map(String::as_str).collect::<Vec<_>>();
+					(StateMachine::Evm(chain_id), evm_chain(chain_id, &rpcs))
+				})
+				.collect();
+			validate(&cfg).expect("Gnosis is no longer a chain the fisherman requires");
 		}
 
 		#[test]

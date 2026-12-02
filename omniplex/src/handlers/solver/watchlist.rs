@@ -4,11 +4,7 @@
 //! a solver that has never filled has no inventory row, so the orderbook cannot validate its
 //! orders.
 
-use std::{
-	collections::HashSet,
-	sync::Arc,
-	time::{Duration, Instant},
-};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use alloy::{eips::BlockNumberOrTag, providers::Provider};
 use chrono::NaiveDateTime;
@@ -28,7 +24,6 @@ pub const POLL_INTERVAL: Duration = Duration::from_secs(6);
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 /** Solvers accepted per chain per response; the orderbook caps its own list the same way. */
 pub const MAX_WATCHLIST_PER_CHAIN: usize = 5_000;
-const SKIP_REPORT_INTERVAL: Duration = Duration::from_secs(60);
 
 fn is_address(value: &str) -> bool {
 	value.len() == 42 &&
@@ -140,19 +135,9 @@ pub enum Fetched {
 #[derive(Default)]
 pub struct Poller {
 	pub etag: Option<String>,
-	last_skip_report: Option<Instant>,
 }
 
 impl Poller {
-	/** Says why a poll did nothing, at most once a minute. */
-	fn report_skip(&mut self, reason: &str) {
-		if self.last_skip_report.is_some_and(|at| at.elapsed() < SKIP_REPORT_INTERVAL) {
-			return;
-		}
-		self.last_skip_report = Some(Instant::now());
-		tracing::info!("[solver-watchlist] Not polling: {reason}");
-	}
-
 	/** One GET of the watchlist with the last ETag. Never fails for the orderbook's sake. */
 	pub async fn fetch(
 		&self,
@@ -243,36 +228,49 @@ impl Poller {
  * Polls the watchlist every POLL_INTERVAL. SubQuery polled from the Hyperbridge node's block
  * handler, recording the block it ran at; this reads Hyperbridge's finalized head for the same
  * fields. Its live-slack guard only stopped a resync from replaying fetches, so it is gone.
+ *
+ * Only the process that indexes Hyperbridge polls, and only with a HyperFX orderbook to poll.
+ * Neither changes while the process runs, so the reason a process doesn't poll is logged once.
  */
 pub fn spawn_poller(indexer: Arc<Indexer>) {
+	let hyperbridge = indexer.config.environment.hyperbridge();
+	if indexer.chain_by_state_machine(hyperbridge).is_none() {
+		tracing::debug!(
+			"[solver-watchlist] Not polling: the indexer does not follow {hyperbridge}"
+		);
+		return;
+	}
+	let configured = std::env::var("HYPERFX_ORDERBOOK_URL").ok().filter(|v| !v.is_empty());
+	let Some(configured) = configured else {
+		tracing::info!("[solver-watchlist] Not polling: HYPERFX_ORDERBOOK_URL is not set");
+		return;
+	};
+	let Some(url) = orderbook_endpoint(&configured, "solvers") else {
+		tracing::warn!("[solver-watchlist] Not polling: HYPERFX_ORDERBOOK_URL is not a URL");
+		return;
+	};
 	tokio::spawn(async move {
 		let mut poller = Poller::default();
 		let mut interval = tokio::time::interval(POLL_INTERVAL);
 		interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 		loop {
 			interval.tick().await;
-			if let Err(err) = poll_once(&indexer, &mut poller).await {
+			if let Err(err) = poll_once(&indexer, &mut poller, &url).await {
 				tracing::warn!("[solver-watchlist] Poll failed; retrying next block: {err:#}");
 			}
 		}
 	});
 }
 
-async fn poll_once(indexer: &Indexer, poller: &mut Poller) -> anyhow::Result<()> {
-	let configured = std::env::var("HYPERFX_ORDERBOOK_URL").ok().filter(|v| !v.is_empty());
-	let Some(configured) = configured else {
-		poller.report_skip("HYPERFX_ORDERBOOK_URL is not set");
-		return Ok(());
-	};
-	let Some(url) = orderbook_endpoint(&configured, "solvers") else {
-		poller.report_skip(&format!("HYPERFX_ORDERBOOK_URL is not a URL: {configured}"));
-		return Ok(());
-	};
+async fn poll_once(
+	indexer: &Indexer,
+	poller: &mut Poller,
+	url: &reqwest::Url,
+) -> anyhow::Result<()> {
 	let hyperbridge = indexer.config.environment.hyperbridge();
-	let Some(chain) = indexer.chain_by_state_machine(hyperbridge) else {
-		poller.report_skip(&format!("the indexer does not follow {hyperbridge}"));
-		return Ok(());
-	};
+	let chain = indexer
+		.chain_by_state_machine(hyperbridge)
+		.ok_or_else(|| anyhow::anyhow!("the indexer does not follow {hyperbridge}"))?;
 	let head = chain
 		.provider
 		.get_block_by_number(BlockNumberOrTag::Finalized)
@@ -288,7 +286,7 @@ async fn poll_once(indexer: &Indexer, poller: &mut Poller) -> anyhow::Result<()>
 			})
 		};
 	let mut conn = indexer.db.raw_connection().await?;
-	poller.poll(&mut conn, &indexer.http, &url, tracks, block).await
+	poller.poll(&mut conn, &indexer.http, url, tracks, block).await
 }
 
 #[cfg(test)]

@@ -55,7 +55,7 @@ An orderbook bid is a `filler_bids` row:
   `filler`.
 - `bid`: `keccak256(callData)`, the identifier simplex files the same op under on Hyperbridge.
 - `bid_data`: the SCALE-encoded op in lowercase hex, as `BidPlaced` rows store it.
-- `extrinsic_hash` and `block_number`: null. Migration `0005_orderbook_bids` drops
+- `extrinsic_hash` and `block_number`: null. Migration `0006_orderbook_bids` drops
   `block_number`'s NOT NULL and updates the column comments, so `FillerBid.blockNumber` becomes
   nullable in omnihedron's schema. Applying it notifies omnihedron to reload the schema.
   hyperfx-app shows no landing time for a bid with no block.

@@ -5,11 +5,12 @@
 mod common;
 
 use std::{
-	collections::BTreeMap,
+	collections::{BTreeMap, HashMap},
 	sync::{
 		atomic::{AtomicU64, AtomicUsize, Ordering},
 		Arc, Mutex,
 	},
+	time::Duration,
 };
 
 use alloy::{
@@ -24,9 +25,10 @@ use omniplex::{
 	config::{ChainConfig, ChainKind, Config, Contracts, Environment},
 	errors::Retry,
 	handlers::{abi::IntentGatewayV3, ismp::non_critical},
+	metrics::Health,
 	registry::{
-		process_batch, BlockContext, BlockHook, ChainRoutes, EventContext, EventHandler, Source,
-		Subscription,
+		finish_upkeep, process_batch, BlockContext, BlockHook, ChainRoutes, EventContext,
+		EventHandler, Source, Subscription,
 	},
 	services::prices::Orderbook,
 	Indexer,
@@ -436,4 +438,56 @@ async fn a_batch_reads_its_recent_fills_bids_in_one_request() {
 		.execute("DELETE FROM indexer.cursors WHERE network = $1", &[&network])
 		.await
 		.unwrap();
+}
+
+/**
+ * On a quiet chain rindexer syncs past the last log without calling back, and a chain with no
+ * hooks has none to run there. The upkeep still moves its cursor to the synced block, so the
+ * cursor says how far the chain is indexed. It needs no RPC for that.
+ */
+#[tokio::test]
+async fn a_quiet_chain_without_hooks_keeps_its_cursor_current() {
+	let Some(admin) = common::database().await else { return };
+	let network = format!("batch-quiet-{}", std::process::id());
+	let (indexer, chain_config) = test_indexer(&network).await;
+	let progress =
+		format!("rindexer_internal.omniplex_chain__{}_all_events", network.replace('-', "_"));
+	admin
+		.batch_execute(&format!(
+			"CREATE SCHEMA IF NOT EXISTS rindexer_internal;
+			 CREATE TABLE {progress} (network text PRIMARY KEY, last_synced_block numeric)"
+		))
+		.await
+		.unwrap();
+	admin
+		.execute(&format!("INSERT INTO {progress} VALUES ($1, 500)"), &[&network])
+		.await
+		.unwrap();
+	admin
+		.execute("INSERT INTO indexer.cursors VALUES ($1, 100, 3)", &[&network])
+		.await
+		.unwrap();
+	let routes = ChainRoutes::new(&chain_config, &[], &[]);
+	let routes = HashMap::from([(network.clone(), Arc::new(routes))]);
+	let health = Health::new([network.clone()], Duration::from_secs(900));
+
+	finish_upkeep(&indexer, &routes, &health).await;
+
+	let cursor = admin
+		.query_one(
+			"SELECT block_number, log_index FROM indexer.cursors WHERE network = $1",
+			&[&network],
+		)
+		.await
+		.unwrap();
+	let cursor = (cursor.get::<_, i64>(0), cursor.get::<_, i64>(1));
+	admin.batch_execute(&format!("DROP TABLE {progress}")).await.unwrap();
+	admin
+		.execute("DELETE FROM indexer.cursors WHERE network = $1", &[&network])
+		.await
+		.unwrap();
+	let metadata = omniplex::metadata::table(&chain_config.chain_id.to_string());
+	admin.batch_execute(&format!("DROP TABLE IF EXISTS {metadata}")).await.unwrap();
+	assert_eq!(cursor, (500, i64::MAX));
+	assert_eq!(health.chain(&network).synced, Some(500));
 }

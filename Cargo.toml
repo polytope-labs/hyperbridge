@@ -23,6 +23,7 @@ members = [
     "modules/pallets/call-decompressor",
     "modules/pallets/hyper-fungible-token",
     "modules/pallets/bandwidth",
+    "modules/pallets/bandwidth/runtime-api",
     "modules/pallets/intents-coprocessor",
     "modules/pallets/intents-coprocessor/rpc",
     "modules/pallets/state-coprocessor",
@@ -273,6 +274,7 @@ pallet-ismp = { version = "2606.1.0", path = "modules/pallets/ismp", default-fea
 pallet-ismp-rpc = { version = "2606.0.0", path = "modules/pallets/ismp/rpc" }
 pallet-ismp-runtime-api = { version = "2606.0.0", path = "modules/pallets/ismp/runtime-api", default-features = false }
 pallet-bandwidth = { path = "modules/pallets/bandwidth", default-features = false }
+pallet-bandwidth-runtime-api = { path = "modules/pallets/bandwidth/runtime-api", default-features = false }
 
 pallet-hyper-fungible-token = { version = "2606.0.0", path = "modules/pallets/hyper-fungible-token", default-features = false }
 

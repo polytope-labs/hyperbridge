@@ -199,6 +199,7 @@ Signatures are exact; `abis/` is generated from the same table. Parameters are
 | `bandwidth` | `BandwidthConsumed(string,bytes,uint128,uint128)` | none |
 | `bandwidth` | `SubscriptionEvicted(string,bytes,uint8,uint128)` | none |
 | `bandwidth` | `ForceCredited(string,bytes,uint8,uint128,uint64)` | none |
+| `bandwidth` | `PurchaseIgnored(string,bytes,string,uint8,uint32,bytes32)` | `commitment` |
 | `bandwidth` | `TierSet(uint8,(bool,(uint128,uint64)))` | none |
 | `intentsCoprocessor` | `BidPlaced(bytes32,bytes32,bytes32,uint128)` | `filler`, `commitment` |
 

@@ -48,6 +48,17 @@ pub fn spec() -> PalletSpec {
 				],
 			),
 			EventSpec::new(
+				"PurchaseIgnored",
+				vec![
+					FieldSpec::new("appChain", "app_chain", AbiType::StateMachine),
+					FieldSpec::new("app", "app", AbiType::Bytes),
+					FieldSpec::new("paidFrom", "paid_from", AbiType::StateMachine),
+					FieldSpec::new("tier", "tier", AbiType::Enum(TIER_INDEX)),
+					FieldSpec::new("months", "months", AbiType::Uint(32)),
+					FieldSpec::indexed("commitment", "commitment", AbiType::Bytes32),
+				],
+			),
+			EventSpec::new(
 				"TierSet",
 				vec![
 					FieldSpec::new("tier", "tier", AbiType::Enum(TIER_INDEX)),

@@ -48,6 +48,7 @@ mmr-primitives = { workspace = true }
 simnode-runtime-api = { workspace = true }
 
 pallet-bandwidth = { workspace = true }
+pallet-bandwidth-runtime-api = { workspace = true }
 
 pallet-hyper-fungible-token = { workspace = true }
 
@@ -158,6 +159,7 @@ std = [
     "pallet-collator-manager/std",
     "pallet-intents-coprocessor/std",
     "pallet-bandwidth/std",
+    "pallet-bandwidth-runtime-api/std",
     "pallet-mmr-tree/std",
     "pallet-mmr-runtime-api/std",
     "mmr-primitives/std",

@@ -1,0 +1,21 @@
+[package]
+name = "pallet-bandwidth-runtime-api"
+version = "0.1.0"
+edition = "2021"
+authors = ["Polytope Labs <hello@polytope.technology>"]
+license = "Apache-2.0"
+repository = "https://github.com/polytope-labs/hyperbridge"
+description = "Runtime API for pallet-bandwidth"
+publish = false
+
+[dependencies]
+ismp = { workspace = true }
+pallet-bandwidth = { workspace = true }
+
+[dependencies.polkadot-sdk]
+workspace = true
+features = ["sp-api"]
+
+[features]
+default = ["std"]
+std = ["ismp/std", "pallet-bandwidth/std", "polkadot-sdk/std"]

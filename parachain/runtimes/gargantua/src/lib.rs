@@ -251,7 +251,7 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
 	spec_name: Cow::Borrowed("gargantua"),
 	impl_name: Cow::Borrowed("gargantua"),
 	authoring_version: 1,
-	spec_version: 8_700,
+	spec_version: 8_800,
 	impl_version: 0,
 	apis: RUNTIME_API_VERSIONS,
 	transaction_version: 1,
@@ -1274,6 +1274,18 @@ impl_runtime_apis! {
 		/// Get actual requests
 		fn responses(commitments: Vec<H256>) -> Vec<GetResponse> {
 			Ismp::responses(commitments)
+		}
+	}
+
+	impl pallet_bandwidth_runtime_api::BandwidthRuntimeApi<Block> for Runtime {
+		fn available_tiers(chain: StateMachine) -> Vec<pallet_bandwidth::TierIndex> {
+			#[cfg(not(feature = "no-bandwidth"))]
+			return pallet_bandwidth::Pallet::<Runtime>::available_tiers(&chain);
+			#[cfg(feature = "no-bandwidth")]
+			{
+				let _ = chain;
+				Vec::new()
+			}
 		}
 	}
 

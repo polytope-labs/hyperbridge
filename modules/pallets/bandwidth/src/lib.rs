@@ -29,6 +29,10 @@
 //! Pushes onto a full list evict the oldest entry and emit
 //! [`Event::SubscriptionEvicted`].
 //!
+//! A credit chain may only buy the tiers [`AvailableTiers`] lists for it: every tier for an EVM
+//! chain with no entry, none for any other chain with no entry. A paid purchase of any other
+//! tier credits nothing and emits [`Event::PurchaseIgnored`].
+//!
 //! [`BandwidthGate`] is the hook the runtime's ISMP router consults
 //! for every message; insufficient balance → rejected.
 
@@ -43,21 +47,22 @@ pub mod types;
 
 pub use pallet::*;
 pub use types::{
-	AppKey, BandwidthBytes, BandwidthGate, ForceCreditParams, GateError, MaxSubscriptions,
-	Subscription, TierConfig, TierIndex, MAX_SUBSCRIPTIONS,
+	AppKey, AvailableTierList, BandwidthBytes, BandwidthGate, ForceCreditParams, GateError,
+	MaxSubscriptions, Subscription, TierConfig, TierIndex, MAX_SUBSCRIPTIONS,
 };
 
 #[frame_support::pallet]
 pub mod pallet {
 	use super::*;
 	use crate::abi::{PurchaseMessage, Tier, Withdrawal};
-	use alloc::{format, vec, vec::Vec};
+	use alloc::{collections::BTreeSet, format, vec, vec::Vec};
 	use alloy_sol_types::SolValue;
 	use frame_support::{pallet_prelude::*, PalletId};
 	use frame_system::pallet_prelude::*;
 	use ismp::{
 		dispatcher::{DispatchPost, DispatchRequest, FeeMetadata, IsmpDispatcher},
 		host::StateMachine,
+		messaging::hash_request,
 		module::IsmpModule,
 		router::{GetResponse, PostRequest, Request},
 	};
@@ -129,6 +134,12 @@ pub mod pallet {
 	#[pallet::storage]
 	pub type Tiers<T: Config> = StorageMap<_, Twox64Concat, TierIndex, TierConfig, OptionQuery>;
 
+	/// The tiers each credit chain may buy. A purchase of any other tier credits nothing. A chain
+	/// with no entry may buy every tier if it is an EVM chain, and none otherwise.
+	#[pallet::storage]
+	pub type AvailableTiers<T: Config> =
+		StorageMap<_, Twox64Concat, StateMachine, AvailableTierList, OptionQuery>;
+
 	#[pallet::event]
 	#[pallet::generate_deposit(pub(super) fn deposit_event)]
 	pub enum Event<T: Config> {
@@ -183,6 +194,19 @@ pub mod pallet {
 			amount: U256,
 			commitment: H256,
 		},
+		/// The tiers `chain` may buy were set, or cleared back to the default (`tiers: None`).
+		AvailableTiersSet { chain: StateMachine, tiers: Option<AvailableTierList> },
+		/// A paid purchase of a tier `app_chain` may not buy. Nothing was credited.
+		/// `commitment` is the purchase request's, as `BandwidthPurchased` on the paying chain
+		/// gives it, so the payer can be found.
+		PurchaseIgnored {
+			app_chain: StateMachine,
+			app: AppKey,
+			paid_from: StateMachine,
+			tier: TierIndex,
+			months: u32,
+			commitment: H256,
+		},
 	}
 
 	#[pallet::error]
@@ -205,6 +229,8 @@ pub mod pallet {
 		DispatchFailed,
 		/// `dispatch_set_tiers` got an empty updates list.
 		EmptyTierBatch,
+		/// `set_available_tiers` got a list naming a tier more than once.
+		DuplicateTier,
 	}
 
 	#[pallet::call]
@@ -355,9 +381,49 @@ pub mod pallet {
 			});
 			Ok(())
 		}
+
+		/// Set the tiers `chain` may buy, or pass `None` to return it to the default: every
+		/// tier for an EVM chain, none for any other. An empty list allows none.
+		#[pallet::call_index(6)]
+		#[pallet::weight(T::DbWeight::get().writes(1))]
+		pub fn set_available_tiers(
+			origin: OriginFor<T>,
+			chain: StateMachine,
+			tiers: Option<AvailableTierList>,
+		) -> DispatchResult {
+			<T as pallet_ismp::Config>::AdminOrigin::ensure_origin(origin)?;
+			if let Some(list) = &tiers {
+				let unique: BTreeSet<_> = list.iter().collect();
+				ensure!(unique.len() == list.len(), Error::<T>::DuplicateTier);
+			}
+			match &tiers {
+				None => AvailableTiers::<T>::remove(chain),
+				Some(list) => AvailableTiers::<T>::insert(chain, list),
+			}
+			Self::deposit_event(Event::AvailableTiersSet { chain, tiers });
+			Ok(())
+		}
 	}
 
 	impl<T: Config> Pallet<T> {
+		/// Whether `chain` may buy `tier`, per [`AvailableTiers`].
+		pub fn tier_available(chain: &StateMachine, tier: TierIndex) -> bool {
+			match AvailableTiers::<T>::get(chain) {
+				Some(list) => list.contains(&tier),
+				None => chain.is_evm(),
+			}
+		}
+
+		/// The tiers a purchase crediting `chain` would be credited for: those it may buy that
+		/// are also configured. Served by the runtime API, so a frontend can check before
+		/// `BandwidthManager.purchase()` takes payment.
+		pub fn available_tiers(chain: &StateMachine) -> Vec<TierIndex> {
+			TierIndex::ALL
+				.into_iter()
+				.filter(|tier| Tiers::<T>::contains_key(tier) && Self::tier_available(chain, *tier))
+				.collect()
+		}
+
 		/// Non-expired subscriptions for `(app_chain, app)` in insertion
 		/// (= FIFO drain) order. Read-only snapshot.
 		pub fn allowances(app_chain: &StateMachine, app: &[u8]) -> Vec<Subscription> {
@@ -470,10 +536,24 @@ pub mod pallet {
 			let cfg = Tiers::<T>::get(tier)
 				.ok_or_else(|| anyhow::anyhow!(format!("tier {:?} is not configured", tier)))?;
 
+			let key = AppKey::truncate_from(msg.app);
+			if !Self::tier_available(&msg.chain, tier) {
+				let paid_from = request.source;
+				let commitment = hash_request::<pallet_ismp::Pallet<T>>(&Request::Post(request));
+				Self::deposit_event(Event::PurchaseIgnored {
+					app_chain: msg.chain,
+					app: key,
+					paid_from,
+					tier,
+					months: msg.months,
+					commitment,
+				});
+				return Ok(Weight::zero());
+			}
+
 			let bytes = cfg.bytes.saturating_mul(msg.months as u128);
 			let duration = cfg.duration_secs.saturating_mul(msg.months as u64);
 
-			let key = AppKey::truncate_from(msg.app);
 			let expires_at = Self::push_subscription(&msg.chain, &key, tier, bytes, duration);
 
 			Self::deposit_event(Event::BandwidthCredited {

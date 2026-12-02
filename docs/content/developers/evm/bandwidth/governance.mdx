@@ -18,7 +18,7 @@ Two flows, two trust models:
 
 ## Pallet Calls
 
-All six are gated by `AdminOrigin`:
+All seven are gated by `AdminOrigin`:
 
 | Call | Effect | Emits |
 |------|--------|-------|
@@ -28,8 +28,9 @@ All six are gated by `AdminOrigin`:
 | `dispatch_withdraw(target, token, beneficiary, amount)` | Push a `Withdraw` message to the `BandwidthManager` on `target`. Drains the manager's treasury. | `WithdrawalDispatched` |
 | `set_allowlist(source, app, on)` | Toggle gate bypass for an `(source, app)` pair. | `AllowlistChanged` |
 | `force_credit(params)` | Append a subscription to a `(chain, app)` bucket without a purchase. | `ForceCredited` |
+| `set_available_tiers(chain, tiers)` | Set the tiers a credit chain may buy, or clear the entry (`tiers: None`) back to the default. | `AvailableTiersSet` |
 
-`set_manager`, `set_tier`, and `dispatch_set_tiers` are covered in [Configuration](/developers/evm/bandwidth/configuration). The remaining three are detailed below.
+`set_manager`, `set_tier`, and `dispatch_set_tiers` are covered in [Configuration](/developers/evm/bandwidth/configuration). The remaining four are detailed below.
 
 ## Treasury Withdrawals
 
@@ -102,6 +103,22 @@ BandwidthPallet::force_credit(
 
 Unlike a real purchase, the `tier` field here is **just a label** — it doesn't have to match a configured `TierConfig`. This is the admin escape hatch: refunds for bad purchases, credits during a runtime migration, one-off grants. The same FIFO/cap rules apply — pushing onto a full list evicts the oldest entry with `SubscriptionEvicted`.
 
+## Available Tiers
+
+`set_available_tiers` sets which tiers a credit chain may buy. A purchase of any other tier is accepted as a message but credits nothing, and the pallet emits `PurchaseIgnored`. The payment stays with the manager. A chain with no entry may buy every tier if it is an EVM chain (`EVM-<id>`), and none otherwise, so every Substrate, Polkadot, Kusama or Tendermint chain needs an entry before its apps can buy bandwidth.
+
+```rust
+BandwidthPallet::set_available_tiers(
+    RawOrigin::Root.into(),
+    StateMachine::Substrate(*b"PDEX"),
+    Some(vec![TierIndex::TierFour].try_into().unwrap()),
+);
+```
+
+An empty list allows no tier, a list naming a tier twice is rejected with `DuplicateTier`, and `None` removes the entry and returns the chain to the default. `PurchaseIgnored` carries the purchase request's `commitment`, the same one `BandwidthPurchased` emits on the paying chain, so the payer of an ignored purchase can be found.
+
+Frontends should check `BandwidthRuntimeApi::available_tiers(chain)` before calling `purchase()`. It returns the tiers a purchase crediting `chain` would be credited for: those the chain may buy that are also configured.
+
 ## Events Cheat-Sheet
 
 Subscribe for audit and monitoring:
@@ -117,6 +134,8 @@ Subscribe for audit and monitoring:
 | Pallet | `BandwidthCredited { app_chain, app, paid_from, tier, bytes, expires_at }` | Purchase received via `on_accept` |
 | Pallet | `BandwidthConsumed { source, app, bytes, remaining }` | Gate consumes bytes |
 | Pallet | `SubscriptionEvicted { app_chain, app, tier, lost_bytes }` | FIFO cap hit, oldest entry dropped |
+| Pallet | `AvailableTiersSet { chain, tiers }` | `set_available_tiers` |
+| Pallet | `PurchaseIgnored { app_chain, app, paid_from, tier, months, commitment }` | Purchase of a tier the credit chain may not buy |
 | Manager | `BandwidthPurchased(payer, feeToken, tier, months, amountPaid, app, chain, commitment)` | `purchase()` |
 | Manager | `TierSet(tier, price18d)` | `onAccept` `SetTiers` row applied |
 | Manager | `Withdrawn(token, beneficiary, amount)` | `onAccept` `Withdraw` transfer succeeded |

@@ -244,7 +244,7 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
 	spec_name: Cow::Borrowed("nexus"),
 	impl_name: Cow::Borrowed("nexus"),
 	authoring_version: 1,
-	spec_version: 8_800,
+	spec_version: 8_900,
 	impl_version: 0,
 	apis: RUNTIME_API_VERSIONS,
 	transaction_version: 1,
@@ -1443,6 +1443,12 @@ impl_runtime_apis! {
 		/// Get actual requests
 		fn responses(commitments: Vec<H256>) -> Vec<GetResponse> {
 			Ismp::responses(commitments)
+		}
+	}
+
+	impl pallet_bandwidth_runtime_api::BandwidthRuntimeApi<Block> for Runtime {
+		fn available_tiers(chain: StateMachine) -> Vec<pallet_bandwidth::TierIndex> {
+			pallet_bandwidth::Pallet::<Runtime>::available_tiers(&chain)
 		}
 	}
 

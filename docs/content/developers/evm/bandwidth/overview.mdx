@@ -53,6 +53,8 @@ Tier discriminants are a closed enum on both sides — `TierOne` (1), `TierTwo` 
 
 A tier is **unconfigured** until both sides have set it. The pallet rejects purchases against a tier without a `TierConfig`; the manager rejects purchases against a tier with a zero price.
 
+Each credit chain may also only buy the tiers governance lists for it with [`set_available_tiers`](/developers/evm/bandwidth/governance#available-tiers). EVM chains with no entry may buy every tier; any other chain with no entry may buy none. A purchase of a tier the credit chain may not buy credits nothing, and the payment is not returned, so check `BandwidthRuntimeApi::available_tiers(chain)` on Hyperbridge before buying.
+
 ## Subscription Lifecycle
 
 Each `(chain, app)` row holds a FIFO list of subscriptions, capped at **1024** entries. Every purchase appends a new subscription — same-tier repurchases don't stack, they queue.

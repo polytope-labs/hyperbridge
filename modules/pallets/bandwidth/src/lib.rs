@@ -55,13 +55,14 @@ pub use types::{
 pub mod pallet {
 	use super::*;
 	use crate::abi::{PurchaseMessage, Tier, Withdrawal};
-	use alloc::{format, vec, vec::Vec};
+	use alloc::{collections::BTreeSet, format, vec, vec::Vec};
 	use alloy_sol_types::SolValue;
 	use frame_support::{pallet_prelude::*, PalletId};
 	use frame_system::pallet_prelude::*;
 	use ismp::{
 		dispatcher::{DispatchPost, DispatchRequest, FeeMetadata, IsmpDispatcher},
 		host::StateMachine,
+		messaging::hash_request,
 		module::IsmpModule,
 		router::{GetResponse, PostRequest, Request},
 	};
@@ -196,12 +197,15 @@ pub mod pallet {
 		/// The tiers `chain` may buy were set, or cleared back to the default (`tiers: None`).
 		AvailableTiersSet { chain: StateMachine, tiers: Option<AvailableTierList> },
 		/// A paid purchase of a tier `app_chain` may not buy. Nothing was credited.
+		/// `commitment` is the purchase request's, as `BandwidthPurchased` on the paying chain
+		/// gives it, so the payer can be found.
 		PurchaseIgnored {
 			app_chain: StateMachine,
 			app: AppKey,
 			paid_from: StateMachine,
 			tier: TierIndex,
 			months: u32,
+			commitment: H256,
 		},
 	}
 
@@ -225,6 +229,8 @@ pub mod pallet {
 		DispatchFailed,
 		/// `dispatch_set_tiers` got an empty updates list.
 		EmptyTierBatch,
+		/// `set_available_tiers` got a list naming a tier more than once.
+		DuplicateTier,
 	}
 
 	#[pallet::call]
@@ -386,6 +392,10 @@ pub mod pallet {
 			tiers: Option<AvailableTierList>,
 		) -> DispatchResult {
 			<T as pallet_ismp::Config>::AdminOrigin::ensure_origin(origin)?;
+			if let Some(list) = &tiers {
+				let unique: BTreeSet<_> = list.iter().collect();
+				ensure!(unique.len() == list.len(), Error::<T>::DuplicateTier);
+			}
 			match &tiers {
 				None => AvailableTiers::<T>::remove(chain),
 				Some(list) => AvailableTiers::<T>::insert(chain, list),
@@ -402,6 +412,16 @@ pub mod pallet {
 				Some(list) => list.contains(&tier),
 				None => chain.is_evm(),
 			}
+		}
+
+		/// The tiers a purchase crediting `chain` would be credited for: those it may buy that
+		/// are also configured. Served by the runtime API, so a frontend can check before
+		/// `BandwidthManager.purchase()` takes payment.
+		pub fn available_tiers(chain: &StateMachine) -> Vec<TierIndex> {
+			TierIndex::ALL
+				.into_iter()
+				.filter(|tier| Tiers::<T>::contains_key(tier) && Self::tier_available(chain, *tier))
+				.collect()
 		}
 
 		/// Non-expired subscriptions for `(app_chain, app)` in insertion
@@ -518,12 +538,15 @@ pub mod pallet {
 
 			let key = AppKey::truncate_from(msg.app);
 			if !Self::tier_available(&msg.chain, tier) {
+				let paid_from = request.source;
+				let commitment = hash_request::<pallet_ismp::Pallet<T>>(&Request::Post(request));
 				Self::deposit_event(Event::PurchaseIgnored {
 					app_chain: msg.chain,
 					app: key,
-					paid_from: request.source,
+					paid_from,
 					tier,
 					months: msg.months,
+					commitment,
 				});
 				return Ok(Weight::zero());
 			}

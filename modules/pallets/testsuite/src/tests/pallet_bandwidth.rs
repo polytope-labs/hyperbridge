@@ -9,7 +9,12 @@
 use polkadot_sdk::*;
 
 use alloy_sol_types::SolValue;
-use ismp::{host::StateMachine, module::IsmpModule, router::PostRequest};
+use ismp::{
+	host::StateMachine,
+	messaging::hash_request,
+	module::IsmpModule,
+	router::{PostRequest, Request},
+};
 use sp_core::{H160, U256};
 
 use pallet_bandwidth::{
@@ -750,27 +755,43 @@ fn set_available(chain: StateMachine, tiers: Option<Vec<TierIndex>>) {
 	Bandwidth::set_available_tiers(RuntimeOrigin::root(), chain, tiers).unwrap();
 }
 
-/// A purchase from `APP_CHAIN`'s manager crediting `app_chain`.
-fn buy_for(app_chain: StateMachine, tier: TierIndex) -> Result<(), anyhow::Error> {
-	dispatch(purchase_request(APP_CHAIN, MANAGER, tier, app_chain))
+/** A purchase from `APP_CHAIN`'s manager crediting `app_chain`. */
+fn purchase_for(app_chain: StateMachine, tier: TierIndex) -> PostRequest {
+	purchase_request(APP_CHAIN, MANAGER, tier, app_chain)
 }
 
-fn ignored_purchases() -> usize {
+fn buy_for(app_chain: StateMachine, tier: TierIndex) -> Result<(), anyhow::Error> {
+	dispatch(purchase_for(app_chain, tier))
+}
+
+fn bandwidth_events() -> Vec<pallet_bandwidth::Event<Test>> {
 	frame_system::Pallet::<Test>::events()
 		.into_iter()
-		.filter(|record| {
-			matches!(
-				record.event,
-				crate::runtime::RuntimeEvent::Bandwidth(
-					pallet_bandwidth::Event::PurchaseIgnored { .. }
-				)
-			)
+		.filter_map(|record| match record.event {
+			crate::runtime::RuntimeEvent::Bandwidth(event) => Some(event),
+			_ => None,
 		})
-		.count()
+		.collect()
+}
+
+fn ignored(
+	request: &PostRequest,
+	app_chain: StateMachine,
+	tier: TierIndex,
+) -> pallet_bandwidth::Event<Test> {
+	pallet_bandwidth::Event::PurchaseIgnored {
+		app_chain,
+		app: app_key(),
+		paid_from: request.source,
+		tier,
+		months: 1,
+		commitment: hash_request::<pallet_ismp::Pallet<Test>>(&Request::Post(request.clone())),
+	}
 }
 
 /// A Substrate credit chain with no entry can't buy any tier: the purchase is accepted as a
-/// message but credits nothing.
+/// message but credits nothing, and the event names the credit chain, the payer and the
+/// purchase's commitment.
 #[test]
 fn unlisted_substrate_chain_is_credited_nothing() {
 	new_test_ext().execute_with(|| {
@@ -779,10 +800,33 @@ fn unlisted_substrate_chain_is_credited_nothing() {
 		register_manager(APP_CHAIN);
 		configure_tier(TIER1, TIER1_BYTES, MONTH_SECS);
 
-		buy_for(SUBSTRATE_CHAIN, TIER1).unwrap();
+		let request = purchase_for(SUBSTRATE_CHAIN, TIER1);
+		dispatch(request.clone()).unwrap();
 
 		assert_eq!(sub_count(SUBSTRATE_CHAIN), 0);
-		assert_eq!(ignored_purchases(), 1);
+		assert_eq!(bandwidth_events().last(), Some(&ignored(&request, SUBSTRATE_CHAIN, TIER1)));
+	});
+}
+
+/// Two identical ignored purchases are told apart by their commitments.
+#[test]
+fn identical_ignored_purchases_have_distinct_commitments() {
+	new_test_ext().execute_with(|| {
+		jump_to(T0);
+		frame_system::Pallet::<Test>::set_block_number(1);
+		register_manager(APP_CHAIN);
+		configure_tier(TIER1, TIER1_BYTES, MONTH_SECS);
+
+		let first = purchase_for(SUBSTRATE_CHAIN, TIER1);
+		let second = PostRequest { nonce: 1, ..first.clone() };
+		dispatch(first.clone()).unwrap();
+		dispatch(second.clone()).unwrap();
+
+		let expected =
+			vec![ignored(&first, SUBSTRATE_CHAIN, TIER1), ignored(&second, SUBSTRATE_CHAIN, TIER1)];
+		let events = bandwidth_events();
+		assert_eq!(events[events.len() - 2..], expected[..]);
+		assert_ne!(expected[0], expected[1]);
 	});
 }
 
@@ -797,9 +841,10 @@ fn listed_chain_is_credited_only_for_its_tiers() {
 		configure_tier(TierIndex::TierFour, 8_000, MONTH_SECS);
 		set_available(SUBSTRATE_CHAIN, Some(vec![TierIndex::TierFour]));
 
-		buy_for(SUBSTRATE_CHAIN, TIER1).unwrap();
+		let request = purchase_for(SUBSTRATE_CHAIN, TIER1);
+		dispatch(request.clone()).unwrap();
 		assert_eq!(sub_count(SUBSTRATE_CHAIN), 0);
-		assert_eq!(ignored_purchases(), 1);
+		assert!(bandwidth_events().contains(&ignored(&request, SUBSTRATE_CHAIN, TIER1)));
 
 		buy_for(SUBSTRATE_CHAIN, TierIndex::TierFour).unwrap();
 		let sub = sub_at(SUBSTRATE_CHAIN, 0).expect("the listed tier is credited");
@@ -809,11 +854,12 @@ fn listed_chain_is_credited_only_for_its_tiers() {
 }
 
 /// An EVM chain with no entry buys every tier. Once listed, only its listed tiers, and clearing
-/// the entry restores the default.
+/// the entry restores the default. Each change is announced.
 #[test]
 fn evm_chain_defaults_to_every_tier_until_listed() {
 	new_test_ext().execute_with(|| {
 		jump_to(T0);
+		frame_system::Pallet::<Test>::set_block_number(1);
 		register_manager(APP_CHAIN);
 		configure_tier(TIER1, TIER1_BYTES, MONTH_SECS);
 		configure_tier(TIER2, TIER2_BYTES, MONTH_SECS);
@@ -822,6 +868,10 @@ fn evm_chain_defaults_to_every_tier_until_listed() {
 		assert_eq!(sub_count(APP_CHAIN), 1);
 
 		set_available(APP_CHAIN, Some(vec![TIER2]));
+		assert!(bandwidth_events().contains(&pallet_bandwidth::Event::AvailableTiersSet {
+			chain: APP_CHAIN,
+			tiers: Some(AvailableTierList::try_from(vec![TIER2]).unwrap()),
+		}));
 		buy_for(APP_CHAIN, TIER1).unwrap();
 		assert_eq!(sub_count(APP_CHAIN), 1);
 		buy_for(APP_CHAIN, TIER2).unwrap();
@@ -832,6 +882,10 @@ fn evm_chain_defaults_to_every_tier_until_listed() {
 		assert_eq!(sub_count(APP_CHAIN), 2, "an empty list allows nothing");
 
 		set_available(APP_CHAIN, None);
+		assert_eq!(
+			bandwidth_events().last(),
+			Some(&pallet_bandwidth::Event::AvailableTiersSet { chain: APP_CHAIN, tiers: None })
+		);
 		assert!(AvailableTiers::<Test>::get(APP_CHAIN).is_none());
 		buy_for(APP_CHAIN, TIER1).unwrap();
 		assert_eq!(sub_count(APP_CHAIN), 3);
@@ -859,5 +913,33 @@ fn set_available_tiers_admin_only() {
 		)
 		.is_err());
 		assert!(AvailableTiers::<Test>::get(SUBSTRATE_CHAIN).is_none());
+	});
+}
+
+#[test]
+fn set_available_tiers_rejects_a_repeated_tier() {
+	new_test_ext().execute_with(|| {
+		let tiers = AvailableTierList::try_from(vec![TIER1, TIER1]).unwrap();
+		assert_eq!(
+			Bandwidth::set_available_tiers(RuntimeOrigin::root(), SUBSTRATE_CHAIN, Some(tiers)),
+			Err(pallet_bandwidth::Error::<Test>::DuplicateTier.into())
+		);
+		assert!(AvailableTiers::<Test>::get(SUBSTRATE_CHAIN).is_none());
+	});
+}
+
+/// The query frontends use lists the tiers a purchase would be credited for: available and
+/// configured.
+#[test]
+fn available_tiers_lists_what_a_purchase_would_be_credited_for() {
+	new_test_ext().execute_with(|| {
+		configure_tier(TIER1, TIER1_BYTES, MONTH_SECS);
+		configure_tier(TierIndex::TierFour, 8_000, MONTH_SECS);
+
+		assert_eq!(Bandwidth::available_tiers(&APP_CHAIN), vec![TIER1, TierIndex::TierFour]);
+		assert_eq!(Bandwidth::available_tiers(&SUBSTRATE_CHAIN), vec![]);
+
+		set_available(SUBSTRATE_CHAIN, Some(vec![TierIndex::TierFour, TIER2]));
+		assert_eq!(Bandwidth::available_tiers(&SUBSTRATE_CHAIN), vec![TierIndex::TierFour]);
 	});
 }

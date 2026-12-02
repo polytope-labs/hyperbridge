@@ -1446,6 +1446,12 @@ impl_runtime_apis! {
 		}
 	}
 
+	impl pallet_bandwidth_runtime_api::BandwidthRuntimeApi<Block> for Runtime {
+		fn available_tiers(chain: StateMachine) -> Vec<pallet_bandwidth::TierIndex> {
+			pallet_bandwidth::Pallet::<Runtime>::available_tiers(&chain)
+		}
+	}
+
 	impl ismp_parachain_runtime_api::IsmpParachainApi<Block> for Runtime {
 		fn para_ids() -> Vec<u32> {
 			IsmpParachain::para_ids()

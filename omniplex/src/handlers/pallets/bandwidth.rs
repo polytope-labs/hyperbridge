@@ -427,6 +427,77 @@ impl EventHandler for SubscriptionEvicted {
 	}
 }
 
+/** A purchase from `PurchaseIgnored`: paid for, credited nothing. */
+pub struct IgnoredPurchase<'a> {
+	/** The purchase request's commitment, as `BandwidthPurchased` on the paying chain gives it. */
+	pub commitment: B256,
+	pub chain: &'a str,
+	/** Lowercase hex of the app key, no `0x`. */
+	pub app_hex: &'a str,
+	pub paid_from: &'a str,
+	pub tier: u8,
+	pub months: u32,
+	pub block_number: u64,
+	pub timestamp_ms: u64,
+	pub extrinsic_hash: Option<B256>,
+}
+
+/** Records a purchase that credited nothing, keyed by its commitment so the payer can be found. */
+pub async fn record_ignored_purchase(
+	db: &Transaction<'_>,
+	purchase: &IgnoredPurchase<'_>,
+) -> anyhow::Result<()> {
+	// Event strings anyone can craft, and Postgres text can't hold a NUL.
+	let (chain, paid_from) = (postgres_text(purchase.chain), postgres_text(purchase.paid_from));
+	let (chain, paid_from): (&str, &str) = (&chain, &paid_from);
+	db.execute(
+		"INSERT INTO app.bandwidth_ignored_purchases
+		   (id, chain, app, paid_from, tier, months, ignored_at, block_number, extrinsic_hash)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		 ON CONFLICT (id) DO NOTHING",
+		&[
+			&purchase.commitment.to_string(),
+			&chain,
+			&purchase.app_hex,
+			&paid_from,
+			&i32::from(purchase.tier),
+			&numeric(purchase.months),
+			&numeric(purchase.timestamp_ms),
+			&numeric(purchase.block_number),
+			&purchase.extrinsic_hash.map(|hash| hash.to_string()),
+		],
+	)
+	.await?;
+	Ok(())
+}
+
+/** A paid purchase of a tier its credit chain may not buy, so nothing was credited. */
+pub struct PurchaseIgnored;
+
+#[async_trait]
+impl EventHandler for PurchaseIgnored {
+	type Event = Bandwidth::PurchaseIgnored;
+
+	async fn handle(&self, ctx: &EventContext<'_>, event: Self::Event) -> anyhow::Result<()> {
+		if !is_hyperbridge(ctx.chain.state_machine_id()) {
+			return Ok(());
+		}
+		let app_hex = hex::encode(&event.app);
+		let purchase = IgnoredPurchase {
+			commitment: event.commitment,
+			chain: &event.appChain,
+			app_hex: &app_hex,
+			paid_from: &event.paidFrom,
+			tier: event.tier,
+			months: event.months,
+			block_number: ctx.log.block_number,
+			timestamp_ms: timestamp_ms(ctx.log),
+			extrinsic_hash: extrinsic(ctx.log).map(|(_, hash)| hash),
+		};
+		record_ignored_purchase(ctx.db, &purchase).await
+	}
+}
+
 /** `handleTierSetEvent`. */
 pub struct TierSet;
 

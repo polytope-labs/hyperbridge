@@ -7,8 +7,8 @@ use alloy::primitives::{B256, U256};
 use common::{database, text};
 use omniplex::handlers::pallets::{
 	bandwidth::{
-		apply_tier_set, record_consumption, record_credit, record_eviction, set_active_counts,
-		Credit,
+		apply_tier_set, record_consumption, record_credit, record_eviction,
+		record_ignored_purchase, set_active_counts, Credit, IgnoredPurchase,
 	},
 	relayer::record_accumulated_fees,
 	rewards::{
@@ -369,4 +369,44 @@ async fn token_supply_keeps_its_creation_time() {
 	)
 	.await;
 	assert_eq!(row.as_deref(), Some("999993797 34993000 1793703978000 2026-05-13 20:25:18"));
+}
+
+/** An ignored purchase is kept under its commitment, once however often it is re-processed,
+ * and credits the app nothing. */
+#[tokio::test]
+async fn bandwidth_ignored_purchases_are_kept_by_commitment() {
+	let Some(mut client) = database().await else { return };
+	let db = client.transaction().await.unwrap();
+	let purchase = IgnoredPurchase {
+		commitment: B256::repeat_byte(0x6a),
+		chain: "SUBSTRATE-PDEX",
+		app_hex: "70616c6c5f686674",
+		paid_from: "EVM-1",
+		tier: 1,
+		months: 1,
+		block_number: 12_597_600,
+		timestamp_ms: MS,
+		extrinsic_hash: None,
+	};
+	record_ignored_purchase(&db, &purchase).await.unwrap();
+	record_ignored_purchase(&db, &purchase).await.unwrap();
+	let row = text(
+		&db,
+		"SELECT count(*) || ' ' || max(id) || ' ' || max(chain) || ' ' || max(app) || ' ' ||
+		   max(paid_from) || ' ' || max(tier) || ' ' || max(months) || ' ' || max(ignored_at)
+		 FROM app.bandwidth_ignored_purchases",
+	)
+	.await;
+	assert_eq!(
+		row.as_deref(),
+		Some(
+			format!(
+				"1 {} SUBSTRATE-PDEX 70616c6c5f686674 EVM-1 1 1 1793711196000",
+				B256::repeat_byte(0x6a)
+			)
+			.as_str()
+		)
+	);
+	let apps = text(&db, "SELECT count(*)::text FROM app.bandwidth_apps").await;
+	assert_eq!(apps.as_deref(), Some("0"));
 }

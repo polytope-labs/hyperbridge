@@ -52,6 +52,12 @@ pub enum TierIndex {
 	TierFour = 4,
 }
 
+impl TierIndex {
+	/// Every tier, in discriminant order.
+	pub const ALL: [TierIndex; 4] =
+		[TierIndex::TierOne, TierIndex::TierTwo, TierIndex::TierThree, TierIndex::TierFour];
+}
+
 impl TryFrom<u32> for TierIndex {
 	type Error = ();
 	fn try_from(value: u32) -> Result<Self, Self::Error> {

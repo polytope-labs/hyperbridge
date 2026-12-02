@@ -115,7 +115,9 @@ BandwidthPallet::set_available_tiers(
 );
 ```
 
-An empty list allows no tier. `None` removes the entry and returns the chain to the default.
+An empty list allows no tier, a list naming a tier twice is rejected with `DuplicateTier`, and `None` removes the entry and returns the chain to the default. `PurchaseIgnored` carries the purchase request's `commitment`, the same one `BandwidthPurchased` emits on the paying chain, so the payer of an ignored purchase can be found.
+
+Frontends should check `BandwidthRuntimeApi::available_tiers(chain)` before calling `purchase()`. It returns the tiers a purchase crediting `chain` would be credited for: those the chain may buy that are also configured.
 
 ## Events Cheat-Sheet
 
@@ -133,7 +135,7 @@ Subscribe for audit and monitoring:
 | Pallet | `BandwidthConsumed { source, app, bytes, remaining }` | Gate consumes bytes |
 | Pallet | `SubscriptionEvicted { app_chain, app, tier, lost_bytes }` | FIFO cap hit, oldest entry dropped |
 | Pallet | `AvailableTiersSet { chain, tiers }` | `set_available_tiers` |
-| Pallet | `PurchaseIgnored { app_chain, app, paid_from, tier, months }` | Purchase of a tier the credit chain may not buy |
+| Pallet | `PurchaseIgnored { app_chain, app, paid_from, tier, months, commitment }` | Purchase of a tier the credit chain may not buy |
 | Manager | `BandwidthPurchased(payer, feeToken, tier, months, amountPaid, app, chain, commitment)` | `purchase()` |
 | Manager | `TierSet(tier, price18d)` | `onAccept` `SetTiers` row applied |
 | Manager | `Withdrawn(token, beneficiary, amount)` | `onAccept` `Withdraw` transfer succeeded |

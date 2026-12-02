@@ -20,4 +20,11 @@ now store the challenge period under that same id (through `parachain_state_mach
 `Polkadot(1000)` or `Kusama(1000)`, so `verify_delay_passed` finds it. Other parachains keep their
 `Polkadot(id)` or `Kusama(id)` ids.
 
+## Refused claims
+
+`validate_unsigned` used to reject every failed claim, fee accumulation or withdrawal with
+`InvalidTransaction::Call`. An error from this pallet now rejects it with
+`InvalidTransaction::Custom(n)`, where `n` is the error's index in the pallet's `Error` enum, the
+same index the runtime metadata lists. Errors from other pallets still give `Call`.
+
 Reaching Nexus needs a runtime upgrade.

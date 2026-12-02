@@ -84,6 +84,7 @@ pub mod pallet {
 	use codec::Encode;
 	use frame_support::pallet_prelude::*;
 	use frame_system::pallet_prelude::*;
+	use sp_runtime::ModuleError;
 
 	#[pallet::pallet]
 	#[pallet::without_storage_info]
@@ -452,6 +453,20 @@ pub mod pallet {
 		}
 	}
 
+	impl<T: Config> Pallet<T> {
+		/// Maps an error from validating an unsigned call to the reason the transaction is
+		/// rejected with. An error of this pallet becomes `Custom` with its index in [`Error`], so
+		/// a relayer can tell why a claim was refused. Any other error stays `Call`.
+		pub fn invalid_transaction(err: DispatchError) -> InvalidTransaction {
+			match err {
+				DispatchError::Module(ModuleError { index, error, .. })
+					if usize::from(index) == <Self as PalletInfoAccess>::index() =>
+					InvalidTransaction::Custom(error[0]),
+				_ => InvalidTransaction::Call,
+			}
+		}
+	}
+
 	#[pallet::validate_unsigned]
 	impl<T: Config> ValidateUnsigned for Pallet<T>
 	where
@@ -480,7 +495,7 @@ pub mod pallet {
 
 			if let Err(err) = res {
 				log::error!(target: "ismp", "Pallet Relayer Fees error {err:?}");
-				Err(TransactionValidityError::Invalid(InvalidTransaction::Call))?
+				Err(TransactionValidityError::Invalid(Self::invalid_transaction(err)))?
 			}
 
 			let encoding = match call {

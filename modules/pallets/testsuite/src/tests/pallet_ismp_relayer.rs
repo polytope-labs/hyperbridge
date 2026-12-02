@@ -1392,6 +1392,42 @@ mod outbound_request_delivery {
 		})
 	}
 
+	/// A refused claim tells the relayer which pallet error refused it.
+	#[test]
+	fn validate_unsigned_reports_the_pallet_error() {
+		use polkadot_sdk::{
+			frame_support::unsigned::ValidateUnsigned,
+			sp_runtime::{
+				transaction_validity::{
+					InvalidTransaction, TransactionSource, TransactionValidityError,
+				},
+				DispatchError,
+			},
+		};
+
+		new_test_ext().execute_with(|| {
+			let req = post_request(EVM_DEST, MODULE_ID);
+			let commitment = register_request(&req);
+			OutboundRequestsClaimed::<Test>::insert(commitment, ());
+
+			let call = pallet_ismp_relayer::Call::<Test>::claim_outbound_request_delivery_reward {
+				claim: placeholder_claim_for(req),
+			};
+			let err = pallet_ismp_relayer::Pallet::<Test>::validate_unsigned(
+				TransactionSource::External,
+				&call,
+			)
+			.unwrap_err();
+			let code = Error::<Test>::OutboundRequestAlreadyClaimed.encode()[0];
+			assert_eq!(err, TransactionValidityError::Invalid(InvalidTransaction::Custom(code)));
+
+			assert_eq!(
+				pallet_ismp_relayer::Pallet::<Test>::invalid_transaction(DispatchError::BadOrigin),
+				InvalidTransaction::Call
+			);
+		})
+	}
+
 	#[test]
 	fn module_id_too_long_is_rejected() {
 		new_test_ext().execute_with(|| {

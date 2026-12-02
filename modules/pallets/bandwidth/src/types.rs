@@ -21,6 +21,9 @@ pub type BandwidthBytes = u128;
 pub const MAX_SUBSCRIPTIONS: u32 = 1024;
 pub type MaxSubscriptions = ConstU32<MAX_SUBSCRIPTIONS>;
 
+/// The tiers a credit chain may buy, one entry per [`TierIndex`] at most.
+pub type AvailableTierList = BoundedVec<TierIndex, ConstU32<4>>;
+
 /// Closed enum of available tier SKUs. Discriminants are stable —
 /// must match the EVM side's `tier` field in `BandwidthPurchaseMsg`.
 /// Adding a tier means adding a variant on both sides.

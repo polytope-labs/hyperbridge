@@ -19,9 +19,7 @@
   `purchase()` takes payment. Both runtimes implement it; Gargantua built with `no-bandwidth`
   returns none.
 - substrate-eth-rpc maps `PurchaseIgnored` as
-  `PurchaseIgnored(string,bytes,string,uint8,uint32,bytes32)` with `commitment` indexed, and
-  omniplex stores each one in `app.bandwidth_ignored_purchases` (migration `0007`), keyed by the
-  commitment.
+  `PurchaseIgnored(string,bytes,string,uint8,uint32,bytes32)` with `commitment` indexed.
 
 Existing subscriptions are untouched. After the upgrade, each non-EVM chain whose apps buy
 bandwidth needs an entry, for example `Substrate(PDEX) -> [TierFour]`.

@@ -13,10 +13,6 @@ const MIGRATIONS: &[(&str, &str)] = &[
 	("0004_governance", include_str!("../migrations/0004_governance.sql")),
 	("0005_latest_row_indexes", include_str!("../migrations/0005_latest_row_indexes.sql")),
 	("0006_orderbook_bids", include_str!("../migrations/0006_orderbook_bids.sql")),
-	(
-		"0007_bandwidth_ignored_purchases",
-		include_str!("../migrations/0007_bandwidth_ignored_purchases.sql"),
-	),
 ];
 
 /** The advisory lock a process holds while it sets up the database. */

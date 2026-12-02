@@ -34,7 +34,6 @@ pub fn register(handlers: &mut Handlers) {
 		Subscription::new(Source::Pallet("bandwidth"), bandwidth::BandwidthConsumed),
 		Subscription::new(Source::Pallet("bandwidth"), bandwidth::SubscriptionEvicted),
 		Subscription::new(Source::Pallet("bandwidth"), bandwidth::TierSet),
-		Subscription::new(Source::Pallet("bandwidth"), bandwidth::PurchaseIgnored),
 	];
 	handlers.subscriptions.extend(subscriptions);
 	handlers.hooks.push(Arc::new(supply::BridgeTokenSupply));

@@ -46,8 +46,14 @@ use crate::events::{
 /// Log/tracing target for the outbound pipeline.
 const LOG_TARGET: &str = concat!("messaging", "-outbound");
 
-/// Checkpoint dest for the outbound fan-out, which serves every EVM destination from one cursor.
+/// Checkpoint dest for the newest proof height the outbound fan-out has read. Each destination
+/// also keeps its own cursor under [`dest_checkpoint`], which only falls behind this one while that
+/// destination's events can't be translated.
 const OUTBOUND_CHECKPOINT_DEST: &str = "outbound";
+
+fn dest_checkpoint(dest: StateMachine) -> String {
+	format!("{OUTBOUND_CHECKPOINT_DEST}-{dest}")
+}
 
 /// Cap on consensus proofs bundled into a single `submit` call. EVM destinations
 /// enforce calldata and gas limits that a large rotation catch-up would blow
@@ -123,7 +129,7 @@ pub async fn run(
 	let source_name = hyperbridge.name();
 	let source = hb_state_machine_id.state_id.to_string();
 	let mut stream = hyperbridge.proof_accepted_notification().await?;
-	let mut cursor: u64 = match claim_tx_payment.as_ref() {
+	let latest: u64 = match claim_tx_payment.as_ref() {
 		Some(tx_payment) =>
 			crate::resume_height(
 				tx_payment,
@@ -132,12 +138,21 @@ pub async fn run(
 				hyperbridge.initial_height(),
 			)
 			.await?,
-		// Without a database the cursor starts at `initial_height()`, and no checkpoint is read
+		// Without a database the cursors start at `initial_height()`, and no checkpoint is read
 		// or written.
 		None => hyperbridge.initial_height(),
 	};
+	let mut cursors = BTreeMap::new();
+	for dest in destinations.keys() {
+		let start = match claim_tx_payment.as_ref() {
+			Some(tx_payment) =>
+				crate::resume_height(tx_payment, &source, &dest_checkpoint(*dest), latest).await?,
+			None => latest,
+		};
+		cursors.insert(*dest, start);
+	}
 
-	tracing::info!(target: LOG_TARGET, source = %source_name, cursor, "Subscribed to Beefy Proof Notifications");
+	tracing::info!(target: LOG_TARGET, source = %source_name, ?cursors, "Subscribed to Beefy Proof Notifications");
 
 	// Startup catch-up: before draining the live stream, walk every
 	// destination once and try to land any mandatory rotation proofs
@@ -225,20 +240,26 @@ pub async fn run(
 			latest_height: new_height,
 		};
 
-		let events = match hyperbridge.query_ismp_events(cursor, synth).await {
-			Ok(events) => events,
-			Err(err) => {
-				tracing::error!(
+		// Destinations normally share one cursor, so this is usually a single query.
+		let mut events_from = BTreeMap::new();
+		for cursor in cursors.values().copied().collect::<BTreeSet<_>>() {
+			match hyperbridge.query_ismp_events(cursor, synth.clone()).await {
+				Ok(events) => {
+					events_from.insert(cursor, events);
+				},
+				Err(err) => tracing::error!(
 					target: LOG_TARGET,
 					source = %source_name,
 					cursor,
 					to = new_height,
 					?err,
 					"query_ismp_events failed",
-				);
-				continue;
-			},
-		};
+				),
+			}
+		}
+		if events_from.is_empty() {
+			continue;
+		}
 
 		let proof_key = new_set_id.map_or(ProofKey::Messaging(new_height), ProofKey::Rotation);
 		let proof_bytes = match proof_source.fetch(proof_key).await {
@@ -262,7 +283,7 @@ pub async fn run(
 			height = new_height,
 			set_id = ?new_set_id,
 			mandatory = is_mandatory,
-			events = events.len(),
+			events = events_from.values().map(Vec::len).max().unwrap_or_default(),
 			"Received New Beefy Proof",
 		);
 
@@ -282,7 +303,11 @@ pub async fn run(
 		};
 
 		let mut tasks = FuturesUnordered::new();
-		for dest in destinations.values() {
+		for (&dest_state_machine, dest) in &destinations {
+			let Some(events) = cursors.get(&dest_state_machine).and_then(|c| events_from.get(c))
+			else {
+				continue;
+			};
 			let fee_sender = fee_senders.get(&dest.state_machine_id().state_id).cloned();
 			let dest_name = dest.name();
 			let dest_span = tracing::info_span!(
@@ -314,37 +339,39 @@ pub async fn run(
 			tasks.push(
 				submit_for_dest(event_ctx, dest_ctx)
 					.instrument(dest_span)
-					.map(move |r| (dest_name, r)),
+					.map(move |r| (dest_state_machine, dest_name, r)),
 			);
 		}
-		let mut events_unread = false;
-		while let Some((dest_name, res)) = tasks.next().await {
-			if let Err(err) = res {
-				events_unread |= err.is::<EventsNotTranslated>();
-				tracing::error!(
+		while let Some((dest_state_machine, dest_name, res)) = tasks.next().await {
+			let Err(err) = res else {
+				cursors.insert(dest_state_machine, new_height);
+				continue;
+			};
+			tracing::error!(
+				target: LOG_TARGET,
+				source = %source_name,
+				dest = %dest_name,
+				?err,
+				"submit_for_dest failed",
+			);
+			if err.is::<EventsNotTranslated>() {
+				tracing::warn!(
 					target: LOG_TARGET,
 					source = %source_name,
 					dest = %dest_name,
-					?err,
-					"submit_for_dest failed",
+					to = new_height,
+					"keeping this destination's cursor so its untranslated events are read again with the next proof",
 				);
+			} else {
+				cursors.insert(dest_state_machine, new_height);
 			}
 		}
 
-		if events_unread {
-			tracing::warn!(
-				target: LOG_TARGET,
-				source = %source_name,
-				cursor,
-				to = new_height,
-				"keeping the cursor so untranslated events are read again with the next proof",
-			);
-			continue;
-		}
-
-		cursor = new_height;
 		if let Some(tx_payment) = claim_tx_payment.as_ref() {
-			crate::save_height(tx_payment, &source, OUTBOUND_CHECKPOINT_DEST, cursor).await;
+			crate::save_height(tx_payment, &source, OUTBOUND_CHECKPOINT_DEST, new_height).await;
+			for (dest, cursor) in &cursors {
+				crate::save_height(tx_payment, &source, &dest_checkpoint(*dest), *cursor).await;
+			}
 		}
 	}
 
@@ -657,8 +684,8 @@ async fn submit_for_dest(
 	translated
 }
 
-/// The events for a destination could not be turned into messages, so the cursor has to stay
-/// where it is for them to be read again with the next proof.
+/// The events for a destination could not be turned into messages, so that destination's cursor
+/// has to stay where it is for them to be read again with the next proof.
 #[derive(Debug)]
 struct EventsNotTranslated;
 

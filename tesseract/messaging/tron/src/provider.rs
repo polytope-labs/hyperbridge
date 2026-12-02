@@ -34,7 +34,7 @@ use primitive_types::{H160, H256, U256};
 use tesseract_evm::tx::generate_contract_calls;
 use tesseract_primitives::{
 	BoxStream, ByzantineHandler, EstimateGasReturnParams, IsmpProvider, Query, Signature,
-	StateMachineUpdated, StateProofQueryType, TxResult,
+	StateMachineUpdated, StateProofQueryType, StorageKey, TxResult,
 };
 
 use crate::TronClient;
@@ -115,6 +115,14 @@ impl IsmpProvider for TronClient {
 		keys: StateProofQueryType,
 	) -> Result<Vec<u8>, anyhow::Error> {
 		self.evm.query_state_proof(at, keys).await
+	}
+
+	async fn query_storage(
+		&self,
+		key: StorageKey,
+		at: Option<u64>,
+	) -> Result<Option<Vec<u8>>, anyhow::Error> {
+		self.evm.query_storage(key, at).await
 	}
 
 	async fn query_ismp_events(

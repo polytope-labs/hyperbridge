@@ -37,7 +37,7 @@ use primitive_types::{H160, H256, U256};
 use tesseract_evm::{EvmClient, EvmConfig};
 use tesseract_primitives::{
 	BoxStream, ByzantineHandler, EstimateGasReturnParams, IsmpProvider, Query, Signature,
-	StateMachineUpdated, StateProofQueryType, TxResult,
+	StateMachineUpdated, StateProofQueryType, StorageKey, TxResult,
 };
 
 use pharos_state_machine::PharosStateProof;
@@ -272,6 +272,14 @@ impl IsmpProvider for PharosEvmClient {
 				Ok(pharos_proof.encode())
 			},
 		}
+	}
+
+	async fn query_storage(
+		&self,
+		key: StorageKey,
+		at: Option<u64>,
+	) -> Result<Option<Vec<u8>>, Error> {
+		self.evm.query_storage(key, at).await
 	}
 
 	async fn query_ismp_events(

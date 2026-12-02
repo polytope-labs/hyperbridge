@@ -45,8 +45,8 @@ use tracing::Instrument;
 use transaction_fees::{unix_now, TransactionPayment};
 
 use crate::{
-	outbound_claim::{advance_lagging_destinations, claim_step, committed_heights, ClaimStep},
-	retries::next_retry_state,
+	outbound_claim::{advance_lagging_destinations, claim_height, committed_heights, live_claims},
+	retries::{next_retry_state, retry_is_due, RetryDue},
 };
 
 const LOG_TARGET: &str = "messaging-outbound-request-claim";
@@ -65,8 +65,12 @@ pub async fn run(
 
 	loop {
 		interval.tick().await;
+		let now = unix_now();
 
-		let pending = read_pending_claims(&tx_payment).await;
+		let pending =
+			live_claims(read_pending_claims(&tx_payment).await, &destinations, now, |c| {
+				(c.destination(), c.retry)
+			});
 		if pending.is_empty() {
 			continue;
 		}
@@ -92,7 +96,7 @@ pub async fn run(
 			delete_claims(&tx_payment, &claimed).await;
 		}
 
-		let committed = committed_heights(
+		let mut committed = committed_heights(
 			&hyperbridge,
 			&destinations,
 			unclaimed.iter().map(|c| c.destination()),
@@ -103,45 +107,22 @@ pub async fn run(
 		// pending delivery height before fanning out — once per destination,
 		// not per claim, so concurrent claims don't submit byte-identical
 		// consensus proofs that collide in Hyperbridge's transaction pool.
-		advance_lagging_destinations(
+		let advanced = advance_lagging_destinations(
 			&hb_provider,
 			&consensus_hosts,
 			&committed,
 			unclaimed.iter().map(|c| (c.destination(), c.delivery_height)),
 		)
 		.await;
+		committed
+			.extend(committed_heights(&hyperbridge, &destinations, advanced.into_iter()).await);
 
-		let now = unix_now();
-		let mut dropped = Vec::new();
-		let mut claims = Vec::new();
-		for pending in unclaimed {
-			let Some(dest) = destinations.get(&pending.destination()).cloned() else {
-				tracing::warn!(
-					target: LOG_TARGET,
-					destination = %pending.destination(),
-					commitment = %pending.commitment(),
-					"no provider for destination; dropping claim",
-				);
-				dropped.push(pending);
-				continue;
-			};
+		let claims = unclaimed.into_iter().filter_map(|pending| {
+			let dest = destinations.get(&pending.destination())?.clone();
 			let committed = committed.get(&pending.destination()).copied();
-			match claim_step(pending.retry, committed, pending.delivery_height, now) {
-				ClaimStep::Expired => {
-					tracing::warn!(
-						target: LOG_TARGET,
-						destination = %pending.destination(),
-						commitment = %pending.commitment(),
-						attempts = pending.retry.attempts,
-						"claim kept failing; dropping it",
-					);
-					dropped.push(pending);
-				},
-				ClaimStep::Wait => {},
-				ClaimStep::Claim(dest_height) => claims.push((pending, dest, dest_height)),
-			}
-		}
-		delete_claims(&tx_payment, &dropped).await;
+			let dest_height = claim_height(pending.retry, committed, pending.delivery_height, now)?;
+			Some((pending, dest, dest_height))
+		});
 
 		futures::stream::iter(claims)
 			.for_each_concurrent(
@@ -169,10 +150,17 @@ pub async fn run(
 								let Some(tp) = &tp else { return };
 								let retry = next_retry_state(
 									pending.retry,
-									unix_now(),
+									now,
 									Duration::from_secs(crate::CLAIM_INTERVAL_SECS),
 									true,
 								);
+								if retry_is_due(retry, now) == RetryDue::Expired {
+									tracing::warn!(
+										target: LOG_TARGET,
+										attempts = retry.attempts,
+										"claim kept failing; leaving it with its last error for an operator",
+									);
+								}
 								let commitment = hex::encode(pending.commitment().0);
 								if let Err(err) = tp
 									.record_request_claim_failure(

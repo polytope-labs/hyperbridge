@@ -129,17 +129,17 @@ impl ClaimRewards {
 
 		// Hyperbridge's height for a destination such as Polkadot Hub may not
 		// advance on its own, so post one first and read the heights again.
-		advance_lagging_destinations(
+		let mut committed =
+			committed_heights(&hyperbridge, &clients, unclaimed.iter().map(|c| c.destination))
+				.await;
+		let advanced = advance_lagging_destinations(
 			&hyperbridge_provider,
 			&consensus_hosts,
-			&committed_heights(&hyperbridge, &clients, unclaimed.iter().map(|c| c.destination))
-				.await,
+			&committed,
 			unclaimed.iter().map(|c| (c.destination, c.delivery_height)),
 		)
 		.await;
-		let committed =
-			committed_heights(&hyperbridge, &clients, unclaimed.iter().map(|c| c.destination))
-				.await;
+		committed.extend(committed_heights(&hyperbridge, &clients, advanced.into_iter()).await);
 
 		let mut tasks = FuturesUnordered::new();
 		for pending in unclaimed {
@@ -266,24 +266,20 @@ impl ClaimRewards {
 			}
 		}
 
-		advance_lagging_destinations(
-			&hyperbridge_provider,
-			&consensus_hosts,
-			&committed_heights(
-				&hyperbridge,
-				&clients,
-				unclaimed_reqs.iter().map(|c| c.destination()),
-			)
-			.await,
-			unclaimed_reqs.iter().map(|c| (c.destination(), c.delivery_height)),
-		)
-		.await;
-		let committed = committed_heights(
+		let mut committed = committed_heights(
 			&hyperbridge,
 			&clients,
 			unclaimed_reqs.iter().map(|c| c.destination()),
 		)
 		.await;
+		let advanced = advance_lagging_destinations(
+			&hyperbridge_provider,
+			&consensus_hosts,
+			&committed,
+			unclaimed_reqs.iter().map(|c| (c.destination(), c.delivery_height)),
+		)
+		.await;
+		committed.extend(committed_heights(&hyperbridge, &clients, advanced.into_iter()).await);
 
 		let mut req_tasks = FuturesUnordered::new();
 		for pending in unclaimed_reqs {

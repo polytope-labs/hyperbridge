@@ -35,7 +35,7 @@ use tendermint_prover::CometBFTClient;
 use tesseract_evm::{EvmClient, EvmConfig};
 use tesseract_primitives::{
 	BoxStream, ByzantineHandler, EstimateGasReturnParams, IsmpProvider, Query, Signature,
-	StateMachineUpdated, StateProofQueryType, TxResult,
+	StateMachineUpdated, StateProofQueryType, StorageKey, TxResult,
 };
 
 #[derive(Debug, serde::Serialize, serde::Deserialize, Clone)]
@@ -205,6 +205,14 @@ impl<T: EvmStoreKeys> IsmpProvider for TendermintEvmClient<T> {
 			},
 		}
 		Ok(proofs.encode())
+	}
+
+	async fn query_storage(
+		&self,
+		key: StorageKey,
+		at: Option<u64>,
+	) -> Result<Option<Vec<u8>>, Error> {
+		self.inner.query_storage(key, at).await
 	}
 
 	async fn query_ismp_events(

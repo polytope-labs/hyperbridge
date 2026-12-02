@@ -66,8 +66,12 @@ pub async fn run(
 
 	loop {
 		interval.tick().await;
+		let now = unix_now();
 
-		let pending = read_pending_claims(&tx_payment).await;
+		let pending =
+			live_claims(read_pending_claims(&tx_payment).await, &destinations, now, |c| {
+				(c.destination, c.retry)
+			});
 		if pending.is_empty() {
 			continue;
 		}
@@ -93,7 +97,7 @@ pub async fn run(
 			delete_claims(&tx_payment, &claimed).await;
 		}
 
-		let committed =
+		let mut committed =
 			committed_heights(&hyperbridge, &destinations, unclaimed.iter().map(|c| c.destination))
 				.await;
 
@@ -101,45 +105,22 @@ pub async fn run(
 		// pending delivery height before fanning out — once per destination,
 		// not per claim, so concurrent claims don't submit byte-identical
 		// consensus proofs that collide in Hyperbridge's transaction pool.
-		advance_lagging_destinations(
+		let advanced = advance_lagging_destinations(
 			&hb_provider,
 			&consensus_hosts,
 			&committed,
 			unclaimed.iter().map(|c| (c.destination, c.delivery_height)),
 		)
 		.await;
+		committed
+			.extend(committed_heights(&hyperbridge, &destinations, advanced.into_iter()).await);
 
-		let now = unix_now();
-		let mut dropped = Vec::new();
-		let mut claims = Vec::new();
-		for pending in unclaimed {
-			let Some(dest) = destinations.get(&pending.destination).cloned() else {
-				tracing::warn!(
-					target: LOG_TARGET,
-					destination = %pending.destination,
-					set_id = pending.set_id,
-					"no provider for destination; dropping claim",
-				);
-				dropped.push(pending);
-				continue;
-			};
+		let claims = unclaimed.into_iter().filter_map(|pending| {
+			let dest = destinations.get(&pending.destination)?.clone();
 			let committed = committed.get(&pending.destination).copied();
-			match claim_step(pending.retry, committed, pending.delivery_height, now) {
-				ClaimStep::Expired => {
-					tracing::warn!(
-						target: LOG_TARGET,
-						destination = %pending.destination,
-						set_id = pending.set_id,
-						attempts = pending.retry.attempts,
-						"claim kept failing; dropping it",
-					);
-					dropped.push(pending);
-				},
-				ClaimStep::Wait => {},
-				ClaimStep::Claim(dest_height) => claims.push((pending, dest, dest_height)),
-			}
-		}
-		delete_claims(&tx_payment, &dropped).await;
+			let dest_height = claim_height(pending.retry, committed, pending.delivery_height, now)?;
+			Some((pending, dest, dest_height))
+		});
 
 		futures::stream::iter(claims)
 			.for_each_concurrent(
@@ -171,10 +152,17 @@ pub async fn run(
 								let Some(tp) = &tp else { return };
 								let retry = next_retry_state(
 									pending.retry,
-									unix_now(),
+									now,
 									Duration::from_secs(crate::CLAIM_INTERVAL_SECS),
 									true,
 								);
+								if retry_is_due(retry, now) == RetryDue::Expired {
+									tracing::warn!(
+										target: LOG_TARGET,
+										attempts = retry.attempts,
+										"claim kept failing; leaving it with its last error for an operator",
+									);
+								}
 								if let Err(err) = tp
 									.record_rotation_claim_failure(
 										&pending.destination.to_string(),
@@ -300,17 +288,57 @@ pub async fn partition_claimed(
 /// they can't log under each caller's own target.
 const ADVANCE_LOG_TARGET: &str = "messaging-claim-advance";
 
-/// Hyperbridge's latest committed height for every destination with pending claims, read once per
-/// tick. A destination Hyperbridge has never committed a height for reads as zero, so
-/// [`advance_lagging_destinations`] can post its first one. Destinations whose height can't be
-/// read are left out and their claims wait for the next tick.
+/// Claims worth looking at this tick. Expired rows stay in the database with their last error in
+/// `note`, and rows for a destination that isn't configured wait until it is again.
+pub fn live_claims<T>(
+	pending: Vec<T>,
+	destinations: &HashMap<StateMachine, Arc<dyn IsmpProvider>>,
+	now: u64,
+	key: impl Fn(&T) -> (StateMachine, RetryState),
+) -> Vec<T> {
+	let unconfigured: BTreeSet<StateMachine> = pending
+		.iter()
+		.map(|claim| key(claim).0)
+		.filter(|destination| !destinations.contains_key(destination))
+		.collect();
+	for destination in unconfigured {
+		tracing::warn!(
+			target: ADVANCE_LOG_TARGET,
+			%destination,
+			"destination is not configured; its claims wait until it is",
+		);
+	}
+
+	pending
+		.into_iter()
+		.filter(|claim| {
+			let (destination, retry) = key(claim);
+			destinations.contains_key(&destination) && retry_is_due(retry, now) != RetryDue::Expired
+		})
+		.collect()
+}
+
+/// Hyperbridge's latest committed height for every given destination. It reads the best block so a
+/// height [`advance_lagging_destinations`] just posted is seen right away. A destination
+/// Hyperbridge has never committed a height for reads as zero, so its first height can be posted.
+/// Destinations whose height can't be read are left out and their claims wait for the next tick.
 pub async fn committed_heights(
 	hyperbridge: &SubstrateClient<KeccakSubstrateChain>,
 	destinations: &HashMap<StateMachine, Arc<dyn IsmpProvider>>,
 	pending: impl Iterator<Item = StateMachine>,
 ) -> BTreeMap<StateMachine, u64> {
-	let storage = match hyperbridge.client.storage().at_latest().await {
-		Ok(storage) => storage,
+	let pending: BTreeSet<_> = pending.collect();
+	if pending.is_empty() {
+		return BTreeMap::new();
+	}
+	let best = hyperbridge
+		.rpc
+		.chain_get_block_hash(None)
+		.await
+		.map_err(anyhow::Error::from)
+		.and_then(|hash| hash.ok_or_else(|| anyhow!("no best block")));
+	let storage = match best {
+		Ok(hash) => hyperbridge.client.storage().at(hash),
 		Err(err) => {
 			tracing::warn!(target: ADVANCE_LOG_TARGET, ?err, "could not read Hyperbridge storage");
 			return BTreeMap::new();
@@ -318,7 +346,7 @@ pub async fn committed_heights(
 	};
 
 	let mut heights = BTreeMap::new();
-	for destination in pending.collect::<BTreeSet<_>>() {
+	for destination in pending {
 		let Some(dest) = destinations.get(&destination) else { continue };
 		let key = latest_state_machine_height_storage_key(dest.state_machine_id());
 		let height = storage
@@ -354,19 +382,21 @@ pub async fn committed_heights(
 ///
 /// Destinations whose consensus host can't advance the counterparty are
 /// covered by the default no-op `advance_counterparty_to`. Failures here are
-/// logged and the claims wait for the next tick.
+/// logged and the claims wait for the next tick. Returns the destinations
+/// that were advanced, whose heights are worth reading again.
 pub async fn advance_lagging_destinations(
 	hb_provider: &Arc<dyn IsmpProvider>,
 	consensus_hosts: &HashMap<StateMachine, Arc<dyn IsmpHost>>,
 	committed: &BTreeMap<StateMachine, u64>,
 	pending: impl Iterator<Item = (StateMachine, u64)>,
-) {
+) -> BTreeSet<StateMachine> {
 	let mut max_heights: BTreeMap<StateMachine, u64> = BTreeMap::new();
 	for (destination, delivery_height) in pending {
 		let entry = max_heights.entry(destination).or_default();
 		*entry = (*entry).max(delivery_height);
 	}
 
+	let mut advanced = BTreeSet::new();
 	for (destination, target_height) in max_heights {
 		let Some(host) = consensus_hosts.get(&destination) else { continue };
 		let Some(&committed) = committed.get(&destination) else { continue };
@@ -381,43 +411,33 @@ pub async fn advance_lagging_destinations(
 			target_height,
 			"advancing Hyperbridge's view of destination for pending claims",
 		);
-		if let Err(err) = host.advance_counterparty_to(hb_provider.clone(), target_height).await {
-			tracing::warn!(
+		match host.advance_counterparty_to(hb_provider.clone(), target_height).await {
+			Ok(()) => {
+				advanced.insert(destination);
+			},
+			Err(err) => tracing::warn!(
 				target: ADVANCE_LOG_TARGET,
 				%destination,
 				?err,
 				"failed to advance destination height; claims will retry on next tick",
-			);
+			),
 		}
 	}
+	advanced
 }
 
-/// What a pending claim does on this tick.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ClaimStep {
-	/// Failed too often or for too long, so the row is dropped.
-	Expired,
-	/// Backing off, or Hyperbridge has not committed the delivery height yet.
-	Wait,
-	/// Claim with a proof at this committed destination height.
-	Claim(u64),
-}
-
-/// Waiting for Hyperbridge to reach the delivery height never counts as a failed attempt, only a
+/// The committed destination height to claim at, once the backoff has passed and Hyperbridge has
+/// reached the delivery height. Waiting for that height never counts as a failed attempt, only a
 /// claim that was actually tried and failed does.
-pub(crate) fn claim_step(
+pub(crate) fn claim_height(
 	retry: RetryState,
 	committed: Option<u64>,
 	delivery_height: u64,
 	now: u64,
-) -> ClaimStep {
-	match retry_is_due(retry, now) {
-		RetryDue::Expired => ClaimStep::Expired,
-		RetryDue::NotYet => ClaimStep::Wait,
-		RetryDue::Due => committed
-			.filter(|committed| *committed >= delivery_height)
-			.map_or(ClaimStep::Wait, ClaimStep::Claim),
-	}
+) -> Option<u64> {
+	committed.filter(|committed| {
+		*committed >= delivery_height && retry_is_due(retry, now) == RetryDue::Due
+	})
 }
 
 /// The destination recorded another relayer for this rotation, so the claim can never succeed.
@@ -455,8 +475,10 @@ pub async fn process_claim(
 		.query_storage(StorageKey::Evm { contract: evm_host, slot }, Some(dest_height))
 		.await
 	{
-		let relayer = H160::from_slice(&value[value.len().saturating_sub(20)..]);
-		if !relayer.is_zero() && relayer.as_bytes() != dest.address().as_slice() {
+		let relayer = value.len().checked_sub(20).map(|start| H160::from_slice(&value[start..]));
+		if let Some(relayer) = relayer
+			.filter(|relayer| !relayer.is_zero() && relayer.as_bytes() != dest.address().as_slice())
+		{
 			return Err(DeliveredByAnotherRelayer(relayer).into());
 		}
 	}
@@ -507,23 +529,37 @@ fn epochs_slot_key(evm_host: H160, set_id: u64) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use tesseract_primitives::mocks::MockHost;
 
 	const NOW: u64 = 1_700_000_000;
 
 	#[test]
 	fn claims_wait_until_hyperbridge_reaches_the_delivery_height() {
 		let fresh = RetryState::default();
-		assert_eq!(claim_step(fresh, None, 10, NOW), ClaimStep::Wait);
-		assert_eq!(claim_step(fresh, Some(9), 10, NOW), ClaimStep::Wait);
-		assert_eq!(claim_step(fresh, Some(12), 10, NOW), ClaimStep::Claim(12));
+		assert_eq!(claim_height(fresh, None, 10, NOW), None);
+		assert_eq!(claim_height(fresh, Some(9), 10, NOW), None);
+		assert_eq!(claim_height(fresh, Some(12), 10, NOW), Some(12));
 	}
 
 	#[test]
 	fn failed_claims_back_off_then_expire() {
 		let backing_off = RetryState { attempts: 1, created_at: NOW, next_attempt_at: NOW + 1 };
-		assert_eq!(claim_step(backing_off, Some(12), 10, NOW), ClaimStep::Wait);
+		assert_eq!(claim_height(backing_off, Some(12), 10, NOW), None);
 
 		let worn_out = RetryState { attempts: u32::MAX, created_at: NOW, next_attempt_at: 0 };
-		assert_eq!(claim_step(worn_out, Some(12), 10, NOW), ClaimStep::Expired);
+		assert_eq!(claim_height(worn_out, Some(12), 10, NOW), None);
+	}
+
+	#[test]
+	fn expired_and_unconfigured_claims_are_kept_but_not_tried() {
+		let destination = StateMachine::Evm(1);
+		let fresh = (destination, RetryState::default());
+		let worn_out = (destination, RetryState { attempts: u32::MAX, ..Default::default() });
+		let unconfigured = (StateMachine::Evm(2), RetryState::default());
+
+		let provider: Arc<dyn IsmpProvider> = Arc::new(MockHost::new((), 0, destination));
+		let destinations = HashMap::from([(destination, provider)]);
+		let live = live_claims(vec![fresh, worn_out, unconfigured], &destinations, NOW, |c| *c);
+		assert_eq!(live, vec![fresh]);
 	}
 }

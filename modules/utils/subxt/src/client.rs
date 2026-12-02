@@ -61,8 +61,10 @@ fn http_url(rpc_ws: &str) -> Option<String> {
 		.or_else(|| rpc_ws.strip_prefix("wss://").map(|rest| format!("https://{rest}")))
 }
 
-/// Every concurrent http request holds its own connection, so an unbounded burst of queries can
-/// run the process out of file descriptors. Requests past this limit wait for a free slot.
+/// Every concurrent http request holds its own connection, so an unbounded burst of queries from
+/// one client can run the process out of file descriptors. Requests past this limit wait for a free
+/// slot. The limit is per client and a relayer builds many of them, so it still needs a raised
+/// open file limit.
 #[cfg(feature = "std")]
 const MAX_CONCURRENT_HTTP_REQUESTS: usize = 100;
 

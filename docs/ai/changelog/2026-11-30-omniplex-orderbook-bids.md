@@ -38,10 +38,10 @@ read, and an order the read misses keeps the bids Hyperbridge has.
 - An answer over 8 MiB is read again one order to a request. Only an order whose own bids pass
   the cap gets none.
 - An answer that doesn't parse at all is logged, and its orders get no orderbook bids.
-- Reads pause for 10 s, for every chain since the orderbook client is shared, only when a
-  request can't reach the orderbook (a failed connection or an HTTP error status), or when the
-  3 s run out before any answer arrived. Running out of time after an answer only logs how many
-  orders went unread.
+- Reads pause for 10 s, for every chain since the orderbook client is shared, when a request
+  can't reach the orderbook (a failed connection or an HTTP error status), or when the 3 s run
+  out with orders still unread, even if some requests were answered. Bids read before then are
+  kept, and a down or slow orderbook costs at most one 3 s wait per pause.
 - An order keeps its first 64 bids, which the orderbook serves leg by leg and best first, and at
   most 8 of them from one solver on one leg, so one solver's bids can't hide the others'.
 

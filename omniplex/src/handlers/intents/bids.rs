@@ -7,7 +7,7 @@ use std::{
 	fmt,
 	ops::RangeInclusive,
 	sync::{
-		atomic::{AtomicBool, AtomicUsize, Ordering},
+		atomic::{AtomicUsize, Ordering},
 		Mutex,
 	},
 	time::{Duration, Instant},
@@ -200,14 +200,13 @@ const CONCURRENT_REQUESTS: usize = 4;
  */
 pub const BIDS_DEADLINE: Duration = Duration::from_secs(3);
 /**
- * One request's own timeout, only a backstop: it runs past [`BIDS_DEADLINE`], so a slow request
- * is ended by the read's deadline, which weighs whether any answer arrived, rather than failing
- * as unreachable in the same instant.
+ * One request's own timeout, only a backstop past [`BIDS_DEADLINE`], so a slow read ends at
+ * its deadline, which counts the orders it left unread.
  */
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
 /**
- * How long reads stop after one couldn't reach the orderbook, for every chain, so an outage
- * costs one wait.
+ * How long reads stop, for every chain, after one couldn't reach the orderbook or left orders
+ * unread at its deadline, so a down or slow orderbook costs at most one wait per pause.
  */
 pub const BIDS_FAILURE_PAUSE: Duration = Duration::from_secs(10);
 
@@ -426,9 +425,10 @@ impl OrderbookBid {
  *
  * The read is best-effort, as the orderbook's prices are. An order or a bid the answer can't
  * give is skipped on its own, and an answer carrying `errors` still gives its `data`. Bids read
- * before the deadline are kept. Reads stop for [`BIDS_FAILURE_PAUSE`] only when a request
- * can't reach the orderbook, or when the deadline passes before any answer arrived. The orders
- * a read misses keep the bids Hyperbridge has.
+ * before the deadline are kept. Reads stop for [`BIDS_FAILURE_PAUSE`] when a request can't
+ * reach the orderbook, or when the deadline passes with orders still unread, so a down or slow
+ * orderbook costs at most one deadline per pause. The orders a read misses keep the bids
+ * Hyperbridge has.
  */
 pub async fn read_orderbook_bids(
 	orderbook: &Orderbook,
@@ -458,7 +458,6 @@ pub async fn read_orderbook_bids(
 	let read = BidsRead {
 		orderbook,
 		permits: Semaphore::new(CONCURRENT_REQUESTS),
-		answered: AtomicBool::new(false),
 		unreachable: Mutex::new(None),
 		settled: AtomicUsize::new(0),
 		bids: Mutex::new(OrderbookBids::new()),
@@ -466,11 +465,15 @@ pub async fn read_orderbook_bids(
 	let requests: Vec<_> =
 		orders.chunks(ORDERS_PER_REQUEST).map(|chunk| read.chunk(chunk)).collect();
 	let finished = tokio::time::timeout(BIDS_DEADLINE, join_all(requests)).await.is_ok();
-	let BidsRead { answered, unreachable, settled, bids, .. } = read;
+	let BidsRead { unreachable, settled, bids, .. } = read;
 	let pause = match unreachable.into_inner().unwrap() {
 		Some(reason) => Some(reason),
-		None if !finished && !answered.into_inner() =>
-			Some(format!("no answer within {}s", BIDS_DEADLINE.as_secs())),
+		None if !finished => Some(format!(
+			"{} of {} orders unread within {}s",
+			orders.len().saturating_sub(settled.into_inner()),
+			orders.len(),
+			BIDS_DEADLINE.as_secs()
+		)),
 		None => None,
 	};
 	if let Some(reason) = pause {
@@ -481,13 +484,6 @@ pub async fn read_orderbook_bids(
 		);
 		orderbook.bid_reads.lock().unwrap().paused_until =
 			Some(Instant::now() + BIDS_FAILURE_PAUSE);
-	} else if !finished {
-		tracing::warn!(
-			orders = orders.len(),
-			unread = orders.len().saturating_sub(settled.into_inner()),
-			"the orderbook's bids on some orders weren't read within {}s",
-			BIDS_DEADLINE.as_secs()
-		);
 	}
 	bids.into_inner().unwrap()
 }
@@ -500,8 +496,6 @@ pub async fn read_orderbook_bids(
 struct BidsRead<'a> {
 	orderbook: &'a Orderbook,
 	permits: Semaphore,
-	/** Whether any request got an answer from the orderbook, whatever it held. */
-	answered: AtomicBool,
 	/** Why a request couldn't reach the orderbook, if one couldn't. */
 	unreachable: Mutex<Option<String>>,
 	/** How many orders' requests have finished. */
@@ -539,12 +533,7 @@ impl BidsRead<'_> {
 			.map(|(i, commitment)| (format!("c{i}"), json!(commitment)))
 			.collect();
 		let query = bids_query(orders.len());
-		let outcome =
-			self.orderbook.graphql(&query, Value::Object(variables), REQUEST_TIMEOUT).await;
-		if !matches!(outcome, Err(GraphqlFailure::Unreachable(_))) {
-			self.answered.store(true, Ordering::Relaxed);
-		}
-		outcome
+		self.orderbook.graphql(&query, Value::Object(variables), REQUEST_TIMEOUT).await
 	}
 
 	/** Keeps the bids one request gave on `orders`, and logs what it couldn't give. */
@@ -933,11 +922,12 @@ mod tests {
 	}
 
 	/**
-	 * A read that runs out of time after the orderbook answered keeps the bids it read, and
-	 * doesn't pause reads: the orderbook is up, only some orders took too long.
+	 * A read that runs out of time keeps the bids it read, and pauses reads even though the
+	 * orderbook answered some requests, so an orderbook that stalls the rest costs one deadline
+	 * per pause, not one per batch.
 	 */
 	#[tokio::test]
-	async fn a_read_out_of_time_after_an_answer_keeps_it_without_pausing() {
+	async fn a_read_out_of_time_keeps_what_it_read_and_pauses_reads() {
 		let op = user_op(Address::repeat_byte(0xab), b"fillOrder");
 		let good = format!("[{}]", entry(0, &op));
 		let slow = B256::repeat_byte(35).to_string();
@@ -961,7 +951,7 @@ mod tests {
 		let mut kept: Vec<B256> = read.keys().copied().collect();
 		kept.sort();
 		assert_eq!(kept, orders[..ORDERS_PER_REQUEST]);
-		assert!(!paused(&orderbook));
+		assert!(paused(&orderbook));
 	}
 
 	/**

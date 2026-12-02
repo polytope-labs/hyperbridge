@@ -64,7 +64,7 @@ pub mod pallet {
 	use cumulus_primitives_core::relay_chain;
 	use frame_support::{pallet_prelude::*, BoundedBTreeSet};
 	use frame_system::pallet_prelude::*;
-	use ismp::{consensus::StateMachineId, host::StateMachine};
+	use ismp::consensus::StateMachineId;
 	use migration::{StorageV0, StorageV1};
 
 	const STORAGE_VERSION: StorageVersion = StorageVersion::new(2);
@@ -164,10 +164,9 @@ pub mod pallet {
 			T::RootOrigin::ensure_origin(origin)?;
 			let host = <T::IsmpHost>::default();
 			for para in &para_ids {
-				let state_id = match host.host_state_machine() {
-					StateMachine::Kusama(_) => StateMachine::Kusama(para.id),
-					StateMachine::Polkadot(_) => StateMachine::Polkadot(para.id),
-					_ => continue,
+				let Some(state_id) = parachain_state_machine(host.host_state_machine(), para.id)
+				else {
+					continue;
 				};
 				Parachains::<T>::insert(para.id, ());
 				let _ = host.store_challenge_period(
@@ -275,10 +274,8 @@ pub mod pallet {
 			// insert the parachain ids
 			for para in &self.parachains {
 				Parachains::<T>::insert(para.id, ());
-				let state_id = match host.host_state_machine() {
-					StateMachine::Kusama(_) => StateMachine::Kusama(para.id),
-					StateMachine::Polkadot(_) => StateMachine::Polkadot(para.id),
-					_ => continue,
+				let Some(state_id) = parachain_state_machine(host_state_machine, para.id) else {
+					continue;
 				};
 				let _ = host.store_challenge_period(
 					StateMachineId {

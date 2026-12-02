@@ -32,11 +32,8 @@ use ismp::{
 	host::{IsmpHost, StateMachine},
 	messaging::StateCommitmentHeight,
 };
-pub use pharos_primitives::{Mainnet, Testnet};
-use pharos_primitives::{
-	ValidatorSet, VerifierState, VerifierStateUpdate, PHAROS_ATLANTIC_CHAIN_ID,
-	PHAROS_MAINNET_CHAIN_ID,
-};
+pub use pharos_primitives::{Mainnet, Testnet, PHAROS_ATLANTIC_CHAIN_ID, PHAROS_MAINNET_CHAIN_ID};
+use pharos_primitives::{ValidatorSet, VerifierState, VerifierStateUpdate};
 use pharos_state_machine::PharosStateMachine;
 use pharos_verifier::verify_pharos_block;
 use polkadot_sdk::*;

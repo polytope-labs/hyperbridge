@@ -17851,7 +17851,7 @@ dependencies = [
  "pallet-ismp",
  "pallet-ismp-host-executive",
  "parity-scale-codec",
- "pharos-primitives",
+ "pharos-state-machine",
  "polkadot-sdk",
  "scale-info",
  "substrate-state-machine",

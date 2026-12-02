@@ -166,7 +166,7 @@ where
 			.flatten()
 			.ok_or(Error::<T>::OutboundDeliveryNotProven)?;
 
-		let delivered_by = Self::decode_receipt_relayer(destination, &raw)?;
+		let delivered_by = Self::decode_receipt_relayer(destination, &*state_machine, &raw)?;
 
 		let msg = outbound_request_delivery_message(commitment, destination, payee);
 		let recovered = signature.verify(&msg, None).map_err(|_| Error::<T>::InvalidSignature)?;

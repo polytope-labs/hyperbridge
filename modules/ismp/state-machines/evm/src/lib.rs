@@ -276,7 +276,7 @@ impl<H: IsmpHost, T: pallet_ismp_host_executive::Config> Clone for EvmStateMachi
 	}
 }
 
-impl<H: IsmpHost + Send + Sync, T: pallet_ismp_host_executive::Config> StateMachineClient
+impl<H: IsmpHost + Send + Sync + 'static, T: pallet_ismp_host_executive::Config> StateMachineClient
 	for EvmStateMachine<H, T>
 {
 	fn verify_membership(

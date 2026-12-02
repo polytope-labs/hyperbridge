@@ -13,7 +13,7 @@ evm-state-machine = { workspace = true }
 pallet-ismp-host-executive = { workspace = true }
 ismp = { workspace = true }
 crypto-utils = { workspace = true }
-pharos-primitives = { workspace = true }
+pharos-state-machine = { workspace = true }
 
 # crates.io
 log = { workspace = true, default-features = false }
@@ -60,6 +60,6 @@ std = [
     "pallet-ismp-host-executive/std",
     "anyhow/std",
     "crypto-utils/std",
-    "pharos-primitives/std"
+    "pharos-state-machine/std"
 ]
 try-runtime = ["polkadot-sdk/try-runtime"]

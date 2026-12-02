@@ -17,7 +17,7 @@ use ismp_parachain::{
 use pallet_ismp::{TimestampDigest, ISMP_TIMESTAMP_ID};
 use sp_consensus_aura::{Slot, AURA_ENGINE_ID};
 use sp_core::H256;
-use sp_runtime::{generic::Header, traits::BlakeTwo256, Digest, DigestItem};
+use sp_runtime::{generic::Header, traits::BlakeTwo256, BuildStorage, Digest, DigestItem};
 use sp_state_machine::{prove_read, TrieBackendBuilder};
 use sp_trie::{trie_types::TrieDBMutBuilderV0, PrefixedMemoryDB};
 use trie_db::TrieMut;
@@ -181,5 +181,30 @@ fn asset_hub_gets_its_challenge_period_under_the_id_its_heights_use() {
 		assert!(period(StateMachine::Evm(PASSET_HUB_TESTNET_CHAIN_ID)).is_some());
 		assert!(period(StateMachine::Kusama(ASSET_HUB_PARA_ID)).is_none());
 		assert!(period(StateMachine::Kusama(other_para)).is_some());
+	})
+}
+
+/// The genesis build registers parachains too, so it has to store Asset Hub's challenge period
+/// under the same id.
+#[test]
+fn genesis_stores_asset_hubs_challenge_period_under_the_id_its_heights_use() {
+	let mut storage = frame_system::GenesisConfig::<Test>::default().build_storage().unwrap();
+	ismp_parachain::GenesisConfig::<Test> {
+		parachains: vec![ParachainData { id: ASSET_HUB_PARA_ID }],
+		..Default::default()
+	}
+	.assimilate_storage(&mut storage)
+	.unwrap();
+
+	sp_io::TestExternalities::new(storage).execute_with(|| {
+		let host = Ismp::default();
+		let period = |state_id| {
+			host.challenge_period(StateMachineId {
+				state_id,
+				consensus_state_id: PASEO_CONSENSUS_ID,
+			})
+		};
+		assert!(period(StateMachine::Evm(PASSET_HUB_TESTNET_CHAIN_ID)).is_some());
+		assert!(period(StateMachine::Kusama(ASSET_HUB_PARA_ID)).is_none());
 	})
 }

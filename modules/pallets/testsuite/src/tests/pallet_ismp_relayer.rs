@@ -18,9 +18,13 @@ use polkadot_sdk::*;
 
 use codec::Encode;
 use ethereum_triedb::{keccak::KeccakHasher, MemoryDB};
+use evm_state_machine::{
+	substrate_evm::contract_info_key, types::SubstrateEvmProof, EvmStateMachine,
+	SubstrateEvmStateMachine,
+};
 use frame_support::crypto::ecdsa::ECDSAExt;
 use ismp::{
-	consensus::{StateCommitment, StateMachineHeight, StateMachineId},
+	consensus::{StateCommitment, StateMachineClient, StateMachineHeight, StateMachineId},
 	host::{IsmpHost, StateMachine},
 	messaging::{hash_request, Proof},
 	router::{PostRequest, Request},
@@ -29,23 +33,108 @@ use pallet_ismp::{
 	child_trie::{RequestCommitments, RequestReceipts},
 	dispatcher::FeeMetadata,
 };
-use pallet_ismp_host_executive::{EvmHostParam, HostParam};
+use pallet_ismp_host_executive::{EvmHostParam, EvmHosts, HostParam};
 use pallet_ismp_relayer::{
 	self as pallet_ismp_relayer, beneficiary_message, message,
 	withdrawal::{Signature, WithdrawalInputData, WithdrawalProof},
 	OutboundConsensusDeliveryClaim, OutboundRequestDeliveryClaim,
 };
-use sp_core::{Pair, H256, U256};
+use pharos_state_machine::PharosStateMachine;
+use sp_core::{
+	storage::{ChildInfo, Storage, StorageChild},
+	Pair, H160, H256, U256,
+};
+use sp_runtime::{traits::BlakeTwo256, StateVersion};
+use sp_state_machine::{prove_child_read, prove_read, InMemoryBackend};
 use sp_trie::LayoutV0;
 use std::time::Duration;
-use substrate_state_machine::{HashAlgorithm, StateMachineProof};
+use substrate_state_machine::{HashAlgorithm, StateMachineProof, SubstrateStateMachine};
 use trie_db::{Recorder, Trie, TrieDBBuilder, TrieDBMutBuilder, TrieMut};
 
 use crate::runtime::{
-	new_test_ext, set_timestamp, Ismp, RuntimeOrigin, Test, MOCK_CONSENSUS_CLIENT_ID,
-	MOCK_CONSENSUS_STATE_ID,
+	new_test_ext, set_timestamp, Ismp, MockStateMachine, RuntimeOrigin, Test,
+	MOCK_CONSENSUS_CLIENT_ID, MOCK_CONSENSUS_STATE_ID,
 };
 use pallet_ismp::{dispatcher::RequestMetadata, offchain::LeafIndexAndPos};
+
+const POLKADOT_HUB: StateMachine = StateMachine::Evm(ismp_parachain::ASSET_HUB_MAINNET_CHAIN_ID);
+
+/// The state machine client that the mock consensus client gives Polkadot Hub.
+type PolkadotHubClient = SubstrateEvmStateMachine<Ismp, Test>;
+
+/// The raw 32-byte word that a Solidity `address` slot holds on Polkadot Hub.
+fn address_storage_word(address: &[u8]) -> Vec<u8> {
+	let mut word = vec![0u8; 12];
+	word.extend_from_slice(address);
+	word
+}
+
+/// Puts `value` at `slot` of Polkadot Hub's `EvmHost`, laid out the way
+/// pallet-revive stores it, and registers that state at `height`. Returns the
+/// proof of the slot.
+fn polkadot_hub_slot_proof(slot: &[u8], value: Vec<u8>, height: u64) -> Vec<u8> {
+	let evm_host = H160::repeat_byte(0xCA);
+	let trie_id = b"evm-host".to_vec();
+	let child_info = ChildInfo::new_default(&trie_id);
+	let account_info_key = contract_info_key(evm_host);
+	let slot_key = sp_io::hashing::blake2_256(slot).to_vec();
+
+	let storage = Storage {
+		// The value is the encoding of pallet-revive's `AccountInfo` for a contract.
+		top: [(account_info_key.clone(), (0u8, trie_id).encode())].into(),
+		children_default: [(
+			child_info.storage_key().to_vec(),
+			StorageChild {
+				data: [(slot_key.clone(), value)].into(),
+				child_info: child_info.clone(),
+			},
+		)]
+		.into(),
+	};
+	let backend = InMemoryBackend::<BlakeTwo256>::from((storage, StateVersion::V0));
+	let state_root = *backend.root();
+
+	let main_proof = prove_read(
+		backend.clone(),
+		[account_info_key.as_slice(), child_info.prefixed_storage_key().as_slice()],
+	)
+	.unwrap();
+	let storage_proof = prove_child_read(backend, &child_info, [slot_key.as_slice()]).unwrap();
+
+	EvmHosts::<Test>::insert(POLKADOT_HUB, evm_host);
+	register_state_machine(POLKADOT_HUB, height, state_root);
+
+	SubstrateEvmProof {
+		main_proof: main_proof.into_nodes().into_iter().collect(),
+		storage_proof: [(
+			evm_host.as_bytes().to_vec(),
+			storage_proof.into_nodes().into_iter().collect(),
+		)]
+		.into(),
+	}
+	.encode()
+}
+
+/// Sets up the host's view of `state_id` at `height`, with `state_root` as its
+/// state root.
+fn register_state_machine(state_id: StateMachine, height: u64, state_root: H256) {
+	let host = Ismp::default();
+	let height = StateMachineHeight {
+		id: StateMachineId { state_id, consensus_state_id: MOCK_CONSENSUS_STATE_ID },
+		height,
+	};
+	host.store_state_machine_commitment(
+		height,
+		StateCommitment { timestamp: 100, overlay_root: None, state_root },
+	)
+	.unwrap();
+	host.store_state_machine_update_time(height, Duration::from_secs(100)).unwrap();
+	host.store_consensus_state(MOCK_CONSENSUS_STATE_ID, Default::default()).unwrap();
+	host.store_consensus_state_id(MOCK_CONSENSUS_STATE_ID, MOCK_CONSENSUS_CLIENT_ID)
+		.unwrap();
+	host.store_unbonding_period(MOCK_CONSENSUS_STATE_ID, 10_000_000_000).unwrap();
+	host.store_challenge_period(height.id, 0).unwrap();
+}
 
 #[test]
 fn test_accumulate_fees() {
@@ -927,6 +1016,79 @@ fn test_accumulate_fees_rejects_replay_from_other_chain() {
 	})
 }
 
+/// The fee is proven on Polkadot Hub as a raw word and the receipt on an EVM destination
+/// as RLP, so each value has to be decoded the way its own client proves it.
+#[test]
+fn test_accumulate_fees_from_polkadot_hub() {
+	new_test_ext().execute_with(|| {
+		set_timestamp::<Test>(10_000_000_000);
+		// `EchoStateMachine` serves this destination. It hands the proof bytes back as the
+		// receipt.
+		let destination = StateMachine::Evm(11155112);
+		let height = 100;
+		let relayer = alloy_primitives::Address::from([0x11u8; 20]);
+		let fee = U256::from(5_000_000_000_000_000_000u128);
+
+		let commitment = hash_request::<Ismp>(&Request::Post(PostRequest {
+			source: POLKADOT_HUB,
+			dest: destination,
+			nonce: 0,
+			from: vec![],
+			to: vec![],
+			timeout_timestamp: 0,
+			body: vec![],
+		}));
+		RequestCommitments::<Test>::insert(
+			commitment,
+			RequestMetadata {
+				offchain: LeafIndexAndPos { leaf_index: 0, pos: 0 },
+				fee: FeeMetadata::<Test> { payer: [0; 32].into(), fee: 0u128.into() },
+				claimed: false,
+			},
+		);
+
+		let fee_slot = evm_state_machine::derive_unhashed_map_key_with_offset::<Ismp>(
+			commitment.0.to_vec(),
+			evm_state_machine::presets::REQUEST_COMMITMENTS_SLOT,
+			0,
+		);
+		let source_proof =
+			polkadot_hub_slot_proof(&fee_slot.0, fee.to_big_endian().to_vec(), height);
+		register_state_machine(destination, height, H256::zero());
+
+		let proof_of = |state_id, proof| Proof {
+			height: StateMachineHeight {
+				id: StateMachineId { state_id, consensus_state_id: MOCK_CONSENSUS_STATE_ID },
+				height,
+			},
+			proof,
+		};
+		pallet_ismp_relayer::Pallet::<Test>::accumulate_fees(
+			RuntimeOrigin::none(),
+			WithdrawalProof {
+				commitments: vec![commitment],
+				source_proof: proof_of(POLKADOT_HUB, source_proof),
+				dest_proof: proof_of(destination, alloy_rlp::encode(relayer)),
+				beneficiary_details: None,
+			},
+		)
+		.unwrap();
+
+		assert_eq!(pallet_ismp_relayer::Fees::<Test>::get(POLKADOT_HUB, relayer.0.to_vec()), fee);
+	})
+}
+
+#[test]
+fn raw_storage_words_are_detected_by_state_machine_client() {
+	let stores_raw_words = pallet_ismp_relayer::Pallet::<Test>::stores_raw_words;
+
+	assert!(stores_raw_words(&PolkadotHubClient::default()));
+	assert!(stores_raw_words(&PharosStateMachine::<Ismp, Test>::default()));
+
+	assert!(!stores_raw_words(&EvmStateMachine::<Ismp, Test>::default()));
+	assert!(!stores_raw_words(&SubstrateStateMachine::<Test>::default()));
+}
+
 #[test]
 fn test_withdrawal_fees() {
 	let mut ext = new_test_ext();
@@ -1125,8 +1287,11 @@ mod outbound_consensus_delivery {
 			raw.extend_from_slice(&RELAYER_ADDR);
 			assert_eq!(raw.len(), 21);
 
-			let decoded = pallet_ismp_relayer::Pallet::<Test>::decode_epochs_slot_address(ismp::host::StateMachine::Evm(1), &raw)
-				.expect("21-byte RLP-encoded address should decode");
+			let decoded = pallet_ismp_relayer::Pallet::<Test>::decode_epochs_slot_address(
+				&MockStateMachine,
+				&raw,
+			)
+			.expect("21-byte RLP-encoded address should decode");
 			assert_eq!(decoded, AlloyAddress::from_slice(&RELAYER_ADDR));
 		}
 
@@ -1148,9 +1313,11 @@ mod outbound_consensus_delivery {
 			let mut raw = vec![0x80 + stripped.len() as u8];
 			raw.extend_from_slice(stripped);
 
-			assert!(
-				pallet_ismp_relayer::Pallet::<Test>::decode_epochs_slot_address(ismp::host::StateMachine::Evm(1), &raw).is_none(),
-			);
+			assert!(pallet_ismp_relayer::Pallet::<Test>::decode_epochs_slot_address(
+				&MockStateMachine,
+				&raw
+			)
+			.is_none(),);
 		}
 
 		/// RLP of an empty byte string is `0x80`. Logically "no value
@@ -1159,9 +1326,11 @@ mod outbound_consensus_delivery {
 		/// `proof_results.get == None` and return None.
 		#[test]
 		fn rejects_rlp_empty_string() {
-			assert!(
-				pallet_ismp_relayer::Pallet::<Test>::decode_epochs_slot_address(ismp::host::StateMachine::Evm(1), &[0x80,]).is_none()
-			);
+			assert!(pallet_ismp_relayer::Pallet::<Test>::decode_epochs_slot_address(
+				&MockStateMachine,
+				&[0x80,]
+			)
+			.is_none());
 		}
 
 		/// The pre-fix code expected this raw 32-byte form. Real EVM
@@ -1176,7 +1345,11 @@ mod outbound_consensus_delivery {
 			// 1-byte string `0x00` (which is invalid per RLP) or as
 			// trailing garbage; either way we expect None.
 			assert!(
-				pallet_ismp_relayer::Pallet::<Test>::decode_epochs_slot_address(ismp::host::StateMachine::Evm(1), &raw).is_none(),
+				pallet_ismp_relayer::Pallet::<Test>::decode_epochs_slot_address(
+					&MockStateMachine,
+					&raw
+				)
+				.is_none(),
 				"raw 32-byte word must not decode — that was the broken legacy shape",
 			);
 		}
@@ -1185,7 +1358,7 @@ mod outbound_consensus_delivery {
 		#[test]
 		fn rejects_garbage() {
 			assert!(pallet_ismp_relayer::Pallet::<Test>::decode_epochs_slot_address(
-				ismp::host::StateMachine::Evm(1),
+				&MockStateMachine,
 				&[0xff, 0xff, 0xff],
 			)
 			.is_none());
@@ -1200,28 +1373,39 @@ mod outbound_consensus_delivery {
 		fn rejects_explicit_zero_address() {
 			let mut raw = vec![0x94];
 			raw.extend_from_slice(&[0u8; 20]);
-			assert!(pallet_ismp_relayer::Pallet::<Test>::decode_epochs_slot_address(ismp::host::StateMachine::Evm(1), &raw).is_none());
+			assert!(pallet_ismp_relayer::Pallet::<Test>::decode_epochs_slot_address(
+				&MockStateMachine,
+				&raw
+			)
+			.is_none());
 		}
 
 		/// Polkadot Hub keeps contract storage in `pallet-revive` child tries,
 		/// so the slot comes back as the raw ABI-padded word, with no RLP prefix.
 		#[test]
 		fn decodes_polkadot_hubs_raw_word() {
-			let mut raw = vec![0u8; 12];
-			raw.extend_from_slice(&RELAYER_ADDR);
-			for chain_id in [
-				ismp_parachain::ASSET_HUB_MAINNET_CHAIN_ID,
-				ismp_parachain::PASSET_HUB_TESTNET_CHAIN_ID,
-			] {
-				let decoded = pallet_ismp_relayer::Pallet::<Test>::decode_epochs_slot_address(
-					ismp::host::StateMachine::Evm(chain_id),
-					&raw,
-				);
-				assert_eq!(decoded, Some(AlloyAddress::from_slice(&RELAYER_ADDR)));
-			}
+			let decoded = pallet_ismp_relayer::Pallet::<Test>::decode_epochs_slot_address(
+				&PolkadotHubClient::default(),
+				&address_storage_word(&RELAYER_ADDR),
+			);
+			assert_eq!(decoded, Some(AlloyAddress::from_slice(&RELAYER_ADDR)));
+
 			assert!(pallet_ismp_relayer::Pallet::<Test>::decode_epochs_slot_address(
-				ismp::host::StateMachine::Evm(ismp_parachain::ASSET_HUB_MAINNET_CHAIN_ID),
+				&PolkadotHubClient::default(),
 				&[0u8; 32],
+			)
+			.is_none());
+		}
+
+		/// Polkadot Hub never proves RLP, so the RLP form is not read there.
+		#[test]
+		fn rejects_rlp_from_polkadot_hub() {
+			let mut raw = vec![0x94];
+			raw.extend_from_slice(&RELAYER_ADDR);
+
+			assert!(pallet_ismp_relayer::Pallet::<Test>::decode_epochs_slot_address(
+				&PolkadotHubClient::default(),
+				&raw,
 			)
 			.is_none());
 		}
@@ -1233,7 +1417,11 @@ mod outbound_consensus_delivery {
 			let big = vec![0xab; 32];
 			let mut raw = vec![0x80 + big.len() as u8];
 			raw.extend_from_slice(&big);
-			assert!(pallet_ismp_relayer::Pallet::<Test>::decode_epochs_slot_address(ismp::host::StateMachine::Evm(1), &raw).is_none());
+			assert!(pallet_ismp_relayer::Pallet::<Test>::decode_epochs_slot_address(
+				&MockStateMachine,
+				&raw
+			)
+			.is_none());
 		}
 	}
 
@@ -1260,6 +1448,63 @@ mod outbound_consensus_delivery {
 				)
 				.unwrap_err();
 			assert_eq!(err, Error::<Test>::OutboundDestinationStateNotKnown.into());
+		})
+	}
+
+	#[test]
+	fn polkadot_hub_rotation_pays_relayer() {
+		new_test_ext().execute_with(|| {
+			set_timestamp::<Test>(10_000_000_000);
+			let pair = sp_core::ecdsa::Pair::from_seed_slice(H256::random().as_bytes()).unwrap();
+			let eth_address = pair.public().to_eth_address().unwrap().to_vec();
+			let payee = [0xAA; 32];
+			let payee_account: AccountId32 = payee.into();
+
+			OutboundConsensusDeliveryReward::<Test>::insert(POLKADOT_HUB, REWARD);
+			let treasury: AccountId32 =
+				<Test as pallet_ismp_relayer::Config>::TreasuryPalletId::get()
+					.into_account_truncating();
+			Balances::mint_into(&treasury, REWARD * 10).unwrap();
+
+			let epochs_slot = evm_state_machine::derive_unhashed_map_key::<Ismp>(
+				U256::from(SET_ID).to_big_endian().to_vec(),
+				pallet_ismp_relayer::EVM_HOST_EPOCHS_SLOT,
+			);
+			let proof =
+				polkadot_hub_slot_proof(&epochs_slot.0, address_storage_word(&eth_address), HEIGHT);
+
+			let msg = pallet_ismp_relayer::outbound_consensus_delivery_message(
+				SET_ID,
+				POLKADOT_HUB,
+				payee,
+			);
+			let signature = pair.sign_prehashed(&msg).to_vec();
+
+			let claim = OutboundConsensusDeliveryClaim {
+				state_proof: Proof {
+					height: StateMachineHeight {
+						id: StateMachineId {
+							state_id: POLKADOT_HUB,
+							consensus_state_id: MOCK_CONSENSUS_STATE_ID,
+						},
+						height: HEIGHT,
+					},
+					proof,
+				},
+				set_id: SET_ID,
+				payee,
+				signature: Signature::Evm { address: eth_address, signature },
+			};
+
+			let payee_before = Balances::balance(&payee_account);
+			pallet_ismp_relayer::Pallet::<Test>::claim_outbound_consensus_delivery_reward(
+				RuntimeOrigin::none(),
+				claim,
+			)
+			.unwrap();
+
+			assert_eq!(Balances::balance(&payee_account) - payee_before, REWARD);
+			assert!(OutboundConsensusRotationsClaimed::<Test>::contains_key(POLKADOT_HUB, SET_ID));
 		})
 	}
 }
@@ -1586,42 +1831,14 @@ mod outbound_request_delivery {
 		StateMachineProof { hasher: HashAlgorithm::Keccak, storage_proof }.encode()
 	}
 
-	/// Set up the host's view of the echo-backed EVM destination and return the
-	/// proof bytes, which `EchoStateMachine` hands back verbatim as the proven
-	/// receipt value. The bytes are the relayer address rlp encoded, the shape an
-	/// EVM `RequestReceipts` slot decodes to.
-	fn evm_dest_proof(eth_addr: &[u8]) -> Vec<u8> {
-		use alloy_primitives::Address;
-
-		let host = Ismp::default();
-		let height = StateMachineHeight {
-			id: StateMachineId {
-				state_id: EVM_ECHO_DEST,
-				consensus_state_id: MOCK_CONSENSUS_STATE_ID,
-			},
-			height: HEIGHT,
-		};
-		host.store_state_machine_commitment(
-			height,
-			StateCommitment { timestamp: 100, overlay_root: None, state_root: Default::default() },
-		)
-		.unwrap();
-		host.store_state_machine_update_time(height, Duration::from_secs(100)).unwrap();
-		host.store_consensus_state(MOCK_CONSENSUS_STATE_ID, Default::default()).unwrap();
-		host.store_consensus_state_id(MOCK_CONSENSUS_STATE_ID, MOCK_CONSENSUS_CLIENT_ID)
-			.unwrap();
-		host.store_unbonding_period(MOCK_CONSENSUS_STATE_ID, 10_000_000_000).unwrap();
-		host.store_challenge_period(
-			StateMachineId { state_id: EVM_ECHO_DEST, consensus_state_id: MOCK_CONSENSUS_STATE_ID },
-			0,
-		)
-		.unwrap();
-
-		alloy_rlp::encode(Address::from_slice(eth_addr))
-	}
-
-	#[test]
-	fn evm_destination_pays_relayer() {
+	/// Claims the reward for a request delivered to the EVM destination `dest`.
+	/// `prove_receipt` takes the request commitment and the relayer's address.
+	/// It sets up the destination's state and returns the proof that the
+	/// address is in the request's receipt slot.
+	fn assert_evm_destination_pays_relayer(
+		dest: StateMachine,
+		prove_receipt: fn(H256, &[u8]) -> Vec<u8>,
+	) {
 		new_test_ext().execute_with(|| {
 			set_timestamp::<Test>(10_000_000_000);
 			let pair = sp_core::ecdsa::Pair::from_seed_slice(H256::random().as_bytes()).unwrap();
@@ -1629,13 +1846,13 @@ mod outbound_request_delivery {
 			let payee = [0xAA; 32];
 			let payee_account: AccountId32 = payee.into();
 
-			let req = post_request(EVM_ECHO_DEST, MODULE_ID);
+			let req = post_request(dest, MODULE_ID);
 			let commitment = register_request(&req);
-			set_reward(EVM_ECHO_DEST, MODULE_ID, REWARD);
+			set_reward(dest, MODULE_ID, REWARD);
 			fund_treasury(REWARD * 10);
 
-			let proof = evm_dest_proof(&eth_address);
-			let msg = outbound_request_delivery_message(commitment, EVM_ECHO_DEST, payee);
+			let proof = prove_receipt(commitment, &eth_address);
+			let msg = outbound_request_delivery_message(commitment, dest, payee);
 			let signature = pair.sign_prehashed(&msg).to_vec();
 
 			let claim = OutboundRequestDeliveryClaim {
@@ -1643,7 +1860,7 @@ mod outbound_request_delivery {
 				state_proof: Proof {
 					height: StateMachineHeight {
 						id: StateMachineId {
-							state_id: EVM_ECHO_DEST,
+							state_id: dest,
 							consensus_state_id: MOCK_CONSENSUS_STATE_ID,
 						},
 						height: HEIGHT,
@@ -1664,6 +1881,25 @@ mod outbound_request_delivery {
 			assert_eq!(Balances::balance(&payee_account) - payee_before, REWARD);
 			assert!(OutboundRequestsClaimed::<Test>::contains_key(commitment));
 		})
+	}
+
+	/// `EchoStateMachine` hands the proof bytes back as the proven value, so
+	/// the proof is the relayer's address, rlp encoded.
+	#[test]
+	fn evm_destination_pays_relayer() {
+		assert_evm_destination_pays_relayer(EVM_ECHO_DEST, |_, address| {
+			register_state_machine(EVM_ECHO_DEST, HEIGHT, H256::zero());
+			alloy_rlp::encode(alloy_primitives::Address::from_slice(address))
+		});
+	}
+
+	#[test]
+	fn polkadot_hub_destination_pays_relayer() {
+		assert_evm_destination_pays_relayer(POLKADOT_HUB, |commitment, address| {
+			let receipt_slot =
+				PolkadotHubClient::default().receipts_state_trie_key(vec![commitment]).remove(0);
+			polkadot_hub_slot_proof(&receipt_slot, address_storage_word(address), HEIGHT)
+		});
 	}
 
 	#[test]
@@ -1765,9 +2001,12 @@ mod outbound_request_delivery {
 				let address = alloy_primitives::Address::from([0x11u8; 20]);
 				let raw = alloy_rlp::encode(&address);
 
-				let decoded =
-					pallet_ismp_relayer::Pallet::<Test>::decode_receipt_relayer(EVM_DEST, &raw)
-						.unwrap();
+				let decoded = pallet_ismp_relayer::Pallet::<Test>::decode_receipt_relayer(
+					EVM_DEST,
+					&MockStateMachine,
+					&raw,
+				)
+				.unwrap();
 				assert_eq!(decoded, address.0.to_vec());
 			})
 		}
@@ -1780,6 +2019,7 @@ mod outbound_request_delivery {
 
 				let decoded = pallet_ismp_relayer::Pallet::<Test>::decode_receipt_relayer(
 					SUBSTRATE_DEST,
+					&MockStateMachine,
 					&raw,
 				)
 				.unwrap();
@@ -1800,6 +2040,7 @@ mod outbound_request_delivery {
 
 				let decoded = pallet_ismp_relayer::Pallet::<Test>::decode_receipt_relayer(
 					SUBSTRATE_DEST,
+					&MockStateMachine,
 					&raw,
 				)
 				.unwrap();
@@ -1810,19 +2051,24 @@ mod outbound_request_delivery {
 		#[test]
 		fn decodes_polkadot_hubs_raw_word() {
 			new_test_ext().execute_with(|| {
-				let hub = StateMachine::Evm(ismp_parachain::ASSET_HUB_MAINNET_CHAIN_ID);
+				let hub_client = PolkadotHubClient::default();
 				let address = [0x11u8; 20];
-				let mut raw = vec![0u8; 12];
-				raw.extend_from_slice(&address);
 
-				let decoded =
-					pallet_ismp_relayer::Pallet::<Test>::decode_receipt_relayer(hub, &raw).unwrap();
+				let decoded = pallet_ismp_relayer::Pallet::<Test>::decode_receipt_relayer(
+					POLKADOT_HUB,
+					&hub_client,
+					&address_storage_word(&address),
+				)
+				.unwrap();
 				assert_eq!(decoded, address.to_vec());
 
 				let rlp = alloy_rlp::encode(alloy_primitives::Address::from(address));
-				assert!(
-					pallet_ismp_relayer::Pallet::<Test>::decode_receipt_relayer(hub, &rlp).is_err()
-				);
+				assert!(pallet_ismp_relayer::Pallet::<Test>::decode_receipt_relayer(
+					POLKADOT_HUB,
+					&hub_client,
+					&rlp,
+				)
+				.is_err());
 			})
 		}
 
@@ -1832,6 +2078,7 @@ mod outbound_request_delivery {
 				let raw = vec![0u8; 21];
 				assert!(pallet_ismp_relayer::Pallet::<Test>::decode_receipt_relayer(
 					StateMachine::Tendermint(*b"cosm"),
+					&MockStateMachine,
 					&raw,
 				)
 				.is_err());
@@ -1846,8 +2093,12 @@ mod outbound_request_delivery {
 		fn decodes_an_rlp_fee_on_evm() {
 			new_test_ext().execute_with(|| {
 				let raw = alloy_rlp::encode(alloy_primitives::U256::from(5_000_000u64));
-				let fee = pallet_ismp_relayer::Pallet::<Test>::decode_request_fee(EVM_DEST, &raw)
-					.unwrap();
+				let fee = pallet_ismp_relayer::Pallet::<Test>::decode_request_fee(
+					EVM_DEST,
+					&MockStateMachine,
+					&raw,
+				)
+				.unwrap();
 				assert_eq!(fee, U256::from(5_000_000u64));
 			})
 		}
@@ -1856,14 +2107,22 @@ mod outbound_request_delivery {
 		#[test]
 		fn decodes_polkadot_hubs_raw_word() {
 			new_test_ext().execute_with(|| {
-				let hub = StateMachine::Evm(ismp_parachain::ASSET_HUB_MAINNET_CHAIN_ID);
+				let hub_client = PolkadotHubClient::default();
 				let raw = U256::from(5_000_000u64).to_big_endian();
 
-				let fee =
-					pallet_ismp_relayer::Pallet::<Test>::decode_request_fee(hub, &raw).unwrap();
+				let fee = pallet_ismp_relayer::Pallet::<Test>::decode_request_fee(
+					POLKADOT_HUB,
+					&hub_client,
+					&raw,
+				)
+				.unwrap();
 				assert_eq!(fee, U256::from(5_000_000u64));
-				assert!(pallet_ismp_relayer::Pallet::<Test>::decode_request_fee(hub, &raw[1..])
-					.is_err());
+				assert!(pallet_ismp_relayer::Pallet::<Test>::decode_request_fee(
+					POLKADOT_HUB,
+					&hub_client,
+					&raw[1..],
+				)
+				.is_err());
 			})
 		}
 	}

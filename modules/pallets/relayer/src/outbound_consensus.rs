@@ -37,7 +37,7 @@ use frame_support::{
 	ensure,
 	traits::tokens::{fungible::Mutate, Preservation},
 };
-use ismp::{host::StateMachine, messaging::Proof};
+use ismp::{consensus::StateMachineClient, host::StateMachine, messaging::Proof};
 use pallet_ismp_host_executive::EvmHosts;
 use polkadot_sdk::*;
 use sp_core::{Get, H256, U256};
@@ -157,11 +157,11 @@ where
 			.ok_or(Error::<T>::OutboundDeliveryNotProven)?;
 
 		// `raw` is the trie-level value of `EvmHost._epochs[set_id]`;
-		// `decode_epochs_slot_address` handles the RLP-encoded form the
-		// Ethereum trie stores. Returns `None` for an unset / zero-address
+		// `decode_epochs_slot_address` handles the form the destination's
+		// client proves. Returns `None` for an unset / zero-address
 		// slot, which we surface as `OutboundDeliveryNotProven` (logically
 		// equivalent to "no delivery proven yet").
-		let evm_address = Self::decode_epochs_slot_address(destination, &raw)
+		let evm_address = Self::decode_epochs_slot_address(&*state_machine, &raw)
 			.ok_or(Error::<T>::OutboundDeliveryNotProven)?;
 
 		// Replay protection comes from the `OutboundConsensusRotationsClaimed`
@@ -201,18 +201,19 @@ where
 	/// by the destination's state machine. Standard EVM chains RLP-encode the
 	/// value; Pharos and Polkadot Hub store it as a raw 32-byte ABI-padded word.
 	pub fn decode_epochs_slot_address(
-		state_id: ismp::host::StateMachine,
+		client: &dyn StateMachineClient,
 		raw: &[u8],
 	) -> Option<Address> {
-		use alloy_rlp::Decodable;
-		if let Ok(addr) = Address::decode(&mut &*raw) {
-			return if addr == Address::ZERO { None } else { Some(addr) };
-		}
-		if crate::stores_raw_words(&state_id) && raw.len() == 32 {
-			let addr = Address::from_slice(&raw[12..]);
-			return if addr == Address::ZERO { None } else { Some(addr) };
-		}
-		None
+		let addr = if Self::stores_raw_words(client) {
+			if raw.len() != 32 {
+				return None;
+			}
+			Address::from_slice(&raw[12..])
+		} else {
+			use alloy_rlp::Decodable;
+			Address::decode(&mut &*raw).ok()?
+		};
+		(addr != Address::ZERO).then_some(addr)
 	}
 }
 

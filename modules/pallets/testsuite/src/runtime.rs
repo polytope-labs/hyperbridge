@@ -19,6 +19,7 @@ use polkadot_sdk::{frame_support::traits::WithdrawReasons, sp_runtime::traits::C
 
 use alloc::collections::BTreeMap;
 use cumulus_pallet_parachain_system::ParachainSetCode;
+use evm_state_machine::SubstrateEvmStateMachine;
 use frame_support::{
 	derive_impl, parameter_types,
 	traits::{ConstU128, ConstU32, ConstU64, Get},
@@ -651,6 +652,9 @@ impl ConsensusClient for MockConsensusClient {
 			// proof bytes back as the receipt value so the EVM decode branch and
 			// signature recovery run end to end. Other EVM ids stay on the mock.
 			StateMachine::Evm(11155112) => Box::new(EchoStateMachine),
+			// Polkadot Hub gets its real client, as in the Nexus runtime.
+			StateMachine::Evm(ismp_parachain::ASSET_HUB_MAINNET_CHAIN_ID) =>
+				Box::new(SubstrateEvmStateMachine::<Ismp, Test>::default()),
 			_ => Box::new(MockStateMachine),
 		};
 		Ok(state_machine)

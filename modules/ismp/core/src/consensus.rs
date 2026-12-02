@@ -23,7 +23,7 @@ use crate::{
 };
 use alloc::{boxed::Box, collections::BTreeMap};
 use codec::{Decode, DecodeWithMemTracking, Encode};
-use core::time::Duration;
+use core::{any::Any, time::Duration};
 use primitive_types::H256;
 
 /// An identifier for a consensus states
@@ -167,7 +167,10 @@ pub trait ConsensusClient {
 /// full request/response objects. Callers compute the commitment via `hash_request` at the
 /// boundary so the trait stays agnostic to ISMP message types and just maps commitment hashes
 /// onto the per-chain storage layout.
-pub trait StateMachineClient {
+///
+/// [`Any`] is a supertrait so that a caller can downcast a `dyn StateMachineClient` to tell which
+/// client it holds.
+pub trait StateMachineClient: Any {
 	/// Verify the overlay membership proof of a batch of request commitments against `root`.
 	fn verify_membership(
 		&self,

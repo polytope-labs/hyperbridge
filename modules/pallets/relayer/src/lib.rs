@@ -31,13 +31,17 @@ pub use outbound_request::*;
 pub use withdrawal::message;
 
 use alloc::{vec, vec::Vec};
+use core::any::Any;
+use evm_state_machine::SubstrateEvmStateMachine;
 use frame_support::{dispatch::DispatchResult, PalletId};
 use frame_system::pallet_prelude::OriginFor;
 use ismp::{
+	consensus::StateMachineClient,
 	dispatcher::IsmpDispatcher,
 	host::{IsmpHost, StateMachine},
 };
 pub use pallet::*;
+use pharos_state_machine::PharosStateMachine;
 use polkadot_sdk::*;
 use sp_core::{H256, U256};
 
@@ -64,17 +68,17 @@ pub type ModuleIdBound = sp_core::ConstU32<64>;
 /// of truth.
 pub use evm_state_machine::presets::REQUEST_RECEIPTS_SLOT;
 
-/// Returns true if the proven contract storage of `state_id` comes back as raw
-/// 32-byte words rather than RLP. Pharos stores trie values ABI-encoded, and Polkadot
-/// Hub keeps `pallet-revive` contract storage in a child trie, so the proof-decoding
-/// paths in this pallet branch on it.
-pub fn stores_raw_words(state_id: &StateMachine) -> bool {
-	use pharos_primitives::{PHAROS_ATLANTIC_CHAIN_ID, PHAROS_MAINNET_CHAIN_ID};
-	ismp_parachain::is_asset_hub_evm(state_id) ||
-		matches!(
-			state_id,
-			StateMachine::Evm(id) if *id == PHAROS_MAINNET_CHAIN_ID || *id == PHAROS_ATLANTIC_CHAIN_ID
-		)
+impl<T: Config> Pallet<T> {
+	/**
+	 * Returns true if `client` proves contract storage as raw 32-byte words rather than RLP.
+	 * That is [`PharosStateMachine`], and [`SubstrateEvmStateMachine`], the client for
+	 * pallet-revive chains such as Polkadot Hub.
+	 */
+	pub fn stores_raw_words(client: &dyn StateMachineClient) -> bool {
+		let client: &dyn Any = client;
+		client.is::<SubstrateEvmStateMachine<<T as Config>::IsmpHost, T>>() ||
+			client.is::<PharosStateMachine<<T as Config>::IsmpHost, T>>()
+	}
 }
 
 #[frame_support::pallet]
@@ -98,7 +102,9 @@ pub mod pallet {
 		+ pallet_ismp_host_executive::Config
 	{
 		/// The underlying [`IsmpHost`] implementation
-		type IsmpHost: IsmpHost + IsmpDispatcher<Account = Self::AccountId, Balance = Self::Balance>;
+		type IsmpHost: IsmpHost
+			+ IsmpDispatcher<Account = Self::AccountId, Balance = Self::Balance>
+			+ 'static;
 
 		/// Origin for privileged actions
 		type RelayerOrigin: EnsureOrigin<Self::RuntimeOrigin>;

@@ -470,3 +470,40 @@ impl IsmpRouter for Router {
 		Ok(Box::new(ProxyModule::default()))
 	}
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use ismp::host::IsmpHost;
+
+	/// Reward claims read a chain's storage as raw words only if the relayer pallet recognises
+	/// the state machine client that this runtime gives the chain.
+	#[test]
+	fn relayer_pallet_recognises_the_raw_word_clients() {
+		sp_io::TestExternalities::default().execute_with(|| {
+			ismp_parachain::Parachains::<Runtime>::insert(ismp_parachain::ASSET_HUB_PARA_ID, ());
+
+			for (consensus_client, state_machine) in [
+				(
+					ismp_parachain::PARACHAIN_CONSENSUS_ID,
+					StateMachine::Evm(ismp_parachain::PASSET_HUB_TESTNET_CHAIN_ID),
+				),
+				(
+					ismp_pharos::PHAROS_CONSENSUS_CLIENT_ID,
+					StateMachine::Evm(ismp_pharos::PHAROS_ATLANTIC_CHAIN_ID),
+				),
+			] {
+				let client = Ismp::default()
+					.consensus_client(consensus_client)
+					.unwrap()
+					.state_machine(state_machine)
+					.unwrap();
+
+				assert!(
+					pallet_ismp_relayer::Pallet::<Runtime>::stores_raw_words(&*client),
+					"{state_machine:?}"
+				);
+			}
+		})
+	}
+}

@@ -12,6 +12,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
 	("0003_explorer", include_str!("../migrations/0003_explorer.sql")),
 	("0004_governance", include_str!("../migrations/0004_governance.sql")),
 	("0005_latest_row_indexes", include_str!("../migrations/0005_latest_row_indexes.sql")),
+	("0006_orderbook_bids", include_str!("../migrations/0006_orderbook_bids.sql")),
 ];
 
 /** The advisory lock a process holds while it sets up the database. */
@@ -72,7 +73,11 @@ async fn apply_pending(conn: &mut Client) -> anyhow::Result<()> {
 	Ok(())
 }
 
-/** Applies the migrations `indexer.migrations` doesn't list yet, in the caller's transaction. */
+/**
+ * Applies the migrations `indexer.migrations` doesn't list yet, in the caller's transaction.
+ * omnihedron reads the schema, nullability included, only at startup and on SubQuery's
+ * `schema_updated` notification, so applying any migration sends it, delivered on commit.
+ */
 pub async fn apply_in(tx: &Transaction<'_>) -> anyhow::Result<()> {
 	tx.batch_execute(
 		"CREATE SCHEMA IF NOT EXISTS indexer;
@@ -82,6 +87,7 @@ pub async fn apply_in(tx: &Transaction<'_>) -> anyhow::Result<()> {
 		 );",
 	)
 	.await?;
+	let mut changed = false;
 	for (name, sql) in MIGRATIONS {
 		let applied = tx
 			.query_opt("SELECT 1 FROM indexer.migrations WHERE name = $1", &[name])
@@ -91,7 +97,11 @@ pub async fn apply_in(tx: &Transaction<'_>) -> anyhow::Result<()> {
 			tracing::info!(migration = name, "applying");
 			tx.batch_execute(sql).await?;
 			tx.execute("INSERT INTO indexer.migrations (name) VALUES ($1)", &[name]).await?;
+			changed = true;
 		}
+	}
+	if changed {
+		crate::metadata::announce_schema_change(tx).await?;
 	}
 	Ok(())
 }

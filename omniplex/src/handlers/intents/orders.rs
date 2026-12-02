@@ -150,6 +150,16 @@ fn parse_sum(value: &Numeric) -> anyhow::Result<U512> {
 	U512::from_str(value.as_str()).map_err(|e| anyhow::anyhow!("{value}: {e}"))
 }
 
+/**
+ * Takes the order's lock until `db` commits. Every chain's process takes it before writing the
+ * order, so one sees the other's rows once it has the lock.
+ */
+pub async fn lock_order(db: &Transaction<'_>, commitment: &str) -> anyhow::Result<()> {
+	db.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", &[&commitment])
+		.await?;
+	Ok(())
+}
+
 /** The order service for one chain, inside its batch's transaction. */
 pub struct Gateway<'a> {
 	pub db: &'a Transaction<'a>,
@@ -166,10 +176,7 @@ impl Gateway<'_> {
 	 * placement is indexed on the source must not miss or double-count the early-fill backfill.
 	 */
 	async fn lock(&self, commitment: &str) -> anyhow::Result<()> {
-		self.db
-			.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", &[&commitment])
-			.await?;
-		Ok(())
+		lock_order(self.db, commitment).await
 	}
 
 	/** `getTokenMetadata`: the zero address is ETH with 18 decimals on every chain. */

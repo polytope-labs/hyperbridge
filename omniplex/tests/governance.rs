@@ -266,6 +266,7 @@ async fn event(
 		db,
 		log: &log,
 		skip_non_critical: false,
+		orderbook_bids: &Default::default(),
 	};
 	governance::Event.handle(&ctx, event).await.unwrap();
 }

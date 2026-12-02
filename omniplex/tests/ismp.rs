@@ -118,7 +118,14 @@ async fn handle<H: EventHandler>(
 	event: H::Event,
 ) {
 	let chain = &indexer.chains[network];
-	let ctx = EventContext { indexer, chain, db, log, skip_non_critical: false };
+	let ctx = EventContext {
+		indexer,
+		chain,
+		db,
+		log,
+		skip_non_critical: false,
+		orderbook_bids: &Default::default(),
+	};
 	handler.handle(&ctx, event).await.unwrap();
 }
 

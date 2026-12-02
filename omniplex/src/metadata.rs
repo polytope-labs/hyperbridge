@@ -82,10 +82,16 @@ pub async fn register(db: &Transaction<'_>, table: &str, chain: &str) -> anyhow:
 	))
 	.await?;
 	if new {
-		db.batch_execute(&format!("NOTIFY \"{}\", 'schema_updated'", schema_channel()))
-			.await?;
+		announce_schema_change(db).await?;
 	}
 	write(db, table, &[("chain", json!(chain))]).await
+}
+
+/** Tells omnihedron to read the schema again once `db` commits. */
+pub async fn announce_schema_change(db: &Transaction<'_>) -> anyhow::Result<()> {
+	db.batch_execute(&format!("NOTIFY \"{}\", 'schema_updated'", schema_channel()))
+		.await?;
+	Ok(())
 }
 
 /** The channel omnihedron listens on for schema changes, named as SubQuery's `hashName` names

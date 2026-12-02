@@ -31,7 +31,9 @@ Rust 1.98 and later.
 - `DATABASE_URL` is the Postgres database. `DATABASE_POOL_SIZE` defaults to twice the number of
   chains the process indexes plus 4, and at least 10. At startup, processes take turns to apply
   the migrations and create rindexer's tables, so they can all start at once on a fresh
-  database. `indexer.*` holds the cursors, and `app.*` holds the served tables.
+  database. Applying any migration sends omnihedron's `schema_updated` notification on commit,
+  since omnihedron reads the schema, nullability included, only at startup and on that
+  notification. `indexer.*` holds the cursors, and `app.*` holds the served tables.
 - Each chain's RPC URL comes from an env var named after the chain: `bsc-mainnet` reads
   `BSC_MAINNET`. For a Substrate chain, that is its substrate-eth-rpc URL. A process reads only
   the variables of the chains it indexes, and an error names the chain.
@@ -55,7 +57,8 @@ Rust 1.98 and later.
   another chain stops the start. With several URLs, a node that fails the check or doesn't
   answer within 30 s is left out of rindexer's own calls until the next start, though handler
   reads still use it; the start fails only if none answers. With one URL, the start waits.
-- `HYPERFX_ORDERBOOK_URL` prices tokens and serves the solver watchlist.
+- `HYPERFX_ORDERBOOK_URL` prices tokens, serves the solver watchlist, and serves the bids on an
+  order while its fill is indexed (`2026-11-30-omniplex-orderbook-bids.md`).
 - Every RPC must serve historic state at the event's block. On Ethereum and Arbitrum, that means
   an archive endpoint. It must also serve every receipt and transaction of the blocks it
   indexes: a null answer is retried until the RPC has caught up.
@@ -240,6 +243,8 @@ lose data are fixed instead. The deliberate differences:
   chain trailed the source. A same-chain order takes its statuses in log order, as in
   SubQuery. Its fill releases the escrow before it emits `OrderFilled`, in one transaction, so
   it ends `FILLED` with a `REDEEMED` status row.
+- `filler_bids` also holds the bids the HyperFX orderbook serves on an order, read when its fill
+  is indexed live, with no block number. SubQuery stored only Hyperbridge's `BidPlaced` bids.
 
 Bugs kept for parity, to decide on separately:
 

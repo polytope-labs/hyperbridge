@@ -4,21 +4,39 @@
 
 mod common;
 
-use std::collections::HashMap;
+use std::{
+	collections::{BTreeMap, HashMap},
+	sync::Arc,
+};
 
-use alloy::primitives::{Address, Bytes, B256, U256};
+use alloy::{
+	primitives::{Address, Bytes, B256, U256},
+	providers::{Provider, ProviderBuilder},
+	transports::mock::Asserter,
+};
 use async_trait::async_trait;
 use common::{database, text};
 use omniplex::{
-	handlers::intents::{
-		bids::extract_user_op,
-		calls::{Order, TokenAmount},
-		dust::{record_dust, Dust},
-		orders::{FeeToken, FillKind, FillReceipt, Gateway, Market, TxMeta},
+	chains::Chain,
+	config::{ChainConfig, ChainKind, Config, Contracts, Environment},
+	handlers::{
+		abi::{pallets::IntentsCoprocessor, IntentGatewayV3},
+		intents::{
+			bids::{
+				drop_orderbook_copy, extract_user_op, record_orderbook_bids, OrderbookBid,
+				OrderbookBids,
+			},
+			calls::{Order, TokenAmount},
+			dust::{record_dust, Dust},
+			orders::{FeeToken, FillKind, FillReceipt, Gateway, Market, TxMeta},
+			BidPlaced, PartialFill,
+		},
 	},
-	services::decimal::Dec,
+	registry::{EventContext, EventHandler, LogMeta},
+	services::{decimal::Dec, prices::Orderbook},
 	store::OrderStatus,
 	substrate::SubstrateRpc,
+	Indexer,
 };
 use tokio_postgres::Transaction;
 
@@ -796,10 +814,303 @@ async fn bid_payload_matches_the_live_indexer() {
 	let bid: B256 = "0xc00aee40ddec7fc8dcfe182b676c930c546e563c5aae2e558138b6dd5192a20e"
 		.parse()
 		.unwrap();
-	let user_op = hex::encode(extract_user_op(&extrinsic, &commitment, &bid).unwrap());
+	let user_op = extract_user_op(&extrinsic, &commitment, &bid).unwrap();
+	// The same op from the orderbook names the filler's account and the bid's identifier.
+	let decoded = OrderbookBid::decode(user_op.clone()).unwrap();
+	assert_eq!(decoded.solver, FILLER.parse::<Address>().unwrap());
+	assert_eq!(decoded.bid, bid);
+	let user_op = hex::encode(user_op);
 	assert_eq!(user_op.len(), 6612);
 	assert!(user_op.starts_with("ce319986ca4d5d0893751a628d0db3dc8fc91d621c1945e2739b22af62eb0bf9"));
 	assert!(user_op.ends_with("dc0c3381bc50420375b382c6054eb85559c19f8fb57ac774c2577150d47bed1b"));
+}
+
+/** A SCALE-encoded `PackedUserOperation` from `sender` calling `call_data`. */
+fn scale_user_op(sender: Address, call_data: &[u8]) -> Vec<u8> {
+	use codec::Encode;
+	let mut op = sender.to_vec();
+	op.extend([7u8; 32]); // nonce
+	op.extend(Vec::<u8>::new().encode()); // initCode
+	op.extend(call_data.to_vec().encode());
+	op.extend([1u8; 96]); // accountGasLimits, preVerificationGas, gasFees
+	op.extend(Vec::<u8>::new().encode()); // paymasterAndData
+	op.extend(vec![9u8; 65].encode()); // signature
+	op
+}
+
+#[tokio::test]
+async fn orderbook_bids_are_stored_once_per_op_and_give_way_to_hyperbridge() {
+	let Some(mut client) = database().await else { return };
+	let db = client.transaction().await.unwrap();
+	let commitment = B256::repeat_byte(0x5a);
+	let solver: Address = FILLER.parse().unwrap();
+	let a = OrderbookBid::decode(scale_user_op(solver, b"first price")).unwrap();
+	let b = OrderbookBid::decode(scale_user_op(solver, b"second price")).unwrap();
+	let rows = format!(
+		"SELECT string_agg(concat_ws(' ', id, filler, bid, coalesce(block_number::text, '-'),
+		   coalesce(extrinsic_hash, '-'), bid_data), ',' ORDER BY id)
+		 FROM app.filler_bids WHERE commitment = '{commitment}'"
+	);
+	let row = |bid: &OrderbookBid| {
+		format!("{} {solver} {} - - 0x{}", bid.id(&commitment), bid.bid, hex::encode(&bid.user_op))
+	};
+	let mut expected = [row(&a), row(&b)];
+	expected.sort();
+
+	record_orderbook_bids(&db, &commitment, &[a, b]).await.unwrap();
+	assert_eq!(one(&db, &rows).await, Some(expected.join(",")));
+	// The next fill reads the same bids again.
+	let a = OrderbookBid::decode(scale_user_op(solver, b"first price")).unwrap();
+	let b = OrderbookBid::decode(scale_user_op(solver, b"second price")).unwrap();
+	record_orderbook_bids(&db, &commitment, &[a, b]).await.unwrap();
+	assert_eq!(one(&db, &rows).await, Some(expected.join(",")));
+
+	// Hyperbridge's BidPlaced for the first op lands: its row replaces the orderbook's copy.
+	let a = OrderbookBid::decode(scale_user_op(solver, b"first price")).unwrap();
+	let b = OrderbookBid::decode(scale_user_op(solver, b"second price")).unwrap();
+	let placed = format!("0x{}", hex::encode_upper(&a.user_op));
+	let placed_id = format!("hyperbridge-{commitment}");
+	db.execute(
+		"INSERT INTO app.filler_bids (id, commitment, filler, bid, bid_data, extrinsic_hash, block_number)
+		 VALUES ($1, $2, 'ss58', $3, $4, '0xext', 9)",
+		&[&placed_id, &commitment.to_string(), &a.bid.to_string(), &placed],
+	)
+	.await
+	.unwrap();
+	drop_orderbook_copy(&db, &commitment, &placed).await.unwrap();
+	let ids = format!(
+		"SELECT string_agg(id, ',' ORDER BY id) FROM app.filler_bids WHERE commitment = '{commitment}'"
+	);
+	let remaining = format!("{},{placed_id}", b.id(&commitment));
+	assert_eq!(one(&db, &ids).await, Some(remaining.clone()));
+	// And an op Hyperbridge has isn't stored from the orderbook again.
+	record_orderbook_bids(&db, &commitment, &[a, b]).await.unwrap();
+	assert_eq!(one(&db, &ids).await, Some(remaining));
+}
+
+const BID_GATEWAY: Address =
+	alloy::primitives::address!("ae041f7b0cb581876832830baeb6a2aa2a3c9716");
+
+/**
+ * An indexer of Base, whose RPCs `base` answers, and of Hyperbridge, whose node answers every
+ * `chain_getBlock` with a block holding `extrinsics`.
+ */
+async fn bids_indexer(base: &Asserter, extrinsics: &[Vec<u8>]) -> Indexer {
+	let _ = rustls::crypto::ring::default_provider().install_default();
+	if std::env::var("DATABASE_URL").is_err() {
+		std::env::set_var("DATABASE_URL", std::env::var("INDEXER_TEST_DATABASE_URL").unwrap());
+	}
+	let block = serde_json::json!({
+		"block": { "extrinsics": extrinsics.iter().map(|e| format!("0x{}", hex::encode(e))).collect::<Vec<_>>() }
+	});
+	let node =
+		axum::Router::new().fallback(move |axum::Json(request): axum::Json<serde_json::Value>| {
+			let block = block.clone();
+			async move {
+				axum::Json(
+					serde_json::json!({ "jsonrpc": "2.0", "id": request["id"], "result": block }),
+				)
+			}
+		});
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let node_url = format!("http://{}", listener.local_addr().unwrap());
+	tokio::spawn(async move { axum::serve(listener, node).await.unwrap() });
+
+	let chain_config = |kind, chain_id, state_machine_id: &str| ChainConfig {
+		kind,
+		handlers: Default::default(),
+		chain_id,
+		state_machine_id: state_machine_id.into(),
+		start_block: 0,
+		reorg_safe_distance: 0,
+		max_block_range: None,
+		op_stack: false,
+		contracts: Contracts { intent_gateway_v3: Some(BID_GATEWAY), ..Default::default() },
+		end_block: None,
+	};
+	let http = reqwest::Client::new();
+	let base_config = chain_config(ChainKind::Evm, 8453, "EVM-8453");
+	let nexus_config = chain_config(ChainKind::Substrate, 3367, "POLKADOT-3367");
+	let chains = BTreeMap::from([
+		(
+			"base".to_string(),
+			Chain {
+				name: "base".into(),
+				config: base_config.clone(),
+				rpc_urls: vec![],
+				provider: ProviderBuilder::new().connect_mocked_client(base.clone()).erased(),
+				substrate: None,
+			},
+		),
+		(
+			"nexus".to_string(),
+			Chain {
+				name: "nexus".into(),
+				config: nexus_config.clone(),
+				rpc_urls: vec![node_url.clone()],
+				provider: ProviderBuilder::new().connect_http(node_url.parse().unwrap()).erased(),
+				substrate: Some(SubstrateRpc::new(&[&node_url], http.clone())),
+			},
+		),
+	]);
+	Indexer {
+		config: Config {
+			environment: Environment::Mainnet,
+			explorer: false,
+			chains: BTreeMap::from([("base".into(), base_config), ("nexus".into(), nexus_config)]),
+		},
+		db: Arc::new(rindexer::PostgresClient::new().await.unwrap()),
+		chains,
+		orderbook: Orderbook::new(None, http.clone()),
+		http,
+	}
+}
+
+/** `place_bid(commitment, bid, op)` in a signed extrinsic. */
+fn place_bid_extrinsic(commitment: B256, bid: B256, op: &[u8]) -> Vec<u8> {
+	use codec::Encode;
+	let mut extrinsic = vec![0x84, 0x00, 0xaa, 0xbb, 94, 0];
+	extrinsic.extend_from_slice(commitment.as_slice());
+	extrinsic.extend_from_slice(bid.as_slice());
+	extrinsic.extend(op.to_vec().encode());
+	extrinsic
+}
+
+/** Runs the real `BidPlaced` handler for `extrinsic`'s bid, at Nexus block 9. */
+async fn bid_placed(indexer: &Indexer, db: &Transaction<'_>, commitment: B256, extrinsic: &[u8]) {
+	let log = LogMeta {
+		address: Address::ZERO,
+		block_number: 9,
+		block_hash: B256::repeat_byte(9),
+		block_timestamp: 1_800_000_000,
+		transaction_hash: alloy::primitives::keccak256(extrinsic),
+		transaction_index: 0,
+		log_index: 0,
+	};
+	let ctx = EventContext {
+		indexer,
+		chain: &indexer.chains["nexus"],
+		db,
+		log: &log,
+		skip_non_critical: false,
+		orderbook_bids: &Default::default(),
+	};
+	let event = IntentsCoprocessor::BidPlaced {
+		filler: B256::repeat_byte(0xd4),
+		commitment,
+		bid: B256::repeat_byte(0xb1),
+		deposit: 0,
+	};
+	BidPlaced.handle(&ctx, event).await.unwrap();
+}
+
+/** Runs the real `PartialFill` handler on Base, with the orderbook having served `op`. */
+async fn filled(
+	indexer: &Indexer,
+	base: &Asserter,
+	db: &Transaction<'_>,
+	commitment: B256,
+	op: &[u8],
+) {
+	// The fill's reads: a receipt with no logs, then calldata and a trace that name no order.
+	base.push_success(&serde_json::json!({ "logs": [] }));
+	base.push_success(&serde_json::json!({ "input": "0x" }));
+	base.push_success(&serde_json::json!({ "to": BID_GATEWAY, "input": "0x" }));
+	let served: OrderbookBids =
+		HashMap::from([(commitment, vec![OrderbookBid::decode(op.to_vec()).unwrap()])]);
+	let log = LogMeta {
+		address: BID_GATEWAY,
+		block_number: 100,
+		block_hash: B256::repeat_byte(0x10),
+		block_timestamp: 1_800_000_000,
+		transaction_hash: alloy::primitives::keccak256(commitment),
+		transaction_index: 0,
+		log_index: 0,
+	};
+	let ctx = EventContext {
+		indexer,
+		chain: &indexer.chains["base"],
+		db,
+		log: &log,
+		skip_non_critical: false,
+		orderbook_bids: &served,
+	};
+	let event = IntentGatewayV3::PartialFill {
+		commitment,
+		filler: FILLER.parse().unwrap(),
+		outputs: vec![],
+		inputs: vec![],
+	};
+	PartialFill.handle(&ctx, event).await.unwrap();
+}
+
+/**
+ * A fill stores the orderbook's copy of a bid on its destination's process while `BidPlaced`
+ * stores Hyperbridge's on Hyperbridge's, in transactions that can't see each other. The real
+ * handlers both take the order's lock before those writes, so whichever runs second waits for
+ * the first to commit, sees its row, and the op is listed once, as Hyperbridge's.
+ */
+#[tokio::test]
+async fn a_bid_is_listed_once_whichever_chain_indexes_it_first() {
+	let Some(mut first_client) = database().await else { return };
+	let mut second_client = database().await.unwrap();
+	let op = scale_user_op(FILLER.parse().unwrap(), b"both venues");
+	let orders: Vec<B256> = (0..2)
+		.map(|i| alloy::primitives::keccak256(format!("lock-{}-{i}", std::process::id())))
+		.collect();
+	let extrinsics: Vec<Vec<u8>> = orders
+		.iter()
+		.map(|order| place_bid_extrinsic(*order, B256::repeat_byte(0xb1), &op))
+		.collect();
+	let base = Asserter::new();
+	let indexer = bids_indexer(&base, &extrinsics).await;
+
+	for (i, hyperbridge_first) in [true, false].into_iter().enumerate() {
+		let (order, extrinsic) = (orders[i], &extrinsics[i]);
+		let first = first_client.transaction().await.unwrap();
+		match hyperbridge_first {
+			true => bid_placed(&indexer, &first, order, extrinsic).await,
+			false => filled(&indexer, &base, &first, order, &op).await,
+		}
+		// The other chain's process waits for the order's lock until the first commits.
+		let second = async {
+			let db = second_client.transaction().await.unwrap();
+			match hyperbridge_first {
+				true => filled(&indexer, &base, &db, order, &op).await,
+				false => bid_placed(&indexer, &db, order, extrinsic).await,
+			}
+			db.commit().await.unwrap();
+		};
+		tokio::pin!(second);
+		let waited = tokio::time::timeout(std::time::Duration::from_millis(300), &mut second).await;
+		assert!(waited.is_err(), "the second chain waits for the order's lock");
+		first.commit().await.unwrap();
+		second.await;
+
+		let ids: Vec<String> = first_client
+			.query("SELECT id FROM app.filler_bids WHERE commitment = $1", &[&order.to_string()])
+			.await
+			.unwrap()
+			.iter()
+			.map(|row| row.get(0))
+			.collect();
+		let placed = format!(
+			"{order}-{}-9-0",
+			omniplex::substrate::ss58(&[0xd4; 32], omniplex::handlers::intents::bids::SS58_PREFIX)
+		);
+		assert_eq!(ids, [placed], "Hyperbridge first: {hyperbridge_first}");
+	}
+	for order in &orders {
+		let order = order.to_string();
+		for table in
+			["app.filler_bids WHERE commitment", "app.i_order_v3_partial_fills WHERE order_id"]
+		{
+			first_client
+				.execute(&format!("DELETE FROM {table} = $1"), &[&order])
+				.await
+				.unwrap();
+		}
+	}
 }
 
 /** A token's metadata read fails with a transport error, which should retry. */

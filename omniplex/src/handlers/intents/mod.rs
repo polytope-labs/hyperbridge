@@ -376,6 +376,8 @@ async fn fill(
 	let scope = Scope::new(ctx);
 	let gateway = scope.gateway();
 	let receipt = fill_receipt(ctx, &commitment, filler, &outputs).await?;
+	let orderbook_bids = ctx.orderbook_bids.get(&commitment);
+	let order = commitment;
 	let commitment = commitment.to_string();
 	let filler = filler.to_string();
 	gateway
@@ -399,10 +401,30 @@ async fn fill(
 		// Only full fills record FILLED token volume, and only this call's outputs.
 		gateway.record_order_volume("FILLED", &outputs, scope.tx.timestamp).await?;
 	}
+	// The bids the order was filled from: a solver without BRIDGE posts them to the orderbook
+	// alone. `record_fill` took the order's lock, which `BidPlaced` takes too.
+	if let Some(served) = orderbook_bids {
+		let stored = bids::record_orderbook_bids(ctx.db, &order, served);
+		crate::handlers::ismp::non_critical(ctx, "orderbook bids", stored).await?;
+	}
 	Ok(())
 }
 
-struct OrderFilled;
+/** The order an `IntentGatewayV3` `OrderFilled` or `PartialFill` log fills; `None` for any other
+ * log. */
+pub fn filled_commitment(log: &alloy::primitives::Log) -> Option<B256> {
+	use alloy::sol_types::SolEvent;
+	let topic = *log.topics().first()?;
+	if topic == IntentGatewayV3::OrderFilled::SIGNATURE_HASH {
+		return IntentGatewayV3::OrderFilled::decode_log(log).ok().map(|e| e.data.commitment);
+	}
+	if topic == IntentGatewayV3::PartialFill::SIGNATURE_HASH {
+		return IntentGatewayV3::PartialFill::decode_log(log).ok().map(|e| e.data.commitment);
+	}
+	None
+}
+
+pub struct OrderFilled;
 
 #[async_trait]
 impl EventHandler for OrderFilled {
@@ -415,7 +437,7 @@ impl EventHandler for OrderFilled {
 	}
 }
 
-struct PartialFill;
+pub struct PartialFill;
 
 #[async_trait]
 impl EventHandler for PartialFill {
@@ -559,7 +581,8 @@ impl EventHandler for DustSwept {
 	}
 }
 
-struct BidPlaced;
+/** `intentsCoprocessor.BidPlaced` on Hyperbridge: one `filler_bids` row per bid. */
+pub struct BidPlaced;
 
 #[async_trait]
 impl EventHandler for BidPlaced {
@@ -579,6 +602,9 @@ impl EventHandler for BidPlaced {
 		let source =
 			bids::resolve_bid_source(ctx.chain, log, &event.filler, &event.commitment, &event.bid)
 				.await?;
+		// The order's fill, on its destination's process, stores the orderbook's copies of its
+		// bids. Taken after the node is read, so no RPC waits under the lock.
+		orders::lock_order(ctx.db, &event.commitment.to_string()).await?;
 		ctx.db
 			.execute(
 				"INSERT INTO app.filler_bids (id, commitment, filler, bid, bid_data, extrinsic_hash, block_number)
@@ -594,6 +620,9 @@ impl EventHandler for BidPlaced {
 				],
 			)
 			.await?;
+		if let Some(bid_data) = &source.bid_data {
+			bids::drop_orderbook_copy(ctx.db, &event.commitment, bid_data).await?;
+		}
 		Ok(())
 	}
 }

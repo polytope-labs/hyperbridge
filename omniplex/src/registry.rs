@@ -31,6 +31,10 @@ use crate::{
 	chains::Chain,
 	config::{ChainConfig, ChainKind},
 	errors::is_transient,
+	handlers::intents::{
+		self,
+		bids::{read_orderbook_bids, OrderbookBids},
+	},
 	metrics::Health,
 	Indexer,
 };
@@ -123,6 +127,9 @@ pub struct EventContext<'a> {
 	/** Set when the block is replayed because this handler's non-critical work failed for good:
 	 * the replay leaves that work out. */
 	pub skip_non_critical: bool,
+	/** The bids the HyperFX orderbook served on the orders the batch fills, read before the
+	 * batch's transactions opened. */
+	pub orderbook_bids: &'a OrderbookBids,
 }
 
 /**
@@ -419,6 +426,7 @@ pub async fn process_batch(
 	// batch as it was, and refetches from there after a restart, though some of the batch's
 	// blocks may have committed in a run that failed.
 	let fetched_from = results.iter().map(|r| r.found_in_request.from_block.to::<u64>()).min();
+	let orderbook_bids = batch_orderbook_bids(indexer, routes, &results).await;
 
 	let _writing = routes.writing.lock().await;
 	let mut conn = indexer.db.raw_connection().await?;
@@ -446,6 +454,7 @@ pub async fn process_batch(
 				routes,
 				tx: &tx,
 				block,
+				orderbook_bids: &orderbook_bids,
 				cursor,
 				applied_to,
 				hooks_at_end: index + 1 == blocks.len(),
@@ -489,6 +498,31 @@ pub async fn process_batch(
 	Ok(())
 }
 
+/**
+ * The orderbook's bids on the orders the batch's routed fills fill. They're read here, outside
+ * any transaction, so no row or order lock waits on the request, and a block's replay reuses
+ * them.
+ */
+async fn batch_orderbook_bids(
+	indexer: &Indexer,
+	routes: &ChainRoutes,
+	results: &[EventResult],
+) -> OrderbookBids {
+	let fills = results.iter().filter_map(|result| {
+		let info = &result.tx_information;
+		let topic = *result.log.inner.topics().first()?;
+		if routes.handlers(info.address, topic).is_empty() {
+			return None;
+		}
+		let commitment = intents::filled_commitment(&result.log.inner)?;
+		Some((commitment, info.block_timestamp?.to::<u64>()))
+	});
+	let now = std::time::SystemTime::now()
+		.duration_since(std::time::UNIX_EPOCH)
+		.map_or(0, |elapsed| elapsed.as_secs());
+	read_orderbook_bids(&indexer.orderbook, fills, now).await
+}
+
 /** Work a block's replay leaves out. */
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Skip {
@@ -529,6 +563,7 @@ struct BlockRun<'a> {
 	routes: &'a ChainRoutes,
 	tx: &'a Transaction<'a>,
 	block: &'a [EventResult],
+	orderbook_bids: &'a OrderbookBids,
 	cursor: Option<(u64, u64)>,
 	/** The last log this batch applied before the block. */
 	applied_to: Option<(u64, u64)>,
@@ -584,6 +619,7 @@ impl BlockRun<'_> {
 					db: self.tx,
 					log: &meta,
 					skip_non_critical,
+					orderbook_bids: self.orderbook_bids,
 				};
 				if let Err(err) = handler.handle_log(&ctx, &result.log.inner).await {
 					let only_non_critical =

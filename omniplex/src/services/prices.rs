@@ -12,6 +12,10 @@ use alloy::{
 	sol,
 };
 use anyhow::Context;
+use serde::{
+	de::{DeserializeOwned, IgnoredAny, MapAccess, SeqAccess, Visitor},
+	Deserialize, Deserializer,
+};
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
 use tokio_postgres::Transaction;
@@ -20,7 +24,10 @@ use crate::{
 	chains::Chain,
 	config::Environment,
 	errors::untrusted_call_error,
-	services::decimal::Dec,
+	services::{
+		decimal::Dec,
+		lenient::{Object, Scalar},
+	},
 	store::{normalize_timestamp, numeric, postgres_text, timestamp_to_date},
 };
 
@@ -61,6 +68,191 @@ const MAX_STORED_SYMBOL_BYTES: usize = 256;
 const TOKEN_CALL_GAS: u64 = 500_000;
 /** How old a stored `token_prices` row may be before it's priced again. */
 const PRICE_REFRESH_INTERVAL_MS: u64 = 600_000;
+/**
+ * The largest GraphQL answer read from the orderbook. A popular order can carry many bids,
+ * each a few KB of hex, so an answer past this is refused rather than held in memory.
+ */
+pub const MAX_ANSWER_BYTES: usize = 8 << 20;
+
+/** Why a GraphQL request to the orderbook gave nothing to read. */
+#[derive(Debug)]
+pub enum GraphqlFailure {
+	/** No answer: the request failed or timed out, or the answer had an HTTP error status. */
+	Unreachable(reqwest::Error),
+	/** An answer over [`MAX_ANSWER_BYTES`]. */
+	TooLarge,
+	/** An answer that isn't JSON of the expected shape. */
+	Malformed(serde_json::Error),
+}
+
+impl std::fmt::Display for GraphqlFailure {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self {
+			GraphqlFailure::Unreachable(err) => write!(f, "no answer: {err}"),
+			GraphqlFailure::TooLarge => write!(f, "the answer is over {MAX_ANSWER_BYTES} bytes"),
+			GraphqlFailure::Malformed(err) => write!(f, "the answer doesn't parse: {err}"),
+		}
+	}
+}
+
+impl std::error::Error for GraphqlFailure {}
+
+/** A GraphQL answer: its `data` when it has any, alongside whatever `errors` it carries. */
+#[derive(Debug, Deserialize)]
+pub struct GraphqlAnswer<T> {
+	pub data: Option<T>,
+	#[serde(default)]
+	pub errors: GraphqlErrors,
+}
+
+/** How many of an answer's error messages are kept for the log. The rest are only counted. */
+const LOGGED_ERRORS: usize = 3;
+/** How much of a kept error message is logged. */
+const LOGGED_ERROR_CHARS: usize = 200;
+
+/**
+ * An answer's `errors`: the first [`LOGGED_ERRORS`] messages, cut for a log line, and how many
+ * errors there were. The rest are counted without being held, so a long list costs no memory.
+ * Null is no errors, and any other value that isn't a list counts as one error with no message.
+ */
+#[derive(Debug, Default)]
+pub struct GraphqlErrors {
+	/** The kept messages, `None` for an error without a text message. */
+	pub messages: Vec<Option<String>>,
+	pub count: usize,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct GraphqlError {
+	#[serde(default)]
+	message: Scalar,
+}
+
+impl GraphqlErrors {
+	fn one_without_message() -> Self {
+		Self { messages: vec![None], count: 1 }
+	}
+}
+
+impl<'de> Deserialize<'de> for GraphqlErrors {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		struct ErrorsVisitor;
+
+		impl<'de> Visitor<'de> for ErrorsVisitor {
+			type Value = GraphqlErrors;
+
+			fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+				f.write_str("any JSON value")
+			}
+
+			fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<GraphqlErrors, A::Error> {
+				let mut errors = GraphqlErrors::default();
+				while errors.count < LOGGED_ERRORS {
+					let Some(error) = seq.next_element::<Object<GraphqlError>>()? else {
+						return Ok(errors);
+					};
+					let message = error.0.and_then(|error| error.message.text());
+					errors
+						.messages
+						.push(message.map(|text| text.chars().take(LOGGED_ERROR_CHARS).collect()));
+					errors.count += 1;
+				}
+				while seq.next_element::<IgnoredAny>()?.is_some() {
+					errors.count += 1;
+				}
+				Ok(errors)
+			}
+
+			fn visit_some<D: Deserializer<'de>>(self, inner: D) -> Result<GraphqlErrors, D::Error> {
+				GraphqlErrors::deserialize(inner)
+			}
+
+			fn visit_none<E>(self) -> Result<GraphqlErrors, E> {
+				Ok(GraphqlErrors::default())
+			}
+
+			fn visit_unit<E>(self) -> Result<GraphqlErrors, E> {
+				Ok(GraphqlErrors::default())
+			}
+
+			fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<GraphqlErrors, A::Error> {
+				while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+				Ok(GraphqlErrors::one_without_message())
+			}
+
+			fn visit_str<E>(self, _: &str) -> Result<GraphqlErrors, E> {
+				Ok(GraphqlErrors::one_without_message())
+			}
+
+			fn visit_u64<E>(self, _: u64) -> Result<GraphqlErrors, E> {
+				Ok(GraphqlErrors::one_without_message())
+			}
+
+			fn visit_i64<E>(self, _: i64) -> Result<GraphqlErrors, E> {
+				Ok(GraphqlErrors::one_without_message())
+			}
+
+			fn visit_f64<E>(self, _: f64) -> Result<GraphqlErrors, E> {
+				Ok(GraphqlErrors::one_without_message())
+			}
+
+			fn visit_bool<E>(self, _: bool) -> Result<GraphqlErrors, E> {
+				Ok(GraphqlErrors::one_without_message())
+			}
+		}
+
+		deserializer.deserialize_any(ErrorsVisitor)
+	}
+}
+
+impl<T> GraphqlAnswer<T> {
+	/**
+	 * The answer's error messages for a log line: the kept ones, then how many more there were.
+	 * Log it with `{:?}`, so a message can't break the line.
+	 */
+	pub fn error_summary(&self) -> Option<String> {
+		let errors = &self.errors;
+		if errors.count == 0 {
+			return None;
+		}
+		let mut messages: Vec<String> = errors
+			.messages
+			.iter()
+			.map(|message| message.clone().unwrap_or_else(|| "(no message)".into()))
+			.collect();
+		if errors.count > errors.messages.len() {
+			messages.push(format!("and {} more", errors.count - errors.messages.len()));
+		}
+		Some(messages.join("; "))
+	}
+}
+
+/** What reads of orders' bids have learned of the orderbook. */
+#[derive(Debug, Default)]
+pub struct BidReads {
+	/** `serverInfo.bidTtlSecs` as last reported, clamped; `None` before any answer has one. */
+	pub ttl_secs: Option<u64>,
+	/** Until when reads are skipped, after one couldn't reach the orderbook. */
+	pub paused_until: Option<Instant>,
+}
+
+/** A response's body, refused once it passes `max` bytes, before the rest is downloaded. */
+pub async fn read_capped(
+	mut response: reqwest::Response,
+	max: usize,
+) -> Result<Vec<u8>, GraphqlFailure> {
+	if response.content_length().is_some_and(|length| length > max as u64) {
+		return Err(GraphqlFailure::TooLarge);
+	}
+	let mut body = Vec::new();
+	while let Some(chunk) = response.chunk().await.map_err(GraphqlFailure::Unreachable)? {
+		if body.len() + chunk.len() > max {
+			return Err(GraphqlFailure::TooLarge);
+		}
+		body.extend_from_slice(&chunk);
+	}
+	Ok(body)
+}
 
 pub fn is_stable_symbol(symbol: &str) -> bool {
 	let upper = symbol.to_uppercase();
@@ -69,11 +261,16 @@ pub fn is_stable_symbol(symbol: &str) -> bool {
 
 type Answer = Option<(Option<Dec>, Instant)>;
 
-/** The orderbook's rates, cached per symbol. Callers asking for one symbol share one request. */
+/**
+ * The HyperFX orderbook's GraphQL API. Its rates are cached per symbol, and callers asking for
+ * one symbol share one request.
+ */
 pub struct Orderbook {
 	url: Option<reqwest::Url>,
 	http: reqwest::Client,
 	cache: std::sync::Mutex<HashMap<String, Arc<Mutex<Answer>>>>,
+	/** What reads of orders' bids have learned, shared by every chain's batches. */
+	pub(crate) bid_reads: std::sync::Mutex<BidReads>,
 }
 
 impl Orderbook {
@@ -95,7 +292,33 @@ impl Orderbook {
 				"HYPERFX_ORDERBOOK_URL is not set: tokens other than stables go unpriced"
 			);
 		}
-		Self { url, http, cache: Default::default() }
+		Self { url, http, cache: Default::default(), bid_reads: Default::default() }
+	}
+
+	/**
+	 * One GraphQL request's answer, read straight into `T`, or `None` when
+	 * `HYPERFX_ORDERBOOK_URL` is unset. Its `data` is kept alongside its `errors`, for the
+	 * caller to weigh.
+	 */
+	pub async fn graphql<T: DeserializeOwned>(
+		&self,
+		query: &str,
+		variables: Value,
+		timeout: Duration,
+	) -> Result<Option<GraphqlAnswer<T>>, GraphqlFailure> {
+		let Some(url) = &self.url else { return Ok(None) };
+		let response = self
+			.http
+			.post(url.clone())
+			.header("accept", "application/json")
+			.timeout(timeout)
+			.json(&json!({ "query": query, "variables": variables }))
+			.send()
+			.await
+			.and_then(reqwest::Response::error_for_status)
+			.map_err(GraphqlFailure::Unreachable)?;
+		let body = read_capped(response, MAX_ANSWER_BYTES).await?;
+		serde_json::from_slice(&body).map(Some).map_err(GraphqlFailure::Malformed)
 	}
 
 	/** `fetchTokenUsdPrice`: $1 for a stable, else the orderbook's rate, else none. */
@@ -401,6 +624,52 @@ mod tests {
 		);
 		assert_eq!(resolve("not a url"), None);
 	}
+
+	#[tokio::test]
+	async fn an_answer_past_the_cap_is_refused() {
+		use crate::failover::tests::{MockRpc, Reply};
+		let mock = MockRpc::start(Reply::Body(r#"{"data":{"padding":"0123456789"}}"#)).await;
+		let http = reqwest::Client::new();
+		let answer = || async { http.post(&mock.url).json(&json!({})).send().await.unwrap() };
+		let length = read_capped(answer().await, 1_000).await.unwrap().len();
+		assert!(read_capped(answer().await, length).await.is_ok());
+		let refused = read_capped(answer().await, length - 1).await;
+		assert!(matches!(refused, Err(GraphqlFailure::TooLarge)), "{refused:?}");
+	}
+
+	#[test]
+	fn error_messages_are_summarised_for_one_log_line() {
+		let answer: GraphqlAnswer<IgnoredData> = serde_json::from_str(&format!(
+			r#"{{"errors":[{{"message":"{}"}},{{"message":7}},{{}},"text",{{"message":"d"}}]}}"#,
+			"x".repeat(300)
+		))
+		.unwrap();
+		let summary = answer.error_summary().unwrap();
+		assert_eq!(summary, format!("{}; (no message); (no message); and 2 more", "x".repeat(200)));
+		let summary = |json: &str| {
+			serde_json::from_str::<GraphqlAnswer<IgnoredData>>(json)
+				.unwrap()
+				.error_summary()
+		};
+		assert_eq!(summary(r#"{"errors":[]}"#), None);
+		assert_eq!(summary(r#"{"errors":null}"#), None);
+		assert_eq!(summary(r#"{"data":{}}"#), None);
+		assert_eq!(summary(r#"{"errors":"down"}"#).as_deref(), Some("(no message)"));
+	}
+
+	/** Past the logged few, errors are counted, not kept, however many an answer carries. */
+	#[test]
+	fn a_long_error_list_keeps_only_what_is_logged() {
+		let errors = vec![r#"{"message":"m"}"#; 100_000].join(",");
+		let answer: GraphqlAnswer<IgnoredData> =
+			serde_json::from_str(&format!(r#"{{"errors":[{errors}]}}"#)).unwrap();
+		assert_eq!(answer.errors.messages.len(), LOGGED_ERRORS);
+		assert_eq!(answer.errors.count, 100_000);
+		assert_eq!(answer.error_summary().as_deref(), Some("m; m; m; and 99997 more"));
+	}
+
+	#[derive(Debug, Deserialize)]
+	struct IgnoredData {}
 
 	#[test]
 	fn rates_become_usd_prices() {

@@ -1,0 +1,54 @@
+---
+title: Errors and limits
+description: The error shape, the codes to branch on, and the limits the ramps hold a business to.
+---
+
+# Errors and limits
+
+Every error has one shape:
+
+```json lineNumbers
+{
+    "error": {
+        "code": "approval_pending",
+        "message": "the business is with our reviewers for approval"
+    }
+}
+```
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `error.code` | string | What went wrong. Stable: branch on it. |
+| `error.message` | string | What went wrong, for people. Show or log it, but do not parse it: it may change. |
+| `error.tasks` | array | Only with `onramp_action_required`: what the business must complete first. |
+
+A `rate_limited` answer also carries a `Retry-After` header, in seconds.
+
+## Codes
+
+| Code | Status | What to do |
+| --- | --- | --- |
+| `invalid_request` | 400 | The request is wrong as it stands, such as a bank account name that does not match, or an amount outside the provider's limits. Fix it before trying again. |
+| `unauthenticated` | 401 | The key or token is missing, unknown or revoked, or a key was sent to a route it cannot reach. |
+| `step_up_required` | 403 | Making a key or setting the webhook endpoint needs a sign-in from the last 5 minutes. Sign in again. |
+| `forbidden` | 403 | The caller may not do this. |
+| `verification_required` | 409 | The account is not verified yet. |
+| `approval_pending` | 409 | The business is waiting for an admin to approve it. |
+| `account_closed` | 403 | The business is suspended or closed. |
+| `onramp_pending` | 409 | No on-ramp provider is ready for the business yet. Ask again later. |
+| `onramp_action_required` | 409 | The business must finish something first, listed in `tasks`. |
+| `onramp_refused` | 403 | Every on-ramp provider refused the business. Selling still works. |
+| `not_found` | 404 | No such resource for this business. |
+| `conflict` | 409 | It clashes with what exists, such as a wallet linked to another account. |
+| `rate_limited` | 429 | Too many requests. Wait for the `Retry-After` header. |
+| `unavailable` | 503 | A provider or the indexer cannot be reached, or a daily limit is spent for now. Retry later. |
+| `internal` | 500 | Something went wrong on our side. Retry later, and contact support if it persists. |
+
+## Limits
+
+- Quotes and orders: 5 a minute for each business.
+- Wallet and bank account nonces: 5 an hour, each good once for 10 minutes.
+- Bank accounts: at most 10 for each business.
+- API keys: at most 10 live keys for each business.
+- An off-ramp order whose intent is not seen within 10 minutes is rejected with `resubmit: true`.
+  After 3 rejections for one intent, place a new one.

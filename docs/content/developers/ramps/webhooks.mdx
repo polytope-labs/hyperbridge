@@ -1,0 +1,278 @@
+---
+title: Webhooks
+description: Have each move of the business's orders posted to its own server, signed with a secret only it holds.
+---
+
+# Webhooks
+
+A verified business can have each move of its orders posted to a URL of its own, so its servers
+need not poll the order routes.
+
+## The endpoint routes
+
+The endpoint is managed from a signed-in session of the user who acts for the business. An API key
+answers `401` on these routes. A business has one endpoint.
+
+### PUT /v1/webhook-endpoint
+
+Sets the endpoint, replacing the one the business had, with a new signing secret.
+
+**Authentication:** a signed-in session, from the last 5 minutes.
+
+| Body field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `url` | string | yes | An https URL, up to 2048 characters, at a host that resolves to a public address. |
+
+```bash lineNumbers
+curl -X PUT "https://ramp.hyperfx.finance/v1/webhook-endpoint" \
+  -H "Authorization: Bearer $ACCESS_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{ "url": "https://hooks.example.com/hyperfx" }'
+```
+
+**Response `200`**
+
+```json lineNumbers
+{
+    "url": "https://hooks.example.com/hyperfx",
+    "created_at": "2026-12-02T08:51:24.402138Z",
+    "updated_at": "2026-12-02T08:51:24.402138Z",
+    "secret": "whsec_XcHa4kppKSmNQ449XAuOwTW6q9_EA0nmMvm65yIHjk8"
+}
+```
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `url` | string | The endpoint. |
+| `created_at` | string | When the business first set an endpoint. |
+| `updated_at` | string | When it was last set. |
+| `secret` | string | The signing secret, starting `whsec_`. It is in this answer only. |
+
+<Callout type="warn">
+Keep the secret with your API key. Setting the endpoint again, even to the same URL, makes a new
+secret, which is how it is rotated. Deliveries signed with the old one stop at once.
+</Callout>
+
+**Errors**
+
+| Code | When |
+| --- | --- |
+| `step_up_required` (403) | The session's sign-in is older than 5 minutes. Sign the user in again, then ask again. |
+| `invalid_request` (400) | The URL is not https, is too long, or its host is a private, loopback or link local address, or a name such as `localhost` that resolves to none that is public. |
+| `approval_pending`, `verification_required` (409), `account_closed` (403) | The business is not verified. |
+
+The business's people are emailed whenever the endpoint is set.
+
+### GET /v1/webhook-endpoint
+
+The endpoint, without its secret.
+
+**Authentication:** a signed-in session.
+
+**Response `200`**
+
+```json lineNumbers
+{
+    "url": "https://hooks.example.com/hyperfx",
+    "created_at": "2026-12-02T08:51:24.402612Z",
+    "updated_at": "2026-12-02T08:51:24.402612Z"
+}
+```
+
+A business with no endpoint answers `404` `not_found`.
+
+### DELETE /v1/webhook-endpoint
+
+Removes the endpoint at once, and drops whatever was queued for it. It needs no recent sign-in, so
+an endpoint can always be stopped. The business's people are emailed that it was removed.
+
+**Authentication:** a signed-in session.
+
+**Response `204`:** no body. A business with no endpoint answers `404` `not_found`.
+
+## What is sent
+
+Each event is a `POST` to the URL, with `Content-Type: application/json` and a
+[`HyperFX-Signature`](#checking-the-signature) header:
+
+```http
+POST /hyperfx HTTP/1.1
+Host: hooks.example.com
+Content-Type: application/json
+HyperFX-Signature: t=1764665467,v1=3f9a1c0e7b52d4a8e6f1b0c9d2a7e5f4c3b8a1d6e9f2c5b0a7d4e1f8c3b6a9d2
+
+{"id":81234,"created_at":"2026-12-02T08:51:36.094173Z","event":"offramp_order","order_id":"d7473bf0-ae51-44a9-be6f-190510b20429","status":"awaiting_fill","previous":"submitted"}
+```
+
+Every delivery has these fields:
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `id` | number | The delivery. A retry repeats it, so drop one you have already handled. |
+| `created_at` | string | When the event was queued, or queued again by hand. |
+| `event` | string | What happened, which says what other fields follow. |
+
+### offramp_order
+
+An off-ramp order moved to a new status. Every status is sent, including an order rejected because
+its intent was never seen.
+
+```json lineNumbers
+{
+    "id": 81234,
+    "created_at": "2026-12-02T08:51:36.094173Z",
+    "event": "offramp_order",
+    "order_id": "d7473bf0-ae51-44a9-be6f-190510b20429",
+    "status": "awaiting_fill",
+    "previous": "submitted"
+}
+```
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `order_id` | string | The [off-ramp order](/developers/ramps/offramp#the-off-ramp-order-object). |
+| `status` | string | Its new status: `submitted`, `awaiting_fill`, `filled`, `settled`, `rejected` or `expired`. |
+| `previous` | string or null | The status it moved from. `null` when it was just submitted. |
+
+### onramp_order
+
+An on-ramp order moved to a new status.
+
+```json lineNumbers
+{
+    "id": 81240,
+    "created_at": "2026-12-02T08:52:04.288589Z",
+    "event": "onramp_order",
+    "order_id": "758b7444-97e2-4551-b049-9bc56c350f65",
+    "status": "delivered",
+    "previous": "converted"
+}
+```
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `order_id` | string | The [on-ramp order](/developers/ramps/onramp#the-on-ramp-order-object). |
+| `status` | string | Its new status: `received`, `converting`, `converted`, `delivered` or `failed`. |
+| `previous` | string or null | The status it moved from. `null` when the order was just made. |
+
+### offramp_paid
+
+Naira of an off-ramp order were paid to the business's bank account, one tranche of it.
+
+```json lineNumbers
+{
+    "id": 81236,
+    "created_at": "2026-12-02T08:51:36.340127Z",
+    "event": "offramp_paid",
+    "order_id": "d7473bf0-ae51-44a9-be6f-190510b20429",
+    "kobo": 4989000
+}
+```
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `order_id` | string | The off-ramp order. |
+| `kobo` | number | The naira sent, in kobo. A provider that takes its fee out of the naira it pays leaves a little less to reach the bank. |
+
+### offramp_returned
+
+Naira an off-ramp order could not pay out went back as cNGN to the wallet that sent it.
+
+```json lineNumbers
+{
+    "id": 81250,
+    "created_at": "2026-12-02T08:51:46.774489Z",
+    "event": "offramp_returned",
+    "order_id": "4794b507-f95b-48ee-8fe8-74edafefcfd4",
+    "kobo": 4999000
+}
+```
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `order_id` | string | The off-ramp order. |
+| `kobo` | number | The naira, in kobo, whose cNGN was returned. |
+
+### deposit_returned
+
+Naira paid in that no conversion took were sent back to the payer by an operator.
+
+```json lineNumbers
+{
+    "id": 81260,
+    "created_at": "2026-12-02T10:14:22.120511Z",
+    "event": "deposit_returned",
+    "deposit_id": "c9f2d1a4-6b3e-4e8f-9a1d-2b4c6d8e0f12",
+    "kobo": 30000
+}
+```
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `deposit_id` | string | The deposit, as listed in `held` on [`GET /onramp/account`](/developers/ramps/onramp#get-v1onrampaccount). |
+| `kobo` | number | The naira returned, in kobo. |
+
+<Callout type="info">
+Deliveries can arrive late, out of order or more than once. Take each one as a prompt to read the
+order with your API key, rather than as where the order stands. The order routes are always the
+truth.
+</Callout>
+
+## Checking the signature
+
+Every delivery carries a `HyperFX-Signature` header:
+
+```
+HyperFX-Signature: t=1764581467,v1=5d41402abc4b2a76b9719d911017c592...
+```
+
+`v1` is the HMAC-SHA256, in lowercase hex, of `<t>.<raw body>` under the secret. Check it against
+the raw bytes of the body, before parsing it, and refuse a `t` more than a few minutes old so a
+captured delivery cannot be replayed later.
+
+```ts lineNumbers
+import { createHmac, timingSafeEqual } from "node:crypto"
+
+const TOLERANCE_SECONDS = 300
+
+export function verifyHyperfx(rawBody: Buffer, header: string, secret: string): boolean {
+    const match = /^t=(\d+),v1=([0-9a-f]{64})$/.exec(header)
+    if (!match) return false
+    const [, at, signed] = match
+    if (Math.abs(Date.now() / 1000 - Number(at)) > TOLERANCE_SECONDS) return false
+    const expected = createHmac("sha256", secret)
+        .update(`${at}.`)
+        .update(rawBody)
+        .digest()
+    return timingSafeEqual(expected, Buffer.from(signed, "hex"))
+}
+```
+
+```ts lineNumbers
+import express from "express"
+
+const app = express()
+
+app.post("/hyperfx", express.raw({ type: "application/json" }), (req, res) => {
+    const header = req.header("HyperFX-Signature") ?? ""
+    if (!verifyHyperfx(req.body, header, process.env.HYPERFX_WEBHOOK_SECRET!)) {
+        return res.sendStatus(401)
+    }
+    res.sendStatus(204)
+    // Answer first, then do the work: read the order with your API key.
+    queue.push(JSON.parse(req.body.toString("utf8")))
+})
+```
+
+## Answering and retries
+
+- Only a `2xx` answer delivers an event. Anything else, or no answer within 15 seconds, is tried
+  again with growing delays for a day and a half, then dropped.
+- Answer within 5 seconds and do the work afterwards. An endpoint that takes longer, whether it
+  answers or not, is sent nothing more for a minute.
+- Redirects are not followed.
+- While the business is not verified, such as during a review or a suspension, or while the user
+  who set the endpoint no longer acts for it, deliveries wait and are retried as above. Once it is
+  verified again, it hears what it missed.
+- Removing the endpoint drops whatever was queued for it. The endpoint is also removed, as the
+  user's API keys are revoked, when that user is deleted or an operator ends their sessions.

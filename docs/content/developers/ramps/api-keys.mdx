@@ -1,0 +1,156 @@
+---
+title: API keys
+description: Make, use and revoke the keys a verified business's servers call the ramps with.
+---
+
+# API keys
+
+An API key lets the business's servers call the ramp routes as the business, without a signed-in
+session. A key acts for the business exactly as a signed-in call by its representative would, on
+the [routes a key can reach](/developers/ramps/overview#what-a-key-can-reach).
+
+Keys are managed from a signed-in session of the user who acts for the business, with that
+session's access token as the bearer. A key cannot make, list or revoke keys.
+
+## The key object
+
+```json lineNumbers
+{
+    "id": "02e6733a-2a7f-49a4-9a96-c809580183a3",
+    "name": "Payouts server",
+    "last_four": "YYjA",
+    "created_at": "2026-12-02T08:51:21.896502Z",
+    "last_used_at": "2026-12-02T08:51:21.914345Z"
+}
+```
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `id` | string | The key's id, used to revoke it. |
+| `name` | string | The name it was made with, so you can tell where each key is used. |
+| `last_four` | string | The key's last four characters. |
+| `created_at` | string | When it was made. |
+| `last_used_at` | string or null | When it last made a call, to the minute. `null` until it is used. |
+
+## POST /v1/api-keys
+
+Makes a key for the business the signed-in user acts for.
+
+**Authentication:** a signed-in session, from the last 5 minutes.
+
+| Body field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `name` | string | yes | What the key is for, up to 100 characters. Spaces around it are trimmed, and it cannot be empty. |
+
+```bash lineNumbers
+curl -X POST "https://ramp.hyperfx.finance/v1/api-keys" \
+  -H "Authorization: Bearer $ACCESS_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{ "name": "Payouts server" }'
+```
+
+**Response `200`:** the key object, with the key itself in `key`.
+
+```json lineNumbers
+{
+    "id": "0a66ca5c-879c-4e09-82aa-f7c26a0b2204",
+    "name": "Payouts server",
+    "last_four": "LyAo",
+    "created_at": "2026-12-02T08:51:21.916343Z",
+    "last_used_at": null,
+    "key": "hfxk_6VnIjdgFlX5_fn5_8_OtG5eNu_rysrKib2P9F3WLyAo"
+}
+```
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `key` | string | The key, starting `hfxk_`. It is in this answer only. |
+
+<Callout type="warn">
+We keep only the key's hash, so a lost key cannot be shown again. Store it in your secret manager
+straight away, and revoke and replace it if it is lost.
+</Callout>
+
+**Errors**
+
+| Code | When |
+| --- | --- |
+| `step_up_required` (403) | The session's sign-in is older than 5 minutes. Refreshing does not count: sign the user in again, then ask again. |
+| `invalid_request` (400) | The account is a person's, not a business's; the name is empty or too long; or the business already holds 10 live keys. |
+| `approval_pending`, `verification_required` (409) | The business is not verified yet. |
+| `account_closed` (403) | The business is suspended or closed. |
+
+The business's people are emailed each time a key is made.
+
+## GET /v1/api-keys
+
+Lists the business's live keys, oldest first. It never shows a key itself.
+
+**Authentication:** a signed-in session.
+
+**Response `200`**
+
+```json lineNumbers
+{
+    "api_keys": [
+        {
+            "id": "02e6733a-2a7f-49a4-9a96-c809580183a3",
+            "name": "Payouts server",
+            "last_four": "YYjA",
+            "created_at": "2026-12-02T08:51:21.896502Z",
+            "last_used_at": "2026-12-02T08:51:21.914345Z"
+        }
+    ]
+}
+```
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `api_keys` | key object[] | The live keys. Revoked keys are left out. |
+
+## DELETE /v1/api-keys/\{id\}
+
+Revokes a key at once. It needs no recent sign-in, so a key you fear has leaked can always be
+stopped.
+
+**Authentication:** a signed-in session.
+
+```bash lineNumbers
+curl -X DELETE "https://ramp.hyperfx.finance/v1/api-keys/0a66ca5c-879c-4e09-82aa-f7c26a0b2204" \
+  -H "Authorization: Bearer $ACCESS_TOKEN"
+```
+
+**Response `204`:** no body. A key that is unknown or already revoked answers `404` `not_found`.
+
+To rotate a key, make the new one, move your servers onto it, then revoke the old one.
+
+## Using a key
+
+Send it as the bearer token on the ramp routes:
+
+```bash lineNumbers
+curl "https://ramp.hyperfx.finance/v1/offramp/orders" \
+  -H "Authorization: Bearer hfxk_6VnIjdgFlX5_fn5_8_OtG5eNu_rysrKib2P9F3WLyAo"
+```
+
+A missing, unknown or revoked key answers `401` `unauthenticated`, and so does a key sent to a
+route it cannot reach:
+
+```json lineNumbers
+{ "error": { "code": "unauthenticated", "message": "sign in again" } }
+```
+
+## When a key stops working
+
+- It is revoked.
+- The business is suspended or closed. Calls answer `403` `account_closed` while it is, and work
+  again if it is verified again.
+- The user who made it is deleted, or no longer acts for the business.
+- An operator ends that user's sessions or removes one of their sign-ins, as is done after an
+  account takeover.
+
+Signing out everywhere (`POST /auth/logout-all`) leaves keys working, since the business's servers
+rely on them.
+
+Everything a key does is audited under the user who made it, with the key's id, so any action can
+be traced back to the key that made it.

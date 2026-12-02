@@ -1,0 +1,142 @@
+---
+title: Overview
+description: Buy and sell cNGN for naira from a verified business's own servers, with an API key and webhooks.
+---
+
+# HyperFX Ramps for businesses
+
+HyperFX Ramps moves money between naira and cNGN. The **on-ramp** turns naira paid into a bank
+account into cNGN sent to an address on Base. The **off-ramp** takes cNGN, delivered through a
+Hyperbridge intent or sent straight from a linked wallet, and pays the naira to a bank account in
+the business's verified name.
+
+A verified business can drive both from its own servers:
+
+- an [API key](/developers/ramps/api-keys) authenticates its servers on the ramp routes, with no
+  signed-in session;
+- a [webhook endpoint](/developers/ramps/webhooks) tells its servers as each order moves, so they
+  need not poll.
+
+## Before you start
+
+The business is verified in the HyperFX app first. Its representative signs in, turns the account
+into a business, fills in its profile, documents and owners, confirms its contact email and submits
+it. An admin approves it once the owners have verified. The ramps serve only a `verified` account;
+until then a ramp call answers `verification_required`, `approval_pending` or `account_closed`.
+
+API keys and the webhook endpoint are then set up from a signed-in session of the user who acts for
+the business, as shown in [API keys](/developers/ramps/api-keys). Everything after that runs on the
+key.
+
+## Conventions
+
+- The API is at `https://ramp.hyperfx.finance`, and every path is under `/v1`.
+- Requests and responses are JSON. Send `Content-Type: application/json` with a body.
+- Ids are UUIDs, and times are RFC 3339 in UTC.
+- Chains are named as Hyperbridge names them: Base is `EVM-8453`, BNB Smart Chain is `EVM-56`.
+- Errors share one shape, described in [Errors and limits](/developers/ramps/errors).
+
+```bash lineNumbers
+curl "https://ramp.hyperfx.finance/v1/onramp/orders" \
+  -H "Authorization: Bearer $HYPERFX_API_KEY"
+```
+
+## Amounts
+
+Amounts sent to the API are strings of base units:
+
+| Asset | Base unit | Decimals | Example |
+| --- | --- | --- | --- |
+| Naira (`NGN`) | kobo | 2 | `"990000"` is ₦9,900 |
+| cNGN (`CNGN`) | cNGN unit | 6 | `"50000000000"` is 50,000 cNGN |
+
+Amounts in responses are an `Amount` object:
+
+```json lineNumbers
+{ "asset": "CNGN", "units": "50000000000", "display": "50000" }
+```
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `asset` | `"NGN"` or `"CNGN"` | Which money it is. |
+| `units` | string | The amount in base units. Compute with this. |
+| `display` | string | The amount in whole units, with no symbol or separators. Show this. |
+
+A fee is a `Fee` object: `{ "name": "bank transfer fee", "amount": Amount }`.
+
+## What a key can reach
+
+| Area | Routes |
+| --- | --- |
+| [Bank accounts and wallets](/developers/ramps/offramp#linking-a-wallet-and-a-bank-account) | `GET /bank-accounts`, `POST /bank-accounts/nonce`, `POST /bank-accounts`, `DELETE /bank-accounts/{id}`, `GET /wallets`, `POST /wallets/nonce`, `POST /wallets`, `DELETE /wallets/{id}` |
+| [On-ramp](/developers/ramps/onramp) | `GET /onramp/account`, `GET /onramp/destination`, `GET /onramp/orders`, `GET /onramp/orders/{id}` |
+| [Off-ramp](/developers/ramps/offramp) | `POST /offramp/quotes`, `POST /offramp/provider-quotes`, `POST /offramp/orders`, `GET /offramp/orders`, `GET /offramp/orders/{id}` |
+
+Every other route answers `401` to a key. That includes setting the on-ramp's cNGN destination,
+making or listing keys and managing the webhook endpoint, which take a signed-in session. So a key
+that leaks can never change how the business signs in, where its cNGN goes, or who else can call
+for it.
+
+## Public routes
+
+These need no authentication.
+
+### GET /v1/banks
+
+The banks naira can be paid to, with the code a bank account is added by.
+
+```json lineNumbers
+{
+    "banks": [
+        { "code": "044", "institution_code": "000014", "name": "Access Bank" },
+        { "code": "057", "institution_code": "000015", "name": "Zenith Bank" }
+    ],
+    "updated_at": "2026-12-02T08:52:07.351440Z"
+}
+```
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `banks[].code` | string | The bank's code, sent as `bank_code` when adding a bank account. |
+| `banks[].institution_code` | string or null | The bank's six digit NIP institution code, when known. |
+| `banks[].name` | string | The bank's name. |
+| `updated_at` | string | When the list was last read. |
+
+### GET /v1/quotes/onramp and GET /v1/quotes/offramp
+
+What an amount would deliver now, after every fee. `amount` is a query parameter in base units:
+kobo for the on-ramp, cNGN units for the off-ramp.
+
+```bash lineNumbers
+curl "https://ramp.hyperfx.finance/v1/quotes/offramp?amount=10000000000"
+```
+
+```json lineNumbers
+{
+    "provider": "stabyl",
+    "rate": "1",
+    "send": { "asset": "CNGN", "units": "10000000000", "display": "10000" },
+    "receive": { "asset": "NGN", "units": "990000", "display": "9900" },
+    "fees": [
+        { "name": "deposit fee", "amount": { "asset": "NGN", "units": "0", "display": "0" } },
+        { "name": "bank transfer fee", "amount": { "asset": "NGN", "units": "10000", "display": "100" } },
+        { "name": "our fee", "amount": { "asset": "NGN", "units": "0", "display": "0" } }
+    ],
+    "expires_at": null
+}
+```
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `provider` | string | The provider the amount would go through. |
+| `rate` | string | The provider's rate before fees, in naira per cNGN. |
+| `send` | Amount | What is sent: naira for the on-ramp, cNGN for the off-ramp. Every fee comes out of it. |
+| `receive` | Amount | What arrives once every fee is taken: cNGN at the wallet, or naira at the bank. |
+| `fees` | Fee[] | Each fee taken. |
+| `expires_at` | string or null | Until when the provider's own quote behind this holds, when it gave one. |
+
+## Emails
+
+The business's people are emailed whenever a key is made, the webhook endpoint is set or removed, a
+bank account is added or removed, or the cNGN destination is set or changed. These are how a change
+its people did not make is caught, so make sure the business's sign-in addresses are read.

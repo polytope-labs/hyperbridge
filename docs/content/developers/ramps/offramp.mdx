@@ -1,0 +1,660 @@
+---
+title: Off-ramp
+description: Link a wallet and a bank account, then sell cNGN for naira paid to the business's bank account.
+---
+
+# Off-ramp: selling cNGN
+
+The business sends cNGN on Base to one of our deposit addresses, either as the output of a
+Hyperbridge intent that solvers fill, or as a plain transfer from one of its wallets. It then tells
+us of the order, and we pay the naira to its bank account in tranches as the cNGN is credited.
+
+Two things are set up once: a **linked wallet**, which the cNGN must come from, and a **bank
+account**, which the naira go to.
+
+<Steps>
+<Step>
+
+### Link a wallet and a bank account
+
+[`POST /wallets/nonce`](#post-v1walletsnonce), sign it, then [`POST /wallets`](#post-v1wallets).
+
+</Step>
+<Step>
+
+### Quote
+
+[`POST /offramp/quotes`](#post-v1offrampquotes) says where to send the cNGN and what the bank
+account receives.
+
+</Step>
+<Step>
+
+### Send the cNGN
+
+As an [intent or a transfer](#sending-the-cngn) to the quote's `deposit_address`.
+
+</Step>
+<Step>
+
+### Submit and follow the order
+
+[`POST /offramp/orders`](#post-v1offramporders), then read it with
+[`GET /offramp/orders/{id}`](#get-v1offrampordersid) or be told by
+[webhook](/developers/ramps/webhooks).
+
+</Step>
+</Steps>
+
+## Linking a wallet and a bank account
+
+A wallet is linked by signing its link, and it can sign a bank account at the same time. Only a
+wallet that signs for itself works: an EOA, or an EIP-7702 wallet. A smart contract wallet that can
+only sign by EIP-1271, such as a Safe or most ERC-4337 accounts, cannot be linked.
+
+A bank account must be in the business's registered name. The bank may leave out suffixes such as
+`LTD` or cut words off the end, but not add or reorder words. A name that does not match is refused
+with `invalid_request` and nothing is kept.
+
+### The wallet and bank account objects
+
+```json lineNumbers
+{
+    "id": "98f3ba49-005a-410b-a952-c2c9fb53f3d0",
+    "address": "0x45a76dea8d59759ff119f202c2e279ad8a05d572",
+    "created_at": "2026-12-02T08:51:48.855656Z",
+    "linked_by": "1659477c-0371-447a-ae94-dfaa212ff52e"
+}
+```
+
+| Wallet field | Type | Description |
+| --- | --- | --- |
+| `id` | string | The link, used to unlink it. |
+| `address` | string | The wallet's address. |
+| `created_at` | string | When it was linked. |
+| `linked_by` | string | The user who linked it for the business. |
+
+```json lineNumbers
+{
+    "id": "2c57674d-5094-4771-95be-96d0106a403e",
+    "account_id": "4f61c278-154d-4c0e-a519-0dba26db3c76",
+    "account_name": "ACME FOODS LTD",
+    "account_number": "******6789",
+    "bank_code": "044",
+    "bank_name": "Access Bank",
+    "status": "active",
+    "created_at": "2026-12-02T08:51:48.716199Z",
+    "signed_by": [
+        {
+            "id": "98f3ba49-005a-410b-a952-c2c9fb53f3d0",
+            "address": "0x45a76dea8d59759ff119f202c2e279ad8a05d572",
+            "created_at": "2026-12-02T08:51:48.855656Z",
+            "linked_by": "1659477c-0371-447a-ae94-dfaa212ff52e"
+        }
+    ]
+}
+```
+
+| Bank account field | Type | Description |
+| --- | --- | --- |
+| `id` | string | The bank account, sent as `bank_account_id` on quotes and orders. |
+| `account_id` | string | The business's account. |
+| `account_name` | string | The name the bank holds for it. |
+| `account_number` | string | The account number, showing its last four digits only. |
+| `bank_code` | string | The bank's code. |
+| `bank_name` | string | The bank's name. |
+| `status` | string | `active`, or `removed`. |
+| `created_at` | string | When it was added. |
+| `signed_by` | wallet[] | The linked wallets that signed it. |
+
+### POST /v1/wallets/nonce
+
+Asks for the EIP-712 data a wallet signs to be linked, with a bank account to sign as well, if any.
+
+**Authentication:** an API key or a signed-in session.
+
+| Body field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `bank_code` | string | with `account_number` | A new bank account to add: the bank's code from [`GET /banks`](/developers/ramps/overview#get-v1banks). |
+| `account_number` | string | with `bank_code` | A new bank account to add: its ten digit number. |
+| `bank_account_id` | string | no | A bank account the business holds, for the wallet to sign too. |
+
+Send `{}` to link the wallet alone. The wallet then signs `LinkWallet`, a new bank account
+`BeneficiaryAccount`, and a bank account the business holds `BeneficiaryAccountId`.
+
+```bash lineNumbers
+curl -X POST "https://ramp.hyperfx.finance/v1/wallets/nonce" \
+  -H "Authorization: Bearer $HYPERFX_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{ "bank_code": "044", "account_number": "0123456789" }'
+```
+
+**Response `200`**
+
+```json lineNumbers
+{
+    "account_name": "ACME FOODS LTD",
+    "expires_at": "2026-12-02T09:01:48.702133Z",
+    "nonce": "z2c6UziRk9HsgQxwDDKUx4_ZEbhgnVdHMjxGZ9HVNLa...",
+    "typed_data": {
+        "domain": {
+            "name": "HyperFX Ramps",
+            "version": "1",
+            "chainId": "8453",
+            "verifyingContract": "0xae041f7b0cb581876832830baeb6a2aa2a3c9716"
+        },
+        "primaryType": "BeneficiaryAccount",
+        "types": {
+            "BeneficiaryAccount": [
+                { "name": "bankCode", "type": "string" },
+                { "name": "accountNumber", "type": "string" },
+                { "name": "accountName", "type": "string" },
+                { "name": "accountId", "type": "string" },
+                { "name": "nonce", "type": "bytes32" },
+                { "name": "expiresAt", "type": "uint256" }
+            ],
+            "EIP712Domain": [
+                { "name": "name", "type": "string" },
+                { "name": "version", "type": "string" },
+                { "name": "chainId", "type": "uint256" },
+                { "name": "verifyingContract", "type": "address" }
+            ]
+        },
+        "message": {
+            "bankCode": "044",
+            "accountNumber": "0123456789",
+            "accountName": "ACME FOODS LTD",
+            "accountId": "4f61c278-154d-4c0e-a519-0dba26db3c76",
+            "nonce": "0xd6ed4a278699f516e50f13ad99b5abc3570881b796fe8d8b5966b15510b62522",
+            "expiresAt": "1796202108"
+        }
+    }
+}
+```
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `account_name` | string or null | The bank's name for the bank account the wallet signs. Check it is the business's own before signing. `null` for a link alone. |
+| `expires_at` | string | When the nonce runs out, 10 minutes after it was given. |
+| `nonce` | string | Sent back with the signature. It cannot be altered and is good once. |
+| `typed_data` | object | The EIP-712 typed data, exactly as `eth_signTypedData_v4` takes it. Sign it unchanged. |
+
+**Errors:** `invalid_request` (400) when the bank account's name does not match the business's,
+the bank cannot find the number or cannot be reached, or the business already holds 10 bank
+accounts; `rate_limited` (429) past 5 nonces an hour.
+
+### POST /v1/wallets
+
+Links the wallet that signed, and adds or signs the bank account its nonce named.
+
+**Authentication:** an API key or a signed-in session.
+
+| Body field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `nonce` | string | yes | The `nonce` from `POST /wallets/nonce`. |
+| `address` | string | yes | The wallet that signed. The signature must recover to it. |
+| `signature` | string | yes | The 65 byte EIP-712 signature of `typed_data`, in hex. |
+
+```ts lineNumbers
+import { Wallet } from "ethers"
+
+const api = async (path: string, body?: unknown) => {
+    const response = await fetch(`https://ramp.hyperfx.finance/v1${path}`, {
+        method: body ? "POST" : "GET",
+        headers: {
+            Authorization: `Bearer ${process.env.HYPERFX_API_KEY}`,
+            "Content-Type": "application/json",
+        },
+        body: body ? JSON.stringify(body) : undefined,
+    })
+    const answer = await response.json()
+    if (!response.ok) throw new Error(`${answer.error.code}: ${answer.error.message}`)
+    return answer
+}
+
+const wallet = new Wallet(process.env.TREASURY_KEY!)
+
+const issued = await api("/wallets/nonce", { bank_code: "044", account_number: "0123456789" })
+if (issued.account_name !== "ACME FOODS LTD") throw new Error(`unexpected name ${issued.account_name}`)
+
+const { domain, types, message } = issued.typed_data
+const { EIP712Domain, ...signed } = types
+const signature = await wallet.signTypedData(domain, signed, message)
+
+const linked = await api("/wallets", { nonce: issued.nonce, address: wallet.address, signature })
+```
+
+**Response `200`**
+
+```json lineNumbers
+{
+    "wallet": {
+        "id": "98f3ba49-005a-410b-a952-c2c9fb53f3d0",
+        "address": "0x45a76dea8d59759ff119f202c2e279ad8a05d572",
+        "created_at": "2026-12-02T08:51:48.855656Z",
+        "linked_by": "1659477c-0371-447a-ae94-dfaa212ff52e"
+    },
+    "bank_account": {
+        "id": "2c57674d-5094-4771-95be-96d0106a403e",
+        "account_id": "4f61c278-154d-4c0e-a519-0dba26db3c76",
+        "account_name": "ACME FOODS LTD",
+        "account_number": "******6789",
+        "bank_code": "044",
+        "bank_name": "Access Bank",
+        "status": "active",
+        "created_at": "2026-12-02T08:51:48.716199Z",
+        "signed_by": [
+            {
+                "id": "98f3ba49-005a-410b-a952-c2c9fb53f3d0",
+                "address": "0x45a76dea8d59759ff119f202c2e279ad8a05d572",
+                "created_at": "2026-12-02T08:51:48.855656Z",
+                "linked_by": "1659477c-0371-447a-ae94-dfaa212ff52e"
+            }
+        ]
+    }
+}
+```
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `wallet` | wallet | The wallet linked. A wallet linked already keeps its link as it was. |
+| `bank_account` | bank account or null | The bank account it added or signed, or `null` for a link alone. |
+
+**Errors:** `invalid_request` (400) when the signature is not `address`'s, or the nonce has run
+out or was used, so ask for a new one; `conflict` (409) when the wallet is linked to another
+account, which must unlink it first.
+
+### POST /v1/bank-accounts/nonce and POST /v1/bank-accounts
+
+The same as the two calls above for a new bank account, answering the bank account alone.
+`POST /bank-accounts/nonce` takes `bank_code` and `account_number` and answers `account_name`,
+`expires_at`, `nonce` and `typed_data` (always `BeneficiaryAccount`). `POST /bank-accounts` takes
+the same `bank_code` and `account_number` with `nonce`, `address` and `signature`, and answers the
+bank account object.
+
+### GET /v1/wallets and GET /v1/bank-accounts
+
+The business's linked wallets, as `{ "wallets": [wallet] }`, and its bank accounts, as
+`{ "bank_accounts": [bank account] }`.
+
+### DELETE /v1/wallets/\{id\} and DELETE /v1/bank-accounts/\{id\}
+
+Unlinks a wallet, or removes a bank account, and answers `204` with no body. Orders submitted while
+a wallet was linked still take its cNGN. A business may ask for 5 nonces an hour and hold 10 bank
+accounts.
+
+## The quote object
+
+```json lineNumbers
+{
+    "provider": "stabyl",
+    "kind": "intent",
+    "account_id": "4f61c278-154d-4c0e-a519-0dba26db3c76",
+    "bank_account_id": "2c57674d-5094-4771-95be-96d0106a403e",
+    "send": { "asset": "CNGN", "units": "50000000000", "display": "50000" },
+    "receive": { "asset": "NGN", "units": "4990000", "display": "49900" },
+    "deposit_address": "0x00000000000000000000000000000000000ab1e5",
+    "token": "0x46C85152bFe9f96829aA94755D9f915F9B10EF5F",
+    "chain": "EVM-8453",
+    "fees": [
+        { "name": "deposit fee", "amount": { "asset": "NGN", "units": "0", "display": "0" } },
+        { "name": "bank transfer fee", "amount": { "asset": "NGN", "units": "10000", "display": "100" } },
+        { "name": "our fee", "amount": { "asset": "NGN", "units": "0", "display": "0" } }
+    ],
+    "minimum": { "asset": "CNGN", "units": "1000000000", "display": "1000" },
+    "transfer_fee_per_tranche": { "asset": "NGN", "units": "10000", "display": "100" },
+    "transfer_fee_bps": 0,
+    "transfer_fee_min": { "asset": "NGN", "units": "0", "display": "0" },
+    "transfer_fee_cap": null,
+    "allowance": null
+}
+```
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `provider` | string | The provider that would pay the order out. |
+| `kind` | string | `intent` or `transfer`: how the cNGN reaches us. |
+| `account_id` | string | The business's account. |
+| `bank_account_id` | string | The bank account the naira go to. |
+| `send` | Amount | The cNGN the intent's output must deliver, or the transfer must send. |
+| `receive` | Amount | The naira that reach the bank account, every fee taken. |
+| `deposit_address` | string | Where the cNGN goes: the intent output's beneficiary, or the transfer's recipient. It names the provider. |
+| `token` | string | The cNGN token on Base. |
+| `chain` | string | The chain the cNGN is delivered on: Base, `EVM-8453`. |
+| `fees` | Fee[] | Each fee taken. |
+| `minimum` | Amount | The smallest order the provider takes. |
+| `transfer_fee_per_tranche` | Amount | The bank transfer fee, charged on every tranche. `receive` assumes as few tranches as possible. |
+| `transfer_fee_bps` | number | A part of the bank transfer fee charged on what each tranche covers, in basis points. |
+| `transfer_fee_min` | Amount | The least a tranche pays for its bank transfer. |
+| `transfer_fee_cap` | Amount or null | The most a tranche pays for its bank transfer, if capped. |
+| `allowance` | object or null | For a transfer through a provider that charges our direct fee: how the cNGN splits between what the sending wallet's allowance covers and what pays the fee. See below. |
+
+For a transfer that names `wallet_address`, `allowance` shows the split for that wallet:
+
+```json lineNumbers
+{
+    "wallet_address": "0xc63b71ec4ed9c6944cc2149af1f12dfeffd80be6",
+    "free": { "asset": "CNGN", "units": "50000000000", "display": "50000" },
+    "charged": { "asset": "CNGN", "units": "0", "display": "0" },
+    "fee_bps": 2,
+    "fee": { "asset": "NGN", "units": "0", "display": "0" },
+    "left": { "asset": "CNGN", "units": "80000000000", "display": "80000" },
+    "unread": false
+}
+```
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `wallet_address` | string or null | The wallet the split is for. `null` when the quote named none, and nothing goes free. |
+| `free` | Amount | The cNGN that pays no fee of ours. |
+| `charged` | Amount | The cNGN that pays `fee_bps`. |
+| `fee_bps` | number | Our direct fee on `charged`, in basis points. |
+| `fee` | Amount | What that fee comes to. It is counted in `fees` as `our fee`. |
+| `left` | Amount or null | What the wallet's allowance still holds. |
+| `unread` | boolean | Whether the allowance could not be read just now. Nothing is free then; ask again before sending. |
+
+## POST /v1/offramp/quotes
+
+What an order of an amount would pay today, and where to send its cNGN. Nothing is kept and nothing
+binds: an order pays on the fees that hold when it is submitted.
+
+**Authentication:** an API key or a signed-in session.
+
+| Body field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `bank_account_id` | string | yes | The bank account to pay. |
+| `cngn_amount` | string | yes | The cNGN to sell, in base units. |
+| `kind` | string | no | `intent` (the default) or `transfer`. |
+| `wallet_address` | string | no | For a transfer, the linked wallet that will send it, so the quote shows its allowance. |
+
+```bash lineNumbers
+curl -X POST "https://ramp.hyperfx.finance/v1/offramp/quotes" \
+  -H "Authorization: Bearer $HYPERFX_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{ "bank_account_id": "2c57674d-5094-4771-95be-96d0106a403e", "cngn_amount": "50000000000" }'
+```
+
+**Response `200`:** `{ "quotes": [quote] }`, with the [quote object](#the-quote-object) of the
+provider that would pay the order. Use `quotes[0]`.
+
+**Errors:** `invalid_request` (400) when the amount is under `minimum` or past what the provider
+pays out in a day, the provider does not pay the bank account's bank, or the bank account is not
+the business's; `unavailable` (503) when the provider's daily limit is spent for now, or the
+off-ramp is paused or cannot be reached; `rate_limited` (429) past 5 quotes and orders a minute.
+
+## POST /v1/offramp/provider-quotes
+
+The same body as `POST /offramp/quotes`, answered by every provider: its quote, or why it cannot
+take the order. It counts as one quote against the business's quotes a minute.
+
+**Response `200`**
+
+```json lineNumbers
+{
+    "providers": [
+        {
+            "provider": "stabyl",
+            "preferred": true,
+            "quote": { "provider": "stabyl", "deposit_address": "0x00000000000000000000000000000000000ab1e5" },
+            "refusal": null
+        },
+        {
+            "provider": "strails",
+            "preferred": false,
+            "quote": { "provider": "strails", "deposit_address": "0x00000000000000000000000000000000005a1105" },
+            "refusal": null
+        }
+    ]
+}
+```
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `providers[].provider` | string | The provider. |
+| `providers[].preferred` | boolean | Whether it is the quote `POST /offramp/quotes` gives. |
+| `providers[].quote` | quote or null | Its [quote object](#the-quote-object), shortened here. Any provider's quote can be used: the order goes through the provider whose `deposit_address` the cNGN is sent to. |
+| `providers[].refusal` | error or null | Why it cannot take the order, in the [error shape](/developers/ramps/errors). |
+
+## Sending the cNGN
+
+**As an intent.** Place it with the [Hyperbridge SDK](/developers/sdk/api/intent-gateway), from a
+linked wallet, with:
+
+- destination chain the quote's `chain` (Base, `EVM-8453`);
+- exactly one output: the quote's `token`, for exactly `send.units`, to `deposit_address`;
+- no calls before or after dispatch.
+
+The inputs and the source chain are yours to choose. Keep the intent's commitment (`IOrderV3.id`)
+and the placement transaction hash.
+
+**As a transfer.** Send `send.units` of cNGN on Base from a linked wallet to `deposit_address`, and
+keep the transaction hash. Any transaction carrying that cNGN `Transfer` from a linked wallet
+counts, including one a relayer sends for a sponsored or EIP-7702 wallet. One transaction pays one
+order.
+
+<Callout type="warn">
+Send from a wallet that was linked **before** the order is submitted. An order is judged against
+the wallets linked when it was submitted: an intent from an unlinked wallet is rejected with
+`placer`, and its cNGN is returned to that wallet by an operator rather than paid in naira.
+</Callout>
+
+## POST /v1/offramp/orders
+
+Records an order for an intent placed or a transfer sent. No quote is sent and nothing is signed:
+the provider is the one whose deposit address the cNGN went to.
+
+**Authentication:** an API key or a signed-in session.
+
+| Body field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `bank_account_id` | string | yes | The bank account the naira go to. |
+| `cngn_amount` | string | yes | The cNGN the intent's output delivers, or the transfer sends, in base units. |
+| `deposit_address` | string | yes | The intent output's beneficiary, or the transfer's recipient: one of our deposit addresses. |
+| `kind` | string | no | `intent` (the default) or `transfer`. |
+| `commitment` | string | for an intent | The intent's commitment, `IOrderV3.id`. |
+| `source_chain` | string | for an intent | The chain the intent was placed on, such as `EVM-56`. |
+| `placement_hash` | string | no | The transaction that placed the intent, when known. |
+| `transfer_hash` | string | for a transfer | The Base transaction that sent the cNGN. |
+| `wallet_address` | string | no | For a transfer, the linked wallet its quote named, so its allowance applies. |
+
+An intent:
+
+```bash lineNumbers
+curl -X POST "https://ramp.hyperfx.finance/v1/offramp/orders" \
+  -H "Authorization: Bearer $HYPERFX_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "bank_account_id": "2c57674d-5094-4771-95be-96d0106a403e",
+    "cngn_amount": "50000000000",
+    "deposit_address": "0x00000000000000000000000000000000000ab1e5",
+    "commitment": "0xc0ffee0000000000000000000000000000000000000000000000000000000001",
+    "source_chain": "EVM-56",
+    "placement_hash": "0x1111111111111111111111111111111111111111111111111111111111111111"
+  }'
+```
+
+A transfer:
+
+```json lineNumbers
+{
+    "kind": "transfer",
+    "bank_account_id": "2c57674d-5094-4771-95be-96d0106a403e",
+    "cngn_amount": "50000000000",
+    "deposit_address": "0x00000000000000000000000000000000005a1105",
+    "transfer_hash": "0xcccc000000000000000000000000000000000000000000000000000000000003",
+    "wallet_address": "0x45a76dea8d59759ff119f202c2e279ad8a05d572"
+}
+```
+
+**Response `200`:** the [order object](#the-off-ramp-order-object) as submitted, without its
+`timeline`.
+
+```json lineNumbers
+{
+    "id": "1f3dce77-9b8a-4ca9-865b-416577f28f18",
+    "account_id": "4f61c278-154d-4c0e-a519-0dba26db3c76",
+    "bank_account_id": "2c57674d-5094-4771-95be-96d0106a403e",
+    "provider": "stabyl",
+    "kind": "intent",
+    "status": "submitted",
+    "commitment": "0xc0ffee0000000000000000000000000000000000000000000000000000000001",
+    "placement_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+    "transfer_hash": null,
+    "deadline_block": null,
+    "expected": { "asset": "CNGN", "units": "50000000000", "display": "50000" },
+    "filled": { "asset": "CNGN", "units": "0", "display": "0" },
+    "free": { "asset": "CNGN", "units": "0", "display": "0" },
+    "credited": { "asset": "NGN", "units": "0", "display": "0" },
+    "paid": { "asset": "NGN", "units": "0", "display": "0" },
+    "returned": { "asset": "CNGN", "units": "0", "display": "0" },
+    "direct_fee": { "asset": "NGN", "units": "0", "display": "0" },
+    "failure": null
+}
+```
+
+**Errors**
+
+| Code | When |
+| --- | --- |
+| `invalid_request` (400) | `deposit_address` is none of ours; the amount is under the smallest order or payout, or past what the provider pays out in a day; `source_chain` is not followed, or the intent shows on another chain, named in the message; the intent or transfer is already another order's; orders for the intent were rejected 3 times, so place a new one; or a transfer's receipt already shows it moves no cNGN, pays another address, fills an intent, or comes from no linked wallet. |
+| `unavailable` (503) | The provider's daily limit is spent for now, or the off-ramp or the indexer cannot be reached. Quote again, and send to the address that quote names. |
+| `rate_limited` (429) | Past 5 quotes and orders a minute, or the business already holds as many orders waiting to be filled, or as much of its daily limits, as it may. |
+
+Quote just before sending, and send to the `deposit_address` that quote names: when one provider's
+limit is spent, the quote names the next.
+
+## The off-ramp order object
+
+```json lineNumbers
+{
+    "id": "d7473bf0-ae51-44a9-be6f-190510b20429",
+    "account_id": "4f61c278-154d-4c0e-a519-0dba26db3c76",
+    "bank_account_id": "2c57674d-5094-4771-95be-96d0106a403e",
+    "provider": "stabyl",
+    "kind": "intent",
+    "status": "settled",
+    "commitment": "0xc0ffee0000000000000000000000000000000000000000000000000000000001",
+    "placement_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+    "transfer_hash": null,
+    "deadline_block": 53000000,
+    "expected": { "asset": "CNGN", "units": "50000000000", "display": "50000" },
+    "filled": { "asset": "CNGN", "units": "50000000000", "display": "50000" },
+    "free": { "asset": "CNGN", "units": "0", "display": "0" },
+    "credited": { "asset": "NGN", "units": "4999000", "display": "49990" },
+    "paid": { "asset": "NGN", "units": "4989000", "display": "49890" },
+    "returned": { "asset": "CNGN", "units": "0", "display": "0" },
+    "direct_fee": { "asset": "NGN", "units": "0", "display": "0" },
+    "failure": null,
+    "timeline": [
+        { "status": "submitted", "at": "2026-12-02T08:51:36.057186Z" },
+        { "status": "awaiting_fill", "at": "2026-12-02T08:51:36.094173Z" },
+        { "status": "filled", "at": "2026-12-02T08:51:36.113521Z" },
+        { "status": "credited", "at": "2026-12-02T08:51:36.139208Z", "amount": { "asset": "NGN", "units": "4999000", "display": "49990" } },
+        { "status": "tranche", "at": "2026-12-02T08:51:36.214397Z", "amount": { "asset": "NGN", "units": "4989000", "display": "49890" } },
+        { "status": "paid", "at": "2026-12-02T08:51:36.340127Z", "amount": { "asset": "NGN", "units": "4989000", "display": "49890" } },
+        { "status": "settled", "at": "2026-12-02T08:51:36.355680Z", "amount": { "asset": "NGN", "units": "4989000", "display": "49890" } }
+    ]
+}
+```
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `id` | string | The order. |
+| `account_id` | string | The business's account. |
+| `bank_account_id` | string | The bank account the naira go to. |
+| `provider` | string | The provider that pays it out. |
+| `kind` | string | `intent` or `transfer`. |
+| `status` | string | Where it stands. See below. |
+| `commitment` | string or null | The intent's commitment, for an intent. |
+| `placement_hash` | string or null | The transaction that placed the intent, once known. |
+| `transfer_hash` | string or null | The transfer's transaction, for a transfer. |
+| `deadline_block` | number or null | The block past which the intent can no longer be filled. `null` for a transfer. |
+| `expected` | Amount | The cNGN the intent delivers or the transfer sends. |
+| `filled` | Amount | The cNGN delivered so far. |
+| `free` | Amount | For a transfer, the cNGN that pays no direct fee of ours, fixed when the transfer is found. |
+| `credited` | Amount | The naira credited for the cNGN delivered. |
+| `paid` | Amount | The naira paid to the bank account. |
+| `returned` | Amount | The cNGN sent back to the wallet that sent it instead of being paid in naira. |
+| `direct_fee` | Amount | Our direct fee on the rest of a transfer's cNGN. Zero for an intent. |
+| `failure` | object or null | Why it was rejected, or what went wrong with a deposit. See below. |
+| `timeline` | object[] | Each change of the order, oldest first, as `{ status, at, amount? }`. Left out of the answer to a submission. |
+
+| Status | Meaning |
+| --- | --- |
+| `submitted` | The intent or transfer has not been seen yet. |
+| `awaiting_fill` | Found and checked. Fills are followed. |
+| `filled` | Delivered in full. Naira are paid as it is credited. |
+| `settled` | Everything credited is paid. |
+| `expired` | The intent's deadline passed. What was filled is still paid, and the rest goes back to the placer on the source chain. |
+| `rejected` | Nothing is paid. `failure.check` says why. |
+
+The `timeline` also carries the money as it moves, each with its `amount`: `credited` (naira credited
+for delivered cNGN), `tranche` (a payout started), `paid` and `paid_in_part` (naira reached the
+bank), `payout_failed`, `refunded` and `refund_failed` (a payout that could not be made, and its cNGN
+going back), and `dust` (too little left to pay out).
+
+A rejected order's `failure`:
+
+```json lineNumbers
+{
+    "check": "not_found",
+    "resubmit": true,
+    "message": "the intent was not found in time; if it was placed, submit it again"
+}
+```
+
+| `failure.check` | Meaning |
+| --- | --- |
+| `not_found` | The intent or transfer was not seen within 10 minutes. With `resubmit: true`: if it was placed or sent, submit it again. After 3 rejections for one intent, place a new one. |
+| `ended` | An operator ended the order. |
+
+For an intent:
+
+| `failure.check` | Meaning |
+| --- | --- |
+| `placer` | The wallet that placed it, named in `failure.placer`, was not linked when the order was submitted. Linking it afterwards does not save the order. |
+| `chain` | It pays out on another chain than Base, named in `failure.chain`. |
+| `outputs` | It has `failure.count` outputs rather than exactly one. |
+| `token` | Its output is not cNGN on Base. |
+| `beneficiary` | Its output does not go to our deposit address. |
+| `amount` | It delivers `failure.delivers` cNGN units rather than the `failure.signed` submitted. |
+| `deadline` | Its deadline had passed before anything was filled. |
+| `deadline_far` | Its deadline block is further off than an order waits for a fill. |
+| `calldata` | It makes a call after dispatch. |
+| `legs` | It moves assets or makes calls before dispatch. |
+
+For a transfer:
+
+| `failure.check` | Meaning |
+| --- | --- |
+| `sender` | The cNGN came from `failure.sender`, a wallet the business has not linked. |
+| `token` | The transaction moves no cNGN on Base. |
+| `recipient` | It sends no cNGN to our deposit address. |
+| `plain` | It fills an intent that pays our deposit address, so its cNGN is that intent's order's. |
+| `amount` | It delivers `failure.delivers` cNGN units rather than the `failure.quoted` submitted. |
+| `stale` | It was made too long ago for an order to name it. |
+| `returned` | Its cNGN was already returned to its sender, or paid to another order. |
+
+Every `failure` also carries a `message` for people.
+
+## GET /v1/offramp/orders
+
+The business's off-ramp orders, newest first, as `{ "orders": [order] }`, each with its `timeline`.
+
+**Authentication:** an API key or a signed-in session.
+
+## GET /v1/offramp/orders/\{id\}
+
+One off-ramp order, as the [order object](#the-off-ramp-order-object). An order that is not the
+business's answers `404` `not_found`.
+
+**Authentication:** an API key or a signed-in session.
+
+```bash lineNumbers
+curl "https://ramp.hyperfx.finance/v1/offramp/orders/d7473bf0-ae51-44a9-be6f-190510b20429" \
+  -H "Authorization: Bearer $HYPERFX_API_KEY"
+```
+
+The naira go out in tranches as fills are credited, and each tranche pays the bank transfer fee. A
+fully filled order is paid once every fill is credited; a partly filled one is paid what has been
+credited once a minute has passed since it was submitted, and again as later fills are credited.

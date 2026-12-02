@@ -1,0 +1,300 @@
+---
+title: On-ramp
+description: Turn naira paid into the business's own bank account at the provider into cNGN on Base.
+---
+
+# On-ramp: buying cNGN
+
+The business gets permanent naira bank accounts at the ramp's provider. Every naira paid into them
+is converted to cNGN and sent to the business's address on Base. There is no order to place: an
+order is born from each conversion, and the business follows it.
+
+<Steps>
+<Step>
+
+### Set the destination
+
+Set the Base address the cNGN goes to once, from a signed-in session in the HyperFX app. An API key
+cannot set it, so a key that leaks cannot send the business's cNGN elsewhere. Read it with
+[`GET /onramp/destination`](#get-v1onrampdestination).
+
+</Step>
+<Step>
+
+### Find where to pay
+
+[`GET /onramp/account`](#get-v1onrampaccount) answers the bank accounts to pay naira into.
+
+</Step>
+<Step>
+
+### Pay naira in
+
+Pay from a bank account in the business's own name. A payer in another name is refused, or held
+for an operator to return.
+
+</Step>
+<Step>
+
+### Follow the order
+
+Each conversion becomes an order. Read it with [`GET /onramp/orders`](#get-v1onramporders), or be
+told of each move by [webhook](/developers/ramps/webhooks).
+
+</Step>
+</Steps>
+
+## GET /v1/onramp/account
+
+Everything needed to buy: where to pay in, where the cNGN goes, the fees, the smallest conversion
+and the deposits waiting.
+
+**Authentication:** an API key or a signed-in session.
+
+```bash lineNumbers
+curl "https://ramp.hyperfx.finance/v1/onramp/account" \
+  -H "Authorization: Bearer $HYPERFX_API_KEY"
+```
+
+**Response `200`**
+
+```json lineNumbers
+{
+    "account_id": "4f61c278-154d-4c0e-a519-0dba26db3c76",
+    "status": "ready",
+    "provider": "busha",
+    "pay_into": [
+        {
+            "account_name": "ACME FOODS LTD",
+            "account_number": "4051483002",
+            "bank_code": "035",
+            "bank_name": "Wema Bank"
+        },
+        {
+            "account_name": "ACME FOODS LTD",
+            "account_number": "9912345678",
+            "bank_code": "101",
+            "bank_name": "Providus Bank"
+        }
+    ],
+    "destination": {
+        "address": "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed",
+        "chain_id": 8453,
+        "pending": null
+    },
+    "fees": [
+        { "name": "payment gateway fee", "amount": { "asset": "NGN", "units": "10000", "display": "100" } },
+        { "name": "network fee", "amount": { "asset": "CNGN", "units": "200000000", "display": "200" } }
+    ],
+    "minimum": { "asset": "CNGN", "units": "500000000", "display": "500" },
+    "held": [],
+    "providers": [
+        {
+            "provider": "busha",
+            "preferred": true,
+            "status": "ready",
+            "pay_into": [
+                {
+                    "account_name": "ACME FOODS LTD",
+                    "account_number": "4051483002",
+                    "bank_code": "035",
+                    "bank_name": "Wema Bank"
+                }
+            ],
+            "pay_from": null,
+            "refusal": null
+        }
+    ]
+}
+```
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `account_id` | string | The business's account. |
+| `status` | string | Where opening the accounts stands at `provider`. See below. |
+| `provider` | string | The provider in use, whose `status` and `pay_into` these are. |
+| `pay_into` | PayInto[] | The bank accounts to pay naira into: the first one first, and any other credits the same balance. Empty until `status` is `ready`. |
+| `pay_into[].account_name` | string | The name on the account. |
+| `pay_into[].account_number` | string | The ten digit account number. |
+| `pay_into[].bank_code` | string | The bank's code. |
+| `pay_into[].bank_name` | string | The bank's name. |
+| `destination` | Destination | Where the cNGN goes, as [`GET /onramp/destination`](#get-v1onrampdestination) answers. |
+| `fees` | Fee[] | The fees of a conversion at `provider`, as its latest sample quote took them. Empty until one answers. |
+| `minimum` | Amount | The least cNGN a conversion delivers. Smaller deposits wait until more arrive. |
+| `held` | HeldDeposit[] | Deposits not being converted, and why. See below. |
+| `providers` | ProviderPayIn[] | Every provider the on-ramp runs, in the order they are tried. Naira paid into any of them converts. |
+| `providers[].provider` | string | The provider. |
+| `providers[].preferred` | boolean | Whether it is the one in use, as `provider` above. |
+| `providers[].status` | string | Where opening its accounts stands. |
+| `providers[].pay_into` | PayInto[] | Its accounts to pay into. |
+| `providers[].pay_from` | PayFrom[] or null | Set for a provider whose account many customers pay into: the business's own verified bank accounts (`bank_name`, `account_number`), the only ones whose naira it credits to the business. |
+| `providers[].refusal` | error or null | Why it cannot take naira now, in the [error shape](/developers/ramps/errors). |
+
+`status` is one of:
+
+| Status | Meaning |
+| --- | --- |
+| `ready` | The accounts are open. Pay into `pay_into`. |
+| `queued`, `none` | The provider is still opening them. Ask again later. |
+| `bvn_required` | The provider needs more from the business first. Contact support. |
+| `failed`, `clashed` | An operator is looking at it. |
+
+`held[]` lists deposits that are not converting:
+
+```json lineNumbers
+{
+    "id": "c9f2d1a4-6b3e-4e8f-9a1d-2b4c6d8e0f12",
+    "amount": { "asset": "NGN", "units": "30000", "display": "300" },
+    "received_at": "2026-12-02T08:52:04.076783Z",
+    "reason": "below_minimum"
+}
+```
+
+| Reason | Meaning |
+| --- | --- |
+| `below_minimum` | Smaller than `minimum`. It waits for more naira to join it. |
+| `no_destination` | No cNGN address is set yet. |
+| `destination_cooling` | A new address is still within its 24 hour wait. |
+| `over_limit`, `above_limit` | Held under limits no longer kept. Such a deposit is tried again. |
+| `route_closed` | The provider is not serving cNGN on Base right now. It converts once it is again. |
+| `rate_out_of_bounds` | The provider's rate was outside what we accept. An operator is looking at it. |
+| `conversion_failed` | Its conversion failed twice before anything was converted. An operator is looking at it. |
+| `failed_after_conversion` | Its conversion failed after the naira were converted, so the cNGN is owed. An operator is looking at it. |
+| `account_inactive`, `account_closed`, `onboarding_inactive`, `onboarding_rejected` | The business or its onboarding at the provider is not active. Contact support. |
+
+**Errors**
+
+| Code | When |
+| --- | --- |
+| `onramp_pending` (409) | No provider has finished opening the business's accounts yet. Ask again later. |
+| `onramp_action_required` (409) | The business must finish something first, listed in the error's `tasks`. |
+| `onramp_refused` (403) | Every provider refused the business. Selling still works. |
+
+## GET /v1/onramp/destination
+
+The Base address the cNGN goes to, and a change waiting to replace it.
+
+**Authentication:** an API key or a signed-in session.
+
+**Response `200`**
+
+```json lineNumbers
+{
+    "address": "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed",
+    "chain_id": 8453,
+    "pending": {
+        "address": "0xfB6916095ca1df60bB79Ce92cE3Ea74c37c5d359",
+        "effective_at": "2026-12-03T08:52:14.968235Z"
+    }
+}
+```
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `address` | string or null | The address in use. `null` until one is set. |
+| `chain_id` | number | The chain the cNGN is sent on: Base, `8453`. |
+| `pending` | object or null | A change waiting to replace `address`. |
+| `pending.address` | string | The new address. |
+| `pending.effective_at` | string | When it replaces the address in use. Deposits that arrive before then wait for it. |
+
+The destination is set with `PUT /onramp/destination` (`{ "address": "0x..." }`), from a signed-in
+session only: an API key answers `401`. The first address takes effect at once. A change waits 24
+hours, and the business's people are emailed of every address set and every change.
+
+## The on-ramp order object
+
+```json lineNumbers
+{
+    "id": "758b7444-97e2-4551-b049-9bc56c350f65",
+    "account_id": "4f61c278-154d-4c0e-a519-0dba26db3c76",
+    "provider": "busha",
+    "status": "delivered",
+    "pay": { "asset": "NGN", "units": "990000", "display": "9900" },
+    "receive": { "asset": "CNGN", "units": "9700000000", "display": "9700" },
+    "rate": "1",
+    "fees": [
+        { "name": "network fee", "amount": { "asset": "CNGN", "units": "200000000", "display": "200" } }
+    ],
+    "quote_expires_at": "2026-12-02T08:55:04Z",
+    "destination_address": "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed",
+    "chain_id": 8453,
+    "tx_hash": "0x5b2e8f1c9a7d3e4b6f0a1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f",
+    "timeline": [
+        { "status": "received", "at": "2026-12-02T08:52:04.076783Z" },
+        { "status": "converting", "at": "2026-12-02T08:52:04.138821Z" },
+        { "status": "converted", "at": "2026-12-02T08:52:04.237643Z" },
+        { "status": "delivered", "at": "2026-12-02T08:52:04.288589Z" }
+    ]
+}
+```
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `id` | string | The order. |
+| `account_id` | string | The business's account. |
+| `provider` | string | The provider that converted it. |
+| `status` | string | Where it stands. See below. |
+| `pay` | Amount | The naira converted, fees included. |
+| `receive` | Amount | The cNGN that arrives, fees taken. |
+| `rate` | string | The rate it was converted at, in naira per cNGN. |
+| `fees` | Fee[] | Each fee taken. |
+| `quote_expires_at` | string or null | When the conversion's quote runs out. Absent until it is quoted. |
+| `destination_address` | string | Where the cNGN is sent. |
+| `chain_id` | number | The chain it is sent on: Base, `8453`. |
+| `tx_hash` | string or null | The Base transaction that sent the cNGN, once `delivered`. |
+| `timeline` | object[] | Each move of the order, oldest first, as `{ status, at }`. |
+
+| Status | Meaning |
+| --- | --- |
+| `received` | The naira are in the business's balance, waiting for the conversion to start. |
+| `converting` | The provider is converting them. |
+| `converted` | Converted, and the cNGN is being sent. |
+| `delivered` | The cNGN arrived at `destination_address`. `tx_hash` is set. |
+| `failed` | The conversion failed. Its naira wait for another conversion, or for an operator. |
+
+## GET /v1/onramp/orders
+
+The business's on-ramp orders, newest first.
+
+**Authentication:** an API key or a signed-in session.
+
+| Query parameter | Type | Description |
+| --- | --- | --- |
+| `limit` | number | How many to answer, from 1 to 50. 50 when left out. |
+| `before` | string | The `next` of the previous page, a time, to read on from it. |
+
+```bash lineNumbers
+curl "https://ramp.hyperfx.finance/v1/onramp/orders?limit=20" \
+  -H "Authorization: Bearer $HYPERFX_API_KEY"
+```
+
+**Response `200`**
+
+```json lineNumbers
+{
+    "orders": [
+        {
+            "id": "758b7444-97e2-4551-b049-9bc56c350f65",
+            "status": "delivered",
+            "pay": { "asset": "NGN", "units": "990000", "display": "9900" },
+            "receive": { "asset": "CNGN", "units": "9700000000", "display": "9700" }
+        }
+    ],
+    "next": null
+}
+```
+
+Each item in `orders` is a whole [order object](#the-on-ramp-order-object), shortened here. `next` is
+`null` on the last page.
+
+## GET /v1/onramp/orders/\{id\}
+
+One on-ramp order, as the [order object](#the-on-ramp-order-object). An order that is not the
+business's answers `404` `not_found`.
+
+**Authentication:** an API key or a signed-in session.
+
+```bash lineNumbers
+curl "https://ramp.hyperfx.finance/v1/onramp/orders/758b7444-97e2-4551-b049-9bc56c350f65" \
+  -H "Authorization: Bearer $HYPERFX_API_KEY"
+```

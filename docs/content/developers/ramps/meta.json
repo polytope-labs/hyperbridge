@@ -1,0 +1,12 @@
+{
+    "title": "HyperFX Ramps",
+    "pages": [
+        "overview",
+        "api-keys",
+        "onramp",
+        "offramp",
+        "webhooks",
+        "errors"
+    ],
+    "defaultOpen": false
+}

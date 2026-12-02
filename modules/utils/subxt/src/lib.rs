@@ -306,6 +306,17 @@ pub fn outbound_request_delivery_reward_prefix() -> Vec<u8> {
 	[twox_128(b"Relayer").to_vec(), twox_128(b"OutboundRequestDeliveryReward").to_vec()].concat()
 }
 
+/// Storage key for `pallet_ismp::LatestStateMachineHeight[id]`. The map hashes with
+/// `Blake2_128Concat`, and an empty slot means Hyperbridge has never committed a height for `id`.
+pub fn latest_state_machine_height_storage_key(id: StateMachineId) -> Vec<u8> {
+	let pallet_prefix = twox_128(b"Ismp").to_vec();
+	let storage_prefix = twox_128(b"LatestStateMachineHeight").to_vec();
+	let encoded = id.encode();
+	let hashed = blake2_128(&encoded).to_vec();
+
+	[pallet_prefix, storage_prefix, hashed, encoded].concat()
+}
+
 pub fn state_machine_update_time_storage_key(height: StateMachineHeight) -> Vec<u8> {
 	let pallet_prefix = twox_128(b"Ismp").to_vec();
 	let storage_prefix = twox_128(b"BoundedStateMachineUpdateTime").to_vec();

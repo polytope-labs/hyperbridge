@@ -85,9 +85,7 @@ where
 			StateMachine::Polkadot(id) | StateMachine::Kusama(id) => Ok(id),
 			StateMachine::Evm(id)
 				if id == ASSET_HUB_MAINNET_CHAIN_ID || id == PASSET_HUB_TESTNET_CHAIN_ID =>
-			{
-				Ok(ASSET_HUB_PARA_ID)
-			},
+				Ok(ASSET_HUB_PARA_ID),
 			state_machine => Err(anyhow!("No parachain id known for {state_machine}")),
 		}
 	}
@@ -345,6 +343,14 @@ where
 				self.fetch_combined_proof(at, groups.into_iter().collect()).await
 			},
 		}
+	}
+
+	async fn query_storage(
+		&self,
+		key: StorageKey,
+		at: Option<u64>,
+	) -> Result<Option<Vec<u8>>, Error> {
+		self.evm.query_storage(key, at).await
 	}
 
 	async fn query_ismp_events(

@@ -18,7 +18,7 @@ use std::{
 	sync::Arc,
 };
 
-use anyhow::anyhow;
+use anyhow::{anyhow, Context as _};
 use codec::{Decode, Encode};
 use futures::{stream::FuturesUnordered, FutureExt, StreamExt};
 use ismp::{
@@ -46,8 +46,20 @@ use crate::events::{
 /// Log/tracing target for the outbound pipeline.
 const LOG_TARGET: &str = concat!("messaging", "-outbound");
 
-/// Checkpoint dest for the outbound fan-out, which serves every EVM destination from one cursor.
+/// Checkpoint dest for the newest proof height the outbound fan-out has read. Each destination
+/// also keeps its own cursor under [`dest_checkpoint`]. It falls behind this one while that
+/// destination's events can't be read or translated, or while it is left out of the config, but
+/// never by more than [`MAX_CURSOR_LAG`] blocks.
 const OUTBOUND_CHECKPOINT_DEST: &str = "outbound";
+
+/// How many Hyperbridge blocks a destination's cursor may fall behind the newest proof. Past this
+/// its unread range is given up, so a destination that was down for long, or left out of the
+/// config, doesn't make every proof read a huge range.
+const MAX_CURSOR_LAG: u64 = 1_000;
+
+fn dest_checkpoint(dest: StateMachine) -> String {
+	format!("{OUTBOUND_CHECKPOINT_DEST}-{dest}")
+}
 
 /// Cap on consensus proofs bundled into a single `submit` call. EVM destinations
 /// enforce calldata and gas limits that a large rotation catch-up would blow
@@ -83,12 +95,14 @@ fn canonicalize_beefy_proof(proof: &[u8]) -> Vec<u8> {
 
 	let Some((&proof_type, payload)) = proof.split_first() else { return proof.to_vec() };
 	let canonical = match proof_type {
-		PROOF_TYPE_SP1 => <ismp_abi::sp1_beefy::SP1Beefy::SP1BeefyProof as SolType>::abi_decode_params(payload)
-			.ok()
-			.map(|value| [&[PROOF_TYPE_SP1], value.abi_encode_params().as_slice()].concat()),
-		PROOF_TYPE_NAIVE => <ismp_abi::ecdsa_beefy::BeefyConsensusProof as SolType>::abi_decode_params(payload)
-			.ok()
-			.map(|value| [&[PROOF_TYPE_NAIVE], value.abi_encode_params().as_slice()].concat()),
+		PROOF_TYPE_SP1 =>
+			<ismp_abi::sp1_beefy::SP1Beefy::SP1BeefyProof as SolType>::abi_decode_params(payload)
+				.ok()
+				.map(|value| [&[PROOF_TYPE_SP1], value.abi_encode_params().as_slice()].concat()),
+		PROOF_TYPE_NAIVE =>
+			<ismp_abi::ecdsa_beefy::BeefyConsensusProof as SolType>::abi_decode_params(payload)
+				.ok()
+				.map(|value| [&[PROOF_TYPE_NAIVE], value.abi_encode_params().as_slice()].concat()),
 		_ => None,
 	};
 
@@ -121,7 +135,7 @@ pub async fn run(
 	let source_name = hyperbridge.name();
 	let source = hb_state_machine_id.state_id.to_string();
 	let mut stream = hyperbridge.proof_accepted_notification().await?;
-	let mut cursor: u64 = match claim_tx_payment.as_ref() {
+	let mut latest: u64 = match claim_tx_payment.as_ref() {
 		Some(tx_payment) =>
 			crate::resume_height(
 				tx_payment,
@@ -130,12 +144,21 @@ pub async fn run(
 				hyperbridge.initial_height(),
 			)
 			.await?,
-		// Without a database the cursor starts at `initial_height()`, and no checkpoint is read
+		// Without a database the cursors start at `initial_height()`, and no checkpoint is read
 		// or written.
 		None => hyperbridge.initial_height(),
 	};
+	let mut cursors = BTreeMap::new();
+	for dest in destinations.keys() {
+		let start = match claim_tx_payment.as_ref() {
+			Some(tx_payment) =>
+				crate::resume_height(tx_payment, &source, &dest_checkpoint(*dest), latest).await?,
+			None => latest,
+		};
+		cursors.insert(*dest, start);
+	}
 
-	tracing::info!(target: LOG_TARGET, source = %source_name, cursor, "Subscribed to Beefy Proof Notifications");
+	tracing::info!(target: LOG_TARGET, source = %source_name, ?cursors, "Subscribed to Beefy Proof Notifications");
 
 	// Startup catch-up: before draining the live stream, walk every
 	// destination once and try to land any mandatory rotation proofs
@@ -223,13 +246,13 @@ pub async fn run(
 			latest_height: new_height,
 		};
 
-		let events = match hyperbridge.query_ismp_events(cursor, synth).await {
+		let events = match hyperbridge.query_ismp_events(latest, synth).await {
 			Ok(events) => events,
 			Err(err) => {
 				tracing::error!(
 					target: LOG_TARGET,
 					source = %source_name,
-					cursor,
+					cursor = latest,
 					to = new_height,
 					?err,
 					"query_ismp_events failed",
@@ -280,7 +303,22 @@ pub async fn run(
 		};
 
 		let mut tasks = FuturesUnordered::new();
-		for dest in destinations.values() {
+		for (dest, cursor) in cursors.iter_mut() {
+			if latest.saturating_sub(*cursor) > MAX_CURSOR_LAG {
+				tracing::warn!(
+					target: LOG_TARGET,
+					source = %source_name,
+					%dest,
+					cursor = *cursor,
+					latest,
+					"destination fell too far behind; giving up its unread events",
+				);
+				*cursor = latest;
+			}
+		}
+
+		for (&dest_state_machine, dest) in &destinations {
+			let cursor = cursors.get(&dest_state_machine).copied().unwrap_or(latest);
 			let fee_sender = fee_senders.get(&dest.state_machine_id().state_id).cloned();
 			let dest_name = dest.name();
 			let dest_span = tracing::info_span!(
@@ -290,7 +328,7 @@ pub async fn run(
 				height = new_height,
 				mandatory = is_mandatory,
 			);
-			let event_ctx = OutboundEventContext {
+			let mut event_ctx = OutboundEventContext {
 				hyperbridge: hyperbridge.clone(),
 				hb_state_machine_id,
 				coprocessor,
@@ -309,27 +347,59 @@ pub async fn run(
 				fee_sender,
 				claim_tx_payment: claim_tx_payment.clone(),
 			};
+			// A destination behind the others reads its own earlier range here, so it doesn't hold
+			// up their batches.
+			let backlog = (cursor < latest).then_some(StateMachineUpdated {
+				state_machine_id: hb_state_machine_id,
+				latest_height: latest,
+			});
 			tasks.push(
-				submit_for_dest(event_ctx, dest_ctx)
-					.instrument(dest_span)
-					.map(move |r| (dest_name, r)),
+				async move {
+					if let Some(backlog) = backlog {
+						let earlier = event_ctx
+							.hyperbridge
+							.query_ismp_events(cursor, backlog)
+							.await
+							.context(EventsUnread)?;
+						event_ctx.events.splice(0..0, earlier);
+					}
+					submit_for_dest(event_ctx, dest_ctx).await
+				}
+				.instrument(dest_span)
+				.map(move |r| (dest_state_machine, dest_name, r)),
 			);
 		}
-		while let Some((dest_name, res)) = tasks.next().await {
-			if let Err(err) = res {
-				tracing::error!(
+		while let Some((dest_state_machine, dest_name, res)) = tasks.next().await {
+			let Err(err) = res else {
+				cursors.insert(dest_state_machine, new_height);
+				continue;
+			};
+			tracing::error!(
+				target: LOG_TARGET,
+				source = %source_name,
+				dest = %dest_name,
+				?err,
+				"submit_for_dest failed",
+			);
+			if err.is::<EventsUnread>() {
+				tracing::warn!(
 					target: LOG_TARGET,
 					source = %source_name,
 					dest = %dest_name,
-					?err,
-					"submit_for_dest failed",
+					to = new_height,
+					"keeping this destination's cursor so its events are read again with the next proof",
 				);
+			} else {
+				cursors.insert(dest_state_machine, new_height);
 			}
 		}
 
-		cursor = new_height;
+		latest = new_height;
 		if let Some(tx_payment) = claim_tx_payment.as_ref() {
-			crate::save_height(tx_payment, &source, OUTBOUND_CHECKPOINT_DEST, cursor).await;
+			crate::save_height(tx_payment, &source, OUTBOUND_CHECKPOINT_DEST, latest).await;
+			for (dest, cursor) in &cursors {
+				crate::save_height(tx_payment, &source, &dest_checkpoint(*dest), *cursor).await;
+			}
 		}
 	}
 
@@ -461,7 +531,7 @@ async fn submit_for_dest(
 	});
 	let mut batch: Vec<Message> = vec![consensus_msg.clone()];
 
-	if has_events_for_dest {
+	let translated = if has_events_for_dest {
 		let state_machine_height =
 			StateMachineHeight { id: hb_state_machine_id, height: new_height };
 
@@ -490,12 +560,13 @@ async fn submit_for_dest(
 				)
 				.await;
 				batch.extend(deliverable);
+				Ok(())
 			},
-			Err(err) => {
-				tracing::error!(target: LOG_TARGET, ?err, dest = %dest_name, "translate_events_to_messages failed")
-			},
+			Err(err) => Err(err.context(EventsUnread)),
 		}
-	}
+	} else {
+		Ok(())
+	};
 
 	// If translate returned no deliverable messages we may be left with only
 	// the consensus entry — only worth sending on mandatory (rotation) proofs.
@@ -510,7 +581,7 @@ async fn submit_for_dest(
 			&claim_tx_payment,
 		)
 		.await;
-		return Ok(());
+		return translated;
 	}
 
 	if batch.len() == 1 && is_mandatory {
@@ -545,7 +616,7 @@ async fn submit_for_dest(
 				&claim_tx_payment,
 			)
 			.await;
-			return Err(err);
+			return translated.and(Err(err));
 		},
 	};
 
@@ -638,7 +709,18 @@ async fn submit_for_dest(
 	)
 	.await;
 
-	Ok(())
+	translated
+}
+
+/// The events for a destination could not be read or turned into messages, so that destination's
+/// cursor has to stay where it is for them to be read again with the next proof.
+#[derive(Debug)]
+struct EventsUnread;
+
+impl std::fmt::Display for EventsUnread {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str("events for this destination were not read or translated")
+	}
 }
 
 /// Park requests the destination never received so the retry task can try them
@@ -661,9 +743,7 @@ async fn park_undelivered(
 	messages: Vec<Message>,
 	tx_payment: &Option<Arc<TransactionPayment>>,
 ) {
-	let Some(tx_payment) = tx_payment.as_ref().filter(|_| config.retries_enabled()) else {
-		return
-	};
+	let Some(tx_payment) = tx_payment.as_ref().filter(|_| config.retries_enabled()) else { return };
 	let now = unix_now();
 	let requests = messages
 		.into_iter()
@@ -829,7 +909,11 @@ fn collect_hyperbridge_request_claims(
 				.then(|| by_commitment.get(&query.commitment).cloned())
 				.flatten()
 				.filter(|request| incentivized.map_or(true, |set| set.contains(&request.from)))
-				.map(|request| PendingRequestDeliveryClaim { request, delivery_height: *height })
+				.map(|request| PendingRequestDeliveryClaim {
+					request,
+					delivery_height: *height,
+					retry: Default::default(),
+				})
 		})
 		.collect()
 }
@@ -1208,7 +1292,11 @@ mod tests {
 				version,
 				parentNumber: 0,
 				parentHash: Default::default(),
-				nextAuthoritySet: AuthoritySetCommitment { id: 0, len: 0, root: Default::default() },
+				nextAuthoritySet: AuthoritySetCommitment {
+					id: 0,
+					len: 0,
+					root: Default::default(),
+				},
 				extra: Default::default(),
 			},
 			headers: Vec::new(),

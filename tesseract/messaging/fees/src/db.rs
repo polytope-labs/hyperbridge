@@ -519,7 +519,7 @@ pub mod deliveries {
 		(hash, source_chain, dest_chain, delivery_type, created_at, height, _params)
 	}
 	#[macro_export]
-	macro_rules ! _select_deliveries { ($ (($ ($ func_arg : ident : $ func_arg_ty : ty) , +) =>) ? $ module_name : ident { $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) + }) => { # [allow (warnings)] pub mod $ module_name { crate :: prisma :: deliveries :: select ! (@ definitions ; $ module_name ; $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) +) ; use super :: * ; pub struct Selection (Vec < :: prisma_client_rust :: Selection >) ; impl :: prisma_client_rust :: SelectType for Selection { type Data = Data ; type ModelData = crate :: prisma :: deliveries :: Data ; fn to_selections (self) -> Vec < :: prisma_client_rust :: Selection > { self . 0 } } pub fn select ($ ($ ($ func_arg : $ func_arg_ty) , +) ?) -> Selection { Selection ([crate :: prisma :: deliveries :: select ! (@ selections_to_params ; : select { $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) + }) . into_iter () . map (| p | p . to_selection ()) . collect :: < Vec < _ >> () ,] . into_iter () . flatten () . collect :: < Vec < _ >> ()) } } } ; ({ $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) + }) => { { crate :: prisma :: deliveries :: select ! (@ definitions ; ; $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) +) ; pub struct Selection (Vec < :: prisma_client_rust :: Selection >) ; impl :: prisma_client_rust :: SelectType for Selection { type Data = Data ; type ModelData = crate :: prisma :: deliveries :: Data ; fn to_selections (self) -> Vec < :: prisma_client_rust :: Selection > { self . 0 } } Selection ([crate :: prisma :: deliveries :: select ! (@ selections_to_params ; : select { $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) + }) . into_iter () . map (| p | p . to_selection ()) . collect :: < Vec < _ >> () ,] . into_iter () . flatten () . collect :: < Vec < _ >> ()) } } ; (@ definitions ; $ ($ module_name : ident) ? ; $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) +) => { # [allow (warnings)] enum Fields { id , hash , source_chain , dest_chain , delivery_type , created_at , height } # [allow (warnings)] impl Fields { fn selections () { $ (let _ = Fields :: $ field ;) + } } # [allow (warnings)] # [derive (std :: fmt :: Debug , Clone)] pub struct Data { $ (pub $ field : crate :: prisma :: deliveries :: select ! (@ field_type ; $ field $ (: $ selection_mode { $ ($ selections) + }) ?) ,) + } impl :: serde :: Serialize for Data { fn serialize < S > (& self , serializer : S) -> Result < S :: Ok , S :: Error > where S : :: serde :: Serializer , { use :: serde :: ser :: SerializeStruct ; let mut state = serializer . serialize_struct ("Data" , [$ (stringify ! ($ field) ,) +] . len ()) ? ; $ (state . serialize_field (crate :: prisma :: deliveries :: $ field :: NAME , & self . $ field) ? ;) * state . end () } } impl < 'de > :: serde :: Deserialize < 'de > for Data { fn deserialize < D > (deserializer : D) -> Result < Self , D :: Error > where D : :: serde :: Deserializer < 'de > , { # [allow (warnings)] enum Field { $ ($ field) , + } impl < 'de > :: serde :: Deserialize < 'de > for Field { fn deserialize < D > (deserializer : D) -> Result < Field , D :: Error > where D : :: serde :: Deserializer < 'de > , { struct FieldVisitor ; impl < 'de > :: serde :: de :: Visitor < 'de > for FieldVisitor { type Value = Field ; fn expecting (& self , formatter : & mut :: std :: fmt :: Formatter) -> :: std :: fmt :: Result { formatter . write_str (& [$ (crate :: prisma :: deliveries :: $ field :: NAME) , + ,] . into_iter () . collect :: < Vec < _ >> () . join (", ")) } fn visit_str < E > (self , value : & str) -> Result < Field , E > where E : :: serde :: de :: Error , { match value { $ (crate :: prisma :: deliveries :: $ field :: NAME => Ok (Field :: $ field)) , * , _ => Err (:: serde :: de :: Error :: unknown_field (value , FIELDS)) } } } deserializer . deserialize_identifier (FieldVisitor) } } struct DataVisitor ; impl < 'de > :: serde :: de :: Visitor < 'de > for DataVisitor { type Value = Data ; fn expecting (& self , formatter : & mut std :: fmt :: Formatter) -> std :: fmt :: Result { formatter . write_str ("struct Data") } fn visit_map < V > (self , mut map : V) -> Result < Data , V :: Error > where V : :: serde :: de :: MapAccess < 'de > , { $ (let mut $ field = None ;) * while let Some (key) = map . next_key () ? { match key { $ (Field :: $ field => { if $ field . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: deliveries :: $ field :: NAME)) ; } $ field = Some (map . next_value () ?) ; }) * } } $ (let $ field = $ field . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: deliveries :: $ field :: NAME)) ? ;) * Ok (Data { $ ($ field) , * }) } } const FIELDS : & 'static [& 'static str] = & ["id" , "hash" , "source_chain" , "dest_chain" , "delivery_type" , "created_at" , "height"] ; deserializer . deserialize_struct ("Data" , FIELDS , DataVisitor) } } $ ($ (pub mod $ field { crate :: prisma :: deliveries :: $ selection_mode ! (@ field_module ; $ field : $ selection_mode { $ ($ selections) + }) ; }) ?) + } ; (@ field_type ; id) => { i32 } ; (@ field_type ; hash) => { String } ; (@ field_type ; source_chain) => { String } ; (@ field_type ; dest_chain) => { String } ; (@ field_type ; delivery_type) => { i32 } ; (@ field_type ; created_at) => { i32 } ; (@ field_type ; height) => { i32 } ; (@ field_type ; $ field : ident $ ($ tokens : tt) *) => { compile_error ! (stringify ! (Cannot include nonexistent relation $ field on model "Deliveries" , available relations are "id, hash, source_chain, dest_chain, delivery_type, created_at, height")) } ; (@ field_module ; $ ($ tokens : tt) *) => { } ; (@ selection_field_to_selection_param ; id) => { Into :: < crate :: prisma :: deliveries :: SelectParam > :: into (crate :: prisma :: deliveries :: id :: Select) } ; (@ selection_field_to_selection_param ; hash) => { Into :: < crate :: prisma :: deliveries :: SelectParam > :: into (crate :: prisma :: deliveries :: hash :: Select) } ; (@ selection_field_to_selection_param ; source_chain) => { Into :: < crate :: prisma :: deliveries :: SelectParam > :: into (crate :: prisma :: deliveries :: source_chain :: Select) } ; (@ selection_field_to_selection_param ; dest_chain) => { Into :: < crate :: prisma :: deliveries :: SelectParam > :: into (crate :: prisma :: deliveries :: dest_chain :: Select) } ; (@ selection_field_to_selection_param ; delivery_type) => { Into :: < crate :: prisma :: deliveries :: SelectParam > :: into (crate :: prisma :: deliveries :: delivery_type :: Select) } ; (@ selection_field_to_selection_param ; created_at) => { Into :: < crate :: prisma :: deliveries :: SelectParam > :: into (crate :: prisma :: deliveries :: created_at :: Select) } ; (@ selection_field_to_selection_param ; height) => { Into :: < crate :: prisma :: deliveries :: SelectParam > :: into (crate :: prisma :: deliveries :: height :: Select) } ; (@ selection_field_to_selection_param ; $ ($ tokens : tt) *) => { compile_error ! (stringify ! ($ ($ tokens) *)) } ; (@ selections_to_params ; : $ macro_name : ident { $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) + }) => { [$ (crate :: prisma :: deliveries :: $ macro_name ! (@ selection_field_to_selection_param ; $ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) ,) +] } ; (@ filters_to_args ;) => { vec ! [] } ; (@ filters_to_args ; $ ($ t : tt) *) => { $ ($ t) * } ; (@ field_serde_name ; id) => { "id" } ; (@ field_serde_name ; hash) => { "hash" } ; (@ field_serde_name ; source_chain) => { "source_chain" } ; (@ field_serde_name ; dest_chain) => { "dest_chain" } ; (@ field_serde_name ; delivery_type) => { "delivery_type" } ; (@ field_serde_name ; created_at) => { "created_at" } ; (@ field_serde_name ; height) => { "height" } ; }
+	macro_rules ! _select_deliveries { ($ (($ ($ func_arg : ident : $ func_arg_ty : ty) , +) =>) ? $ module_name : ident { $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) + }) => { # [allow (warnings)] pub mod $ module_name { crate :: prisma :: deliveries :: select ! (@ definitions ; $ module_name ; $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) +) ; use super :: * ; pub struct Selection (Vec < :: prisma_client_rust :: Selection >) ; impl :: prisma_client_rust :: SelectType for Selection { type Data = Data ; type ModelData = crate :: prisma :: deliveries :: Data ; fn to_selections (self) -> Vec < :: prisma_client_rust :: Selection > { self . 0 } } pub fn select ($ ($ ($ func_arg : $ func_arg_ty) , +) ?) -> Selection { Selection ([crate :: prisma :: deliveries :: select ! (@ selections_to_params ; : select { $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) + }) . into_iter () . map (| p | p . to_selection ()) . collect :: < Vec < _ >> () ,] . into_iter () . flatten () . collect :: < Vec < _ >> ()) } } } ; ({ $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) + }) => { { crate :: prisma :: deliveries :: select ! (@ definitions ; ; $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) +) ; pub struct Selection (Vec < :: prisma_client_rust :: Selection >) ; impl :: prisma_client_rust :: SelectType for Selection { type Data = Data ; type ModelData = crate :: prisma :: deliveries :: Data ; fn to_selections (self) -> Vec < :: prisma_client_rust :: Selection > { self . 0 } } Selection ([crate :: prisma :: deliveries :: select ! (@ selections_to_params ; : select { $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) + }) . into_iter () . map (| p | p . to_selection ()) . collect :: < Vec < _ >> () ,] . into_iter () . flatten () . collect :: < Vec < _ >> ()) } } ; (@ definitions ; $ ($ module_name : ident) ? ; $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) +) => { # [allow (warnings)] enum Fields { id , hash , source_chain , dest_chain , delivery_type , created_at , height } # [allow (warnings)] impl Fields { fn selections () { $ (let _ = Fields :: $ field ;) + } } # [allow (warnings)] # [derive (std :: fmt :: Debug , Clone)] pub struct Data { $ (pub $ field : crate :: prisma :: deliveries :: select ! (@ field_type ; $ field $ (: $ selection_mode { $ ($ selections) + }) ?) ,) + } impl :: serde :: Serialize for Data { fn serialize < S > (& self , serializer : S) -> Result < S :: Ok , S :: Error > where S : :: serde :: Serializer , { use :: serde :: ser :: SerializeStruct ; let mut state = serializer . serialize_struct ("Data" , [$ (stringify ! ($ field) ,) +] . len ()) ? ; $ (state . serialize_field (crate :: prisma :: deliveries :: $ field :: NAME , & self . $ field) ? ;) * state . end () } } impl < 'de > :: serde :: Deserialize < 'de > for Data { fn deserialize < D > (deserializer : D) -> Result < Self , D :: Error > where D : :: serde :: Deserializer < 'de > , { # [allow (warnings)] enum Field { $ ($ field) , + , } impl < 'de > :: serde :: Deserialize < 'de > for Field { fn deserialize < D > (deserializer : D) -> Result < Field , D :: Error > where D : :: serde :: Deserializer < 'de > , { struct FieldVisitor ; impl < 'de > :: serde :: de :: Visitor < 'de > for FieldVisitor { type Value = Field ; fn expecting (& self , formatter : & mut :: std :: fmt :: Formatter) -> :: std :: fmt :: Result { formatter . write_str (& [$ (crate :: prisma :: deliveries :: $ field :: NAME) , + ,] . into_iter () . collect :: < Vec < _ >> () . join (", ")) } fn visit_str < E > (self , value : & str) -> Result < Field , E > where E : :: serde :: de :: Error , { match value { $ (crate :: prisma :: deliveries :: $ field :: NAME => Ok (Field :: $ field)) , * , _ => Err (:: serde :: de :: Error :: unknown_field (value , FIELDS)) , } } } deserializer . deserialize_identifier (FieldVisitor) } } struct DataVisitor ; impl < 'de > :: serde :: de :: Visitor < 'de > for DataVisitor { type Value = Data ; fn expecting (& self , formatter : & mut std :: fmt :: Formatter) -> std :: fmt :: Result { formatter . write_str ("struct Data") } fn visit_map < V > (self , mut map : V) -> Result < Data , V :: Error > where V : :: serde :: de :: MapAccess < 'de > , { $ (let mut $ field = None ;) * while let Some (key) = map . next_key () ? { match key { $ (Field :: $ field => { if $ field . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: deliveries :: $ field :: NAME)) ; } $ field = Some (map . next_value () ?) ; }) * } } $ (let $ field = $ field . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: deliveries :: $ field :: NAME)) ? ;) * Ok (Data { $ ($ field) , * }) } } const FIELDS : & 'static [& 'static str] = & ["id" , "hash" , "source_chain" , "dest_chain" , "delivery_type" , "created_at" , "height"] ; deserializer . deserialize_struct ("Data" , FIELDS , DataVisitor) } } $ ($ (pub mod $ field { crate :: prisma :: deliveries :: $ selection_mode ! (@ field_module ; $ field : $ selection_mode { $ ($ selections) + }) ; }) ?) + } ; (@ field_type ; id) => { i32 } ; (@ field_type ; hash) => { String } ; (@ field_type ; source_chain) => { String } ; (@ field_type ; dest_chain) => { String } ; (@ field_type ; delivery_type) => { i32 } ; (@ field_type ; created_at) => { i32 } ; (@ field_type ; height) => { i32 } ; (@ field_type ; $ field : ident $ ($ tokens : tt) *) => { compile_error ! (stringify ! (Cannot include nonexistent relation $ field on model "Deliveries" , available relations are "id, hash, source_chain, dest_chain, delivery_type, created_at, height")) } ; (@ field_module ; $ ($ tokens : tt) *) => { } ; (@ selection_field_to_selection_param ; id) => { Into :: < crate :: prisma :: deliveries :: SelectParam > :: into (crate :: prisma :: deliveries :: id :: Select) } ; (@ selection_field_to_selection_param ; hash) => { Into :: < crate :: prisma :: deliveries :: SelectParam > :: into (crate :: prisma :: deliveries :: hash :: Select) } ; (@ selection_field_to_selection_param ; source_chain) => { Into :: < crate :: prisma :: deliveries :: SelectParam > :: into (crate :: prisma :: deliveries :: source_chain :: Select) } ; (@ selection_field_to_selection_param ; dest_chain) => { Into :: < crate :: prisma :: deliveries :: SelectParam > :: into (crate :: prisma :: deliveries :: dest_chain :: Select) } ; (@ selection_field_to_selection_param ; delivery_type) => { Into :: < crate :: prisma :: deliveries :: SelectParam > :: into (crate :: prisma :: deliveries :: delivery_type :: Select) } ; (@ selection_field_to_selection_param ; created_at) => { Into :: < crate :: prisma :: deliveries :: SelectParam > :: into (crate :: prisma :: deliveries :: created_at :: Select) } ; (@ selection_field_to_selection_param ; height) => { Into :: < crate :: prisma :: deliveries :: SelectParam > :: into (crate :: prisma :: deliveries :: height :: Select) } ; (@ selection_field_to_selection_param ; $ ($ tokens : tt) *) => { compile_error ! (stringify ! ($ ($ tokens) *)) } ; (@ selections_to_params ; : $ macro_name : ident { $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) + }) => { [$ (crate :: prisma :: deliveries :: $ macro_name ! (@ selection_field_to_selection_param ; $ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) ,) +] } ; (@ filters_to_args ;) => { vec ! [] } ; (@ filters_to_args ; $ ($ t : tt) *) => { $ ($ t) * } ; (@ field_serde_name ; id) => { "id" } ; (@ field_serde_name ; hash) => { "hash" } ; (@ field_serde_name ; source_chain) => { "source_chain" } ; (@ field_serde_name ; dest_chain) => { "dest_chain" } ; (@ field_serde_name ; delivery_type) => { "delivery_type" } ; (@ field_serde_name ; created_at) => { "created_at" } ; (@ field_serde_name ; height) => { "height" } ; }
 	pub use _select_deliveries as select;
 	pub enum SelectParam {
 		Id(id::Select),
@@ -544,7 +544,7 @@ pub mod deliveries {
 		}
 	}
 	#[macro_export]
-	macro_rules ! _include_deliveries { ($ (($ ($ func_arg : ident : $ func_arg_ty : ty) , +) =>) ? $ module_name : ident { $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) + }) => { # [allow (warnings)] pub mod $ module_name { crate :: prisma :: deliveries :: include ! (@ definitions ; $ module_name ; $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) +) ; use super :: * ; pub struct Selection (Vec < :: prisma_client_rust :: Selection >) ; impl :: prisma_client_rust :: IncludeType for Selection { type Data = Data ; type ModelData = crate :: prisma :: deliveries :: Data ; fn to_selections (self) -> Vec < :: prisma_client_rust :: Selection > { self . 0 } } pub fn include ($ ($ ($ func_arg : $ func_arg_ty) , +) ?) -> Selection { Selection ([crate :: prisma :: deliveries :: include ! (@ selections_to_params ; : include { $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) + }) . into_iter () . map (| p | p . to_selection ()) . collect :: < Vec < _ >> () , < crate :: prisma :: deliveries :: Types as :: prisma_client_rust :: ModelTypes > :: scalar_selections ()] . into_iter () . flatten () . collect :: < Vec < _ >> ()) } } } ; ({ $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) + }) => { { crate :: prisma :: deliveries :: include ! (@ definitions ; ; $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) +) ; pub struct Selection (Vec < :: prisma_client_rust :: Selection >) ; impl :: prisma_client_rust :: IncludeType for Selection { type Data = Data ; type ModelData = crate :: prisma :: deliveries :: Data ; fn to_selections (self) -> Vec < :: prisma_client_rust :: Selection > { self . 0 } } Selection ([crate :: prisma :: deliveries :: include ! (@ selections_to_params ; : include { $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) + }) . into_iter () . map (| p | p . to_selection ()) . collect :: < Vec < _ >> () , < crate :: prisma :: deliveries :: Types as :: prisma_client_rust :: ModelTypes > :: scalar_selections ()] . into_iter () . flatten () . collect :: < Vec < _ >> ()) } } ; (@ definitions ; $ ($ module_name : ident) ? ; $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) +) => { # [allow (warnings)] enum Fields { } # [allow (warnings)] impl Fields { fn selections () { $ (let _ = Fields :: $ field ;) + } } # [allow (warnings)] # [derive (std :: fmt :: Debug , Clone)] pub struct Data { pub id : i32 , pub hash : String , pub source_chain : String , pub dest_chain : String , pub delivery_type : i32 , pub created_at : i32 , pub height : i32 , $ (pub $ field : crate :: prisma :: deliveries :: include ! (@ field_type ; $ field $ (: $ selection_mode { $ ($ selections) + }) ?) ,) + } impl :: serde :: Serialize for Data { fn serialize < S > (& self , serializer : S) -> Result < S :: Ok , S :: Error > where S : :: serde :: Serializer , { use :: serde :: ser :: SerializeStruct ; let mut state = serializer . serialize_struct ("Data" , [$ (stringify ! ($ field) ,) + stringify ! (id) , stringify ! (hash) , stringify ! (source_chain) , stringify ! (dest_chain) , stringify ! (delivery_type) , stringify ! (created_at) , stringify ! (height)] . len ()) ? ; $ (state . serialize_field (crate :: prisma :: deliveries :: $ field :: NAME , & self . $ field) ? ;) * state . serialize_field (crate :: prisma :: deliveries :: id :: NAME , & self . id) ? ; state . serialize_field (crate :: prisma :: deliveries :: hash :: NAME , & self . hash) ? ; state . serialize_field (crate :: prisma :: deliveries :: source_chain :: NAME , & self . source_chain) ? ; state . serialize_field (crate :: prisma :: deliveries :: dest_chain :: NAME , & self . dest_chain) ? ; state . serialize_field (crate :: prisma :: deliveries :: delivery_type :: NAME , & self . delivery_type) ? ; state . serialize_field (crate :: prisma :: deliveries :: created_at :: NAME , & self . created_at) ? ; state . serialize_field (crate :: prisma :: deliveries :: height :: NAME , & self . height) ? ; state . end () } } impl < 'de > :: serde :: Deserialize < 'de > for Data { fn deserialize < D > (deserializer : D) -> Result < Self , D :: Error > where D : :: serde :: Deserializer < 'de > , { # [allow (warnings)] enum Field { $ ($ field) , + , id , hash , source_chain , dest_chain , delivery_type , created_at , height } impl < 'de > :: serde :: Deserialize < 'de > for Field { fn deserialize < D > (deserializer : D) -> Result < Field , D :: Error > where D : :: serde :: Deserializer < 'de > , { struct FieldVisitor ; impl < 'de > :: serde :: de :: Visitor < 'de > for FieldVisitor { type Value = Field ; fn expecting (& self , formatter : & mut :: std :: fmt :: Formatter) -> :: std :: fmt :: Result { formatter . write_str (& [$ (crate :: prisma :: deliveries :: $ field :: NAME) , + , crate :: prisma :: deliveries :: id :: NAME , crate :: prisma :: deliveries :: hash :: NAME , crate :: prisma :: deliveries :: source_chain :: NAME , crate :: prisma :: deliveries :: dest_chain :: NAME , crate :: prisma :: deliveries :: delivery_type :: NAME , crate :: prisma :: deliveries :: created_at :: NAME , crate :: prisma :: deliveries :: height :: NAME] . into_iter () . collect :: < Vec < _ >> () . join (", ")) } fn visit_str < E > (self , value : & str) -> Result < Field , E > where E : :: serde :: de :: Error , { match value { $ (crate :: prisma :: deliveries :: $ field :: NAME => Ok (Field :: $ field)) , * , crate :: prisma :: deliveries :: id :: NAME => Ok (Field :: id) , crate :: prisma :: deliveries :: hash :: NAME => Ok (Field :: hash) , crate :: prisma :: deliveries :: source_chain :: NAME => Ok (Field :: source_chain) , crate :: prisma :: deliveries :: dest_chain :: NAME => Ok (Field :: dest_chain) , crate :: prisma :: deliveries :: delivery_type :: NAME => Ok (Field :: delivery_type) , crate :: prisma :: deliveries :: created_at :: NAME => Ok (Field :: created_at) , crate :: prisma :: deliveries :: height :: NAME => Ok (Field :: height) , _ => Err (:: serde :: de :: Error :: unknown_field (value , FIELDS)) } } } deserializer . deserialize_identifier (FieldVisitor) } } struct DataVisitor ; impl < 'de > :: serde :: de :: Visitor < 'de > for DataVisitor { type Value = Data ; fn expecting (& self , formatter : & mut std :: fmt :: Formatter) -> std :: fmt :: Result { formatter . write_str ("struct Data") } fn visit_map < V > (self , mut map : V) -> Result < Data , V :: Error > where V : :: serde :: de :: MapAccess < 'de > , { $ (let mut $ field = None ;) * let mut id = None ; let mut hash = None ; let mut source_chain = None ; let mut dest_chain = None ; let mut delivery_type = None ; let mut created_at = None ; let mut height = None ; while let Some (key) = map . next_key () ? { match key { Field :: id => { if id . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: deliveries :: id :: NAME)) ; } id = Some (map . next_value () ?) ; } Field :: hash => { if hash . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: deliveries :: hash :: NAME)) ; } hash = Some (map . next_value () ?) ; } Field :: source_chain => { if source_chain . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: deliveries :: source_chain :: NAME)) ; } source_chain = Some (map . next_value () ?) ; } Field :: dest_chain => { if dest_chain . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: deliveries :: dest_chain :: NAME)) ; } dest_chain = Some (map . next_value () ?) ; } Field :: delivery_type => { if delivery_type . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: deliveries :: delivery_type :: NAME)) ; } delivery_type = Some (map . next_value () ?) ; } Field :: created_at => { if created_at . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: deliveries :: created_at :: NAME)) ; } created_at = Some (map . next_value () ?) ; } Field :: height => { if height . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: deliveries :: height :: NAME)) ; } height = Some (map . next_value () ?) ; } $ (Field :: $ field => { if $ field . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: deliveries :: $ field :: NAME)) ; } $ field = Some (map . next_value () ?) ; }) * } } $ (let $ field = $ field . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: deliveries :: $ field :: NAME)) ? ;) * let id = id . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: deliveries :: id :: NAME)) ? ; let hash = hash . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: deliveries :: hash :: NAME)) ? ; let source_chain = source_chain . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: deliveries :: source_chain :: NAME)) ? ; let dest_chain = dest_chain . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: deliveries :: dest_chain :: NAME)) ? ; let delivery_type = delivery_type . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: deliveries :: delivery_type :: NAME)) ? ; let created_at = created_at . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: deliveries :: created_at :: NAME)) ? ; let height = height . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: deliveries :: height :: NAME)) ? ; Ok (Data { id , hash , source_chain , dest_chain , delivery_type , created_at , height , $ ($ field) , * }) } } const FIELDS : & 'static [& 'static str] = & ["id" , "hash" , "source_chain" , "dest_chain" , "delivery_type" , "created_at" , "height"] ; deserializer . deserialize_struct ("Data" , FIELDS , DataVisitor) } } $ ($ (pub mod $ field { crate :: prisma :: deliveries :: $ selection_mode ! (@ field_module ; $ field : $ selection_mode { $ ($ selections) + }) ; }) ?) + } ; (@ field_type ; $ field : ident $ ($ tokens : tt) *) => { compile_error ! (stringify ! (Cannot include nonexistent relation $ field on model "Deliveries" , available relations are "")) } ; (@ field_module ; $ ($ tokens : tt) *) => { } ; (@ selection_field_to_selection_param ; $ ($ tokens : tt) *) => { compile_error ! (stringify ! ($ ($ tokens) *)) } ; (@ selections_to_params ; : $ macro_name : ident { $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) + }) => { [$ (crate :: prisma :: deliveries :: $ macro_name ! (@ selection_field_to_selection_param ; $ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) ,) +] } ; (@ filters_to_args ;) => { vec ! [] } ; (@ filters_to_args ; $ ($ t : tt) *) => { $ ($ t) * } ; (@ field_serde_name ; id) => { "id" } ; (@ field_serde_name ; hash) => { "hash" } ; (@ field_serde_name ; source_chain) => { "source_chain" } ; (@ field_serde_name ; dest_chain) => { "dest_chain" } ; (@ field_serde_name ; delivery_type) => { "delivery_type" } ; (@ field_serde_name ; created_at) => { "created_at" } ; (@ field_serde_name ; height) => { "height" } ; }
+	macro_rules ! _include_deliveries { ($ (($ ($ func_arg : ident : $ func_arg_ty : ty) , +) =>) ? $ module_name : ident { $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) + }) => { # [allow (warnings)] pub mod $ module_name { crate :: prisma :: deliveries :: include ! (@ definitions ; $ module_name ; $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) +) ; use super :: * ; pub struct Selection (Vec < :: prisma_client_rust :: Selection >) ; impl :: prisma_client_rust :: IncludeType for Selection { type Data = Data ; type ModelData = crate :: prisma :: deliveries :: Data ; fn to_selections (self) -> Vec < :: prisma_client_rust :: Selection > { self . 0 } } pub fn include ($ ($ ($ func_arg : $ func_arg_ty) , +) ?) -> Selection { Selection ([crate :: prisma :: deliveries :: include ! (@ selections_to_params ; : include { $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) + }) . into_iter () . map (| p | p . to_selection ()) . collect :: < Vec < _ >> () , < crate :: prisma :: deliveries :: Types as :: prisma_client_rust :: ModelTypes > :: scalar_selections ()] . into_iter () . flatten () . collect :: < Vec < _ >> ()) } } } ; ({ $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) + }) => { { crate :: prisma :: deliveries :: include ! (@ definitions ; ; $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) +) ; pub struct Selection (Vec < :: prisma_client_rust :: Selection >) ; impl :: prisma_client_rust :: IncludeType for Selection { type Data = Data ; type ModelData = crate :: prisma :: deliveries :: Data ; fn to_selections (self) -> Vec < :: prisma_client_rust :: Selection > { self . 0 } } Selection ([crate :: prisma :: deliveries :: include ! (@ selections_to_params ; : include { $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) + }) . into_iter () . map (| p | p . to_selection ()) . collect :: < Vec < _ >> () , < crate :: prisma :: deliveries :: Types as :: prisma_client_rust :: ModelTypes > :: scalar_selections ()] . into_iter () . flatten () . collect :: < Vec < _ >> ()) } } ; (@ definitions ; $ ($ module_name : ident) ? ; $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) +) => { # [allow (warnings)] enum Fields { } # [allow (warnings)] impl Fields { fn selections () { $ (let _ = Fields :: $ field ;) + } } # [allow (warnings)] # [derive (std :: fmt :: Debug , Clone)] pub struct Data { pub id : i32 , pub hash : String , pub source_chain : String , pub dest_chain : String , pub delivery_type : i32 , pub created_at : i32 , pub height : i32 , $ (pub $ field : crate :: prisma :: deliveries :: include ! (@ field_type ; $ field $ (: $ selection_mode { $ ($ selections) + }) ?) ,) + } impl :: serde :: Serialize for Data { fn serialize < S > (& self , serializer : S) -> Result < S :: Ok , S :: Error > where S : :: serde :: Serializer , { use :: serde :: ser :: SerializeStruct ; let mut state = serializer . serialize_struct ("Data" , [$ (stringify ! ($ field) ,) + stringify ! (id) , stringify ! (hash) , stringify ! (source_chain) , stringify ! (dest_chain) , stringify ! (delivery_type) , stringify ! (created_at) , stringify ! (height)] . len ()) ? ; $ (state . serialize_field (crate :: prisma :: deliveries :: $ field :: NAME , & self . $ field) ? ;) * state . serialize_field (crate :: prisma :: deliveries :: id :: NAME , & self . id) ? ; state . serialize_field (crate :: prisma :: deliveries :: hash :: NAME , & self . hash) ? ; state . serialize_field (crate :: prisma :: deliveries :: source_chain :: NAME , & self . source_chain) ? ; state . serialize_field (crate :: prisma :: deliveries :: dest_chain :: NAME , & self . dest_chain) ? ; state . serialize_field (crate :: prisma :: deliveries :: delivery_type :: NAME , & self . delivery_type) ? ; state . serialize_field (crate :: prisma :: deliveries :: created_at :: NAME , & self . created_at) ? ; state . serialize_field (crate :: prisma :: deliveries :: height :: NAME , & self . height) ? ; state . end () } } impl < 'de > :: serde :: Deserialize < 'de > for Data { fn deserialize < D > (deserializer : D) -> Result < Self , D :: Error > where D : :: serde :: Deserializer < 'de > , { # [allow (warnings)] enum Field { $ ($ field) , + , id , hash , source_chain , dest_chain , delivery_type , created_at , height } impl < 'de > :: serde :: Deserialize < 'de > for Field { fn deserialize < D > (deserializer : D) -> Result < Field , D :: Error > where D : :: serde :: Deserializer < 'de > , { struct FieldVisitor ; impl < 'de > :: serde :: de :: Visitor < 'de > for FieldVisitor { type Value = Field ; fn expecting (& self , formatter : & mut :: std :: fmt :: Formatter) -> :: std :: fmt :: Result { formatter . write_str (& [$ (crate :: prisma :: deliveries :: $ field :: NAME) , + , crate :: prisma :: deliveries :: id :: NAME , crate :: prisma :: deliveries :: hash :: NAME , crate :: prisma :: deliveries :: source_chain :: NAME , crate :: prisma :: deliveries :: dest_chain :: NAME , crate :: prisma :: deliveries :: delivery_type :: NAME , crate :: prisma :: deliveries :: created_at :: NAME , crate :: prisma :: deliveries :: height :: NAME] . into_iter () . collect :: < Vec < _ >> () . join (", ")) } fn visit_str < E > (self , value : & str) -> Result < Field , E > where E : :: serde :: de :: Error , { match value { $ (crate :: prisma :: deliveries :: $ field :: NAME => Ok (Field :: $ field)) , * , crate :: prisma :: deliveries :: id :: NAME => Ok (Field :: id) , crate :: prisma :: deliveries :: hash :: NAME => Ok (Field :: hash) , crate :: prisma :: deliveries :: source_chain :: NAME => Ok (Field :: source_chain) , crate :: prisma :: deliveries :: dest_chain :: NAME => Ok (Field :: dest_chain) , crate :: prisma :: deliveries :: delivery_type :: NAME => Ok (Field :: delivery_type) , crate :: prisma :: deliveries :: created_at :: NAME => Ok (Field :: created_at) , crate :: prisma :: deliveries :: height :: NAME => Ok (Field :: height) , _ => Err (:: serde :: de :: Error :: unknown_field (value , FIELDS)) , } } } deserializer . deserialize_identifier (FieldVisitor) } } struct DataVisitor ; impl < 'de > :: serde :: de :: Visitor < 'de > for DataVisitor { type Value = Data ; fn expecting (& self , formatter : & mut std :: fmt :: Formatter) -> std :: fmt :: Result { formatter . write_str ("struct Data") } fn visit_map < V > (self , mut map : V) -> Result < Data , V :: Error > where V : :: serde :: de :: MapAccess < 'de > , { $ (let mut $ field = None ;) * let mut id = None ; let mut hash = None ; let mut source_chain = None ; let mut dest_chain = None ; let mut delivery_type = None ; let mut created_at = None ; let mut height = None ; while let Some (key) = map . next_key () ? { match key { Field :: id => { if id . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: deliveries :: id :: NAME)) ; } id = Some (map . next_value () ?) ; } Field :: hash => { if hash . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: deliveries :: hash :: NAME)) ; } hash = Some (map . next_value () ?) ; } Field :: source_chain => { if source_chain . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: deliveries :: source_chain :: NAME)) ; } source_chain = Some (map . next_value () ?) ; } Field :: dest_chain => { if dest_chain . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: deliveries :: dest_chain :: NAME)) ; } dest_chain = Some (map . next_value () ?) ; } Field :: delivery_type => { if delivery_type . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: deliveries :: delivery_type :: NAME)) ; } delivery_type = Some (map . next_value () ?) ; } Field :: created_at => { if created_at . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: deliveries :: created_at :: NAME)) ; } created_at = Some (map . next_value () ?) ; } Field :: height => { if height . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: deliveries :: height :: NAME)) ; } height = Some (map . next_value () ?) ; } $ (Field :: $ field => { if $ field . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: deliveries :: $ field :: NAME)) ; } $ field = Some (map . next_value () ?) ; }) * } } $ (let $ field = $ field . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: deliveries :: $ field :: NAME)) ? ;) * let id = id . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: deliveries :: id :: NAME)) ? ; let hash = hash . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: deliveries :: hash :: NAME)) ? ; let source_chain = source_chain . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: deliveries :: source_chain :: NAME)) ? ; let dest_chain = dest_chain . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: deliveries :: dest_chain :: NAME)) ? ; let delivery_type = delivery_type . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: deliveries :: delivery_type :: NAME)) ? ; let created_at = created_at . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: deliveries :: created_at :: NAME)) ? ; let height = height . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: deliveries :: height :: NAME)) ? ; Ok (Data { id , hash , source_chain , dest_chain , delivery_type , created_at , height , $ ($ field) , * }) } } const FIELDS : & 'static [& 'static str] = & ["id" , "hash" , "source_chain" , "dest_chain" , "delivery_type" , "created_at" , "height"] ; deserializer . deserialize_struct ("Data" , FIELDS , DataVisitor) } } $ ($ (pub mod $ field { crate :: prisma :: deliveries :: $ selection_mode ! (@ field_module ; $ field : $ selection_mode { $ ($ selections) + }) ; }) ?) + } ; (@ field_type ; $ field : ident $ ($ tokens : tt) *) => { compile_error ! (stringify ! (Cannot include nonexistent relation $ field on model "Deliveries" , available relations are "")) } ; (@ field_module ; $ ($ tokens : tt) *) => { } ; (@ selection_field_to_selection_param ; $ ($ tokens : tt) *) => { compile_error ! (stringify ! ($ ($ tokens) *)) } ; (@ selections_to_params ; : $ macro_name : ident { $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) + }) => { [$ (crate :: prisma :: deliveries :: $ macro_name ! (@ selection_field_to_selection_param ; $ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) ,) +] } ; (@ filters_to_args ;) => { vec ! [] } ; (@ filters_to_args ; $ ($ t : tt) *) => { $ ($ t) * } ; (@ field_serde_name ; id) => { "id" } ; (@ field_serde_name ; hash) => { "hash" } ; (@ field_serde_name ; source_chain) => { "source_chain" } ; (@ field_serde_name ; dest_chain) => { "dest_chain" } ; (@ field_serde_name ; delivery_type) => { "delivery_type" } ; (@ field_serde_name ; created_at) => { "created_at" } ; (@ field_serde_name ; height) => { "height" } ; }
 	pub use _include_deliveries as include;
 	pub enum IncludeParam {
 		Id(id::Include),
@@ -1275,7 +1275,7 @@ pub mod pending_withdrawal {
 		(dest, encoded, _params)
 	}
 	#[macro_export]
-	macro_rules ! _select_pending_withdrawal { ($ (($ ($ func_arg : ident : $ func_arg_ty : ty) , +) =>) ? $ module_name : ident { $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) + }) => { # [allow (warnings)] pub mod $ module_name { crate :: prisma :: pending_withdrawal :: select ! (@ definitions ; $ module_name ; $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) +) ; use super :: * ; pub struct Selection (Vec < :: prisma_client_rust :: Selection >) ; impl :: prisma_client_rust :: SelectType for Selection { type Data = Data ; type ModelData = crate :: prisma :: pending_withdrawal :: Data ; fn to_selections (self) -> Vec < :: prisma_client_rust :: Selection > { self . 0 } } pub fn select ($ ($ ($ func_arg : $ func_arg_ty) , +) ?) -> Selection { Selection ([crate :: prisma :: pending_withdrawal :: select ! (@ selections_to_params ; : select { $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) + }) . into_iter () . map (| p | p . to_selection ()) . collect :: < Vec < _ >> () ,] . into_iter () . flatten () . collect :: < Vec < _ >> ()) } } } ; ({ $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) + }) => { { crate :: prisma :: pending_withdrawal :: select ! (@ definitions ; ; $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) +) ; pub struct Selection (Vec < :: prisma_client_rust :: Selection >) ; impl :: prisma_client_rust :: SelectType for Selection { type Data = Data ; type ModelData = crate :: prisma :: pending_withdrawal :: Data ; fn to_selections (self) -> Vec < :: prisma_client_rust :: Selection > { self . 0 } } Selection ([crate :: prisma :: pending_withdrawal :: select ! (@ selections_to_params ; : select { $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) + }) . into_iter () . map (| p | p . to_selection ()) . collect :: < Vec < _ >> () ,] . into_iter () . flatten () . collect :: < Vec < _ >> ()) } } ; (@ definitions ; $ ($ module_name : ident) ? ; $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) +) => { # [allow (warnings)] enum Fields { id , dest , encoded } # [allow (warnings)] impl Fields { fn selections () { $ (let _ = Fields :: $ field ;) + } } # [allow (warnings)] # [derive (std :: fmt :: Debug , Clone)] pub struct Data { $ (pub $ field : crate :: prisma :: pending_withdrawal :: select ! (@ field_type ; $ field $ (: $ selection_mode { $ ($ selections) + }) ?) ,) + } impl :: serde :: Serialize for Data { fn serialize < S > (& self , serializer : S) -> Result < S :: Ok , S :: Error > where S : :: serde :: Serializer , { use :: serde :: ser :: SerializeStruct ; let mut state = serializer . serialize_struct ("Data" , [$ (stringify ! ($ field) ,) +] . len ()) ? ; $ (state . serialize_field (crate :: prisma :: pending_withdrawal :: $ field :: NAME , & self . $ field) ? ;) * state . end () } } impl < 'de > :: serde :: Deserialize < 'de > for Data { fn deserialize < D > (deserializer : D) -> Result < Self , D :: Error > where D : :: serde :: Deserializer < 'de > , { # [allow (warnings)] enum Field { $ ($ field) , + } impl < 'de > :: serde :: Deserialize < 'de > for Field { fn deserialize < D > (deserializer : D) -> Result < Field , D :: Error > where D : :: serde :: Deserializer < 'de > , { struct FieldVisitor ; impl < 'de > :: serde :: de :: Visitor < 'de > for FieldVisitor { type Value = Field ; fn expecting (& self , formatter : & mut :: std :: fmt :: Formatter) -> :: std :: fmt :: Result { formatter . write_str (& [$ (crate :: prisma :: pending_withdrawal :: $ field :: NAME) , + ,] . into_iter () . collect :: < Vec < _ >> () . join (", ")) } fn visit_str < E > (self , value : & str) -> Result < Field , E > where E : :: serde :: de :: Error , { match value { $ (crate :: prisma :: pending_withdrawal :: $ field :: NAME => Ok (Field :: $ field)) , * , _ => Err (:: serde :: de :: Error :: unknown_field (value , FIELDS)) } } } deserializer . deserialize_identifier (FieldVisitor) } } struct DataVisitor ; impl < 'de > :: serde :: de :: Visitor < 'de > for DataVisitor { type Value = Data ; fn expecting (& self , formatter : & mut std :: fmt :: Formatter) -> std :: fmt :: Result { formatter . write_str ("struct Data") } fn visit_map < V > (self , mut map : V) -> Result < Data , V :: Error > where V : :: serde :: de :: MapAccess < 'de > , { $ (let mut $ field = None ;) * while let Some (key) = map . next_key () ? { match key { $ (Field :: $ field => { if $ field . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: pending_withdrawal :: $ field :: NAME)) ; } $ field = Some (map . next_value () ?) ; }) * } } $ (let $ field = $ field . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: pending_withdrawal :: $ field :: NAME)) ? ;) * Ok (Data { $ ($ field) , * }) } } const FIELDS : & 'static [& 'static str] = & ["id" , "dest" , "encoded"] ; deserializer . deserialize_struct ("Data" , FIELDS , DataVisitor) } } $ ($ (pub mod $ field { crate :: prisma :: pending_withdrawal :: $ selection_mode ! (@ field_module ; $ field : $ selection_mode { $ ($ selections) + }) ; }) ?) + } ; (@ field_type ; id) => { i32 } ; (@ field_type ; dest) => { String } ; (@ field_type ; encoded) => { Vec < u8 > } ; (@ field_type ; $ field : ident $ ($ tokens : tt) *) => { compile_error ! (stringify ! (Cannot include nonexistent relation $ field on model "PendingWithdrawal" , available relations are "id, dest, encoded")) } ; (@ field_module ; $ ($ tokens : tt) *) => { } ; (@ selection_field_to_selection_param ; id) => { Into :: < crate :: prisma :: pending_withdrawal :: SelectParam > :: into (crate :: prisma :: pending_withdrawal :: id :: Select) } ; (@ selection_field_to_selection_param ; dest) => { Into :: < crate :: prisma :: pending_withdrawal :: SelectParam > :: into (crate :: prisma :: pending_withdrawal :: dest :: Select) } ; (@ selection_field_to_selection_param ; encoded) => { Into :: < crate :: prisma :: pending_withdrawal :: SelectParam > :: into (crate :: prisma :: pending_withdrawal :: encoded :: Select) } ; (@ selection_field_to_selection_param ; $ ($ tokens : tt) *) => { compile_error ! (stringify ! ($ ($ tokens) *)) } ; (@ selections_to_params ; : $ macro_name : ident { $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) + }) => { [$ (crate :: prisma :: pending_withdrawal :: $ macro_name ! (@ selection_field_to_selection_param ; $ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) ,) +] } ; (@ filters_to_args ;) => { vec ! [] } ; (@ filters_to_args ; $ ($ t : tt) *) => { $ ($ t) * } ; (@ field_serde_name ; id) => { "id" } ; (@ field_serde_name ; dest) => { "dest" } ; (@ field_serde_name ; encoded) => { "encoded" } ; }
+	macro_rules ! _select_pending_withdrawal { ($ (($ ($ func_arg : ident : $ func_arg_ty : ty) , +) =>) ? $ module_name : ident { $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) + }) => { # [allow (warnings)] pub mod $ module_name { crate :: prisma :: pending_withdrawal :: select ! (@ definitions ; $ module_name ; $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) +) ; use super :: * ; pub struct Selection (Vec < :: prisma_client_rust :: Selection >) ; impl :: prisma_client_rust :: SelectType for Selection { type Data = Data ; type ModelData = crate :: prisma :: pending_withdrawal :: Data ; fn to_selections (self) -> Vec < :: prisma_client_rust :: Selection > { self . 0 } } pub fn select ($ ($ ($ func_arg : $ func_arg_ty) , +) ?) -> Selection { Selection ([crate :: prisma :: pending_withdrawal :: select ! (@ selections_to_params ; : select { $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) + }) . into_iter () . map (| p | p . to_selection ()) . collect :: < Vec < _ >> () ,] . into_iter () . flatten () . collect :: < Vec < _ >> ()) } } } ; ({ $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) + }) => { { crate :: prisma :: pending_withdrawal :: select ! (@ definitions ; ; $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) +) ; pub struct Selection (Vec < :: prisma_client_rust :: Selection >) ; impl :: prisma_client_rust :: SelectType for Selection { type Data = Data ; type ModelData = crate :: prisma :: pending_withdrawal :: Data ; fn to_selections (self) -> Vec < :: prisma_client_rust :: Selection > { self . 0 } } Selection ([crate :: prisma :: pending_withdrawal :: select ! (@ selections_to_params ; : select { $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) + }) . into_iter () . map (| p | p . to_selection ()) . collect :: < Vec < _ >> () ,] . into_iter () . flatten () . collect :: < Vec < _ >> ()) } } ; (@ definitions ; $ ($ module_name : ident) ? ; $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) +) => { # [allow (warnings)] enum Fields { id , dest , encoded } # [allow (warnings)] impl Fields { fn selections () { $ (let _ = Fields :: $ field ;) + } } # [allow (warnings)] # [derive (std :: fmt :: Debug , Clone)] pub struct Data { $ (pub $ field : crate :: prisma :: pending_withdrawal :: select ! (@ field_type ; $ field $ (: $ selection_mode { $ ($ selections) + }) ?) ,) + } impl :: serde :: Serialize for Data { fn serialize < S > (& self , serializer : S) -> Result < S :: Ok , S :: Error > where S : :: serde :: Serializer , { use :: serde :: ser :: SerializeStruct ; let mut state = serializer . serialize_struct ("Data" , [$ (stringify ! ($ field) ,) +] . len ()) ? ; $ (state . serialize_field (crate :: prisma :: pending_withdrawal :: $ field :: NAME , & self . $ field) ? ;) * state . end () } } impl < 'de > :: serde :: Deserialize < 'de > for Data { fn deserialize < D > (deserializer : D) -> Result < Self , D :: Error > where D : :: serde :: Deserializer < 'de > , { # [allow (warnings)] enum Field { $ ($ field) , + , } impl < 'de > :: serde :: Deserialize < 'de > for Field { fn deserialize < D > (deserializer : D) -> Result < Field , D :: Error > where D : :: serde :: Deserializer < 'de > , { struct FieldVisitor ; impl < 'de > :: serde :: de :: Visitor < 'de > for FieldVisitor { type Value = Field ; fn expecting (& self , formatter : & mut :: std :: fmt :: Formatter) -> :: std :: fmt :: Result { formatter . write_str (& [$ (crate :: prisma :: pending_withdrawal :: $ field :: NAME) , + ,] . into_iter () . collect :: < Vec < _ >> () . join (", ")) } fn visit_str < E > (self , value : & str) -> Result < Field , E > where E : :: serde :: de :: Error , { match value { $ (crate :: prisma :: pending_withdrawal :: $ field :: NAME => Ok (Field :: $ field)) , * , _ => Err (:: serde :: de :: Error :: unknown_field (value , FIELDS)) , } } } deserializer . deserialize_identifier (FieldVisitor) } } struct DataVisitor ; impl < 'de > :: serde :: de :: Visitor < 'de > for DataVisitor { type Value = Data ; fn expecting (& self , formatter : & mut std :: fmt :: Formatter) -> std :: fmt :: Result { formatter . write_str ("struct Data") } fn visit_map < V > (self , mut map : V) -> Result < Data , V :: Error > where V : :: serde :: de :: MapAccess < 'de > , { $ (let mut $ field = None ;) * while let Some (key) = map . next_key () ? { match key { $ (Field :: $ field => { if $ field . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: pending_withdrawal :: $ field :: NAME)) ; } $ field = Some (map . next_value () ?) ; }) * } } $ (let $ field = $ field . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: pending_withdrawal :: $ field :: NAME)) ? ;) * Ok (Data { $ ($ field) , * }) } } const FIELDS : & 'static [& 'static str] = & ["id" , "dest" , "encoded"] ; deserializer . deserialize_struct ("Data" , FIELDS , DataVisitor) } } $ ($ (pub mod $ field { crate :: prisma :: pending_withdrawal :: $ selection_mode ! (@ field_module ; $ field : $ selection_mode { $ ($ selections) + }) ; }) ?) + } ; (@ field_type ; id) => { i32 } ; (@ field_type ; dest) => { String } ; (@ field_type ; encoded) => { Vec < u8 > } ; (@ field_type ; $ field : ident $ ($ tokens : tt) *) => { compile_error ! (stringify ! (Cannot include nonexistent relation $ field on model "PendingWithdrawal" , available relations are "id, dest, encoded")) } ; (@ field_module ; $ ($ tokens : tt) *) => { } ; (@ selection_field_to_selection_param ; id) => { Into :: < crate :: prisma :: pending_withdrawal :: SelectParam > :: into (crate :: prisma :: pending_withdrawal :: id :: Select) } ; (@ selection_field_to_selection_param ; dest) => { Into :: < crate :: prisma :: pending_withdrawal :: SelectParam > :: into (crate :: prisma :: pending_withdrawal :: dest :: Select) } ; (@ selection_field_to_selection_param ; encoded) => { Into :: < crate :: prisma :: pending_withdrawal :: SelectParam > :: into (crate :: prisma :: pending_withdrawal :: encoded :: Select) } ; (@ selection_field_to_selection_param ; $ ($ tokens : tt) *) => { compile_error ! (stringify ! ($ ($ tokens) *)) } ; (@ selections_to_params ; : $ macro_name : ident { $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) + }) => { [$ (crate :: prisma :: pending_withdrawal :: $ macro_name ! (@ selection_field_to_selection_param ; $ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) ,) +] } ; (@ filters_to_args ;) => { vec ! [] } ; (@ filters_to_args ; $ ($ t : tt) *) => { $ ($ t) * } ; (@ field_serde_name ; id) => { "id" } ; (@ field_serde_name ; dest) => { "dest" } ; (@ field_serde_name ; encoded) => { "encoded" } ; }
 	pub use _select_pending_withdrawal as select;
 	pub enum SelectParam {
 		Id(id::Select),
@@ -1292,7 +1292,7 @@ pub mod pending_withdrawal {
 		}
 	}
 	#[macro_export]
-	macro_rules ! _include_pending_withdrawal { ($ (($ ($ func_arg : ident : $ func_arg_ty : ty) , +) =>) ? $ module_name : ident { $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) + }) => { # [allow (warnings)] pub mod $ module_name { crate :: prisma :: pending_withdrawal :: include ! (@ definitions ; $ module_name ; $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) +) ; use super :: * ; pub struct Selection (Vec < :: prisma_client_rust :: Selection >) ; impl :: prisma_client_rust :: IncludeType for Selection { type Data = Data ; type ModelData = crate :: prisma :: pending_withdrawal :: Data ; fn to_selections (self) -> Vec < :: prisma_client_rust :: Selection > { self . 0 } } pub fn include ($ ($ ($ func_arg : $ func_arg_ty) , +) ?) -> Selection { Selection ([crate :: prisma :: pending_withdrawal :: include ! (@ selections_to_params ; : include { $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) + }) . into_iter () . map (| p | p . to_selection ()) . collect :: < Vec < _ >> () , < crate :: prisma :: pending_withdrawal :: Types as :: prisma_client_rust :: ModelTypes > :: scalar_selections ()] . into_iter () . flatten () . collect :: < Vec < _ >> ()) } } } ; ({ $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) + }) => { { crate :: prisma :: pending_withdrawal :: include ! (@ definitions ; ; $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) +) ; pub struct Selection (Vec < :: prisma_client_rust :: Selection >) ; impl :: prisma_client_rust :: IncludeType for Selection { type Data = Data ; type ModelData = crate :: prisma :: pending_withdrawal :: Data ; fn to_selections (self) -> Vec < :: prisma_client_rust :: Selection > { self . 0 } } Selection ([crate :: prisma :: pending_withdrawal :: include ! (@ selections_to_params ; : include { $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) + }) . into_iter () . map (| p | p . to_selection ()) . collect :: < Vec < _ >> () , < crate :: prisma :: pending_withdrawal :: Types as :: prisma_client_rust :: ModelTypes > :: scalar_selections ()] . into_iter () . flatten () . collect :: < Vec < _ >> ()) } } ; (@ definitions ; $ ($ module_name : ident) ? ; $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) +) => { # [allow (warnings)] enum Fields { } # [allow (warnings)] impl Fields { fn selections () { $ (let _ = Fields :: $ field ;) + } } # [allow (warnings)] # [derive (std :: fmt :: Debug , Clone)] pub struct Data { pub id : i32 , pub dest : String , pub encoded : Vec < u8 > , $ (pub $ field : crate :: prisma :: pending_withdrawal :: include ! (@ field_type ; $ field $ (: $ selection_mode { $ ($ selections) + }) ?) ,) + } impl :: serde :: Serialize for Data { fn serialize < S > (& self , serializer : S) -> Result < S :: Ok , S :: Error > where S : :: serde :: Serializer , { use :: serde :: ser :: SerializeStruct ; let mut state = serializer . serialize_struct ("Data" , [$ (stringify ! ($ field) ,) + stringify ! (id) , stringify ! (dest) , stringify ! (encoded)] . len ()) ? ; $ (state . serialize_field (crate :: prisma :: pending_withdrawal :: $ field :: NAME , & self . $ field) ? ;) * state . serialize_field (crate :: prisma :: pending_withdrawal :: id :: NAME , & self . id) ? ; state . serialize_field (crate :: prisma :: pending_withdrawal :: dest :: NAME , & self . dest) ? ; state . serialize_field (crate :: prisma :: pending_withdrawal :: encoded :: NAME , & self . encoded) ? ; state . end () } } impl < 'de > :: serde :: Deserialize < 'de > for Data { fn deserialize < D > (deserializer : D) -> Result < Self , D :: Error > where D : :: serde :: Deserializer < 'de > , { # [allow (warnings)] enum Field { $ ($ field) , + , id , dest , encoded } impl < 'de > :: serde :: Deserialize < 'de > for Field { fn deserialize < D > (deserializer : D) -> Result < Field , D :: Error > where D : :: serde :: Deserializer < 'de > , { struct FieldVisitor ; impl < 'de > :: serde :: de :: Visitor < 'de > for FieldVisitor { type Value = Field ; fn expecting (& self , formatter : & mut :: std :: fmt :: Formatter) -> :: std :: fmt :: Result { formatter . write_str (& [$ (crate :: prisma :: pending_withdrawal :: $ field :: NAME) , + , crate :: prisma :: pending_withdrawal :: id :: NAME , crate :: prisma :: pending_withdrawal :: dest :: NAME , crate :: prisma :: pending_withdrawal :: encoded :: NAME] . into_iter () . collect :: < Vec < _ >> () . join (", ")) } fn visit_str < E > (self , value : & str) -> Result < Field , E > where E : :: serde :: de :: Error , { match value { $ (crate :: prisma :: pending_withdrawal :: $ field :: NAME => Ok (Field :: $ field)) , * , crate :: prisma :: pending_withdrawal :: id :: NAME => Ok (Field :: id) , crate :: prisma :: pending_withdrawal :: dest :: NAME => Ok (Field :: dest) , crate :: prisma :: pending_withdrawal :: encoded :: NAME => Ok (Field :: encoded) , _ => Err (:: serde :: de :: Error :: unknown_field (value , FIELDS)) } } } deserializer . deserialize_identifier (FieldVisitor) } } struct DataVisitor ; impl < 'de > :: serde :: de :: Visitor < 'de > for DataVisitor { type Value = Data ; fn expecting (& self , formatter : & mut std :: fmt :: Formatter) -> std :: fmt :: Result { formatter . write_str ("struct Data") } fn visit_map < V > (self , mut map : V) -> Result < Data , V :: Error > where V : :: serde :: de :: MapAccess < 'de > , { $ (let mut $ field = None ;) * let mut id = None ; let mut dest = None ; let mut encoded = None ; while let Some (key) = map . next_key () ? { match key { Field :: id => { if id . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: pending_withdrawal :: id :: NAME)) ; } id = Some (map . next_value () ?) ; } Field :: dest => { if dest . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: pending_withdrawal :: dest :: NAME)) ; } dest = Some (map . next_value () ?) ; } Field :: encoded => { if encoded . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: pending_withdrawal :: encoded :: NAME)) ; } encoded = Some (map . next_value () ?) ; } $ (Field :: $ field => { if $ field . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: pending_withdrawal :: $ field :: NAME)) ; } $ field = Some (map . next_value () ?) ; }) * } } $ (let $ field = $ field . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: pending_withdrawal :: $ field :: NAME)) ? ;) * let id = id . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: pending_withdrawal :: id :: NAME)) ? ; let dest = dest . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: pending_withdrawal :: dest :: NAME)) ? ; let encoded = encoded . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: pending_withdrawal :: encoded :: NAME)) ? ; Ok (Data { id , dest , encoded , $ ($ field) , * }) } } const FIELDS : & 'static [& 'static str] = & ["id" , "dest" , "encoded"] ; deserializer . deserialize_struct ("Data" , FIELDS , DataVisitor) } } $ ($ (pub mod $ field { crate :: prisma :: pending_withdrawal :: $ selection_mode ! (@ field_module ; $ field : $ selection_mode { $ ($ selections) + }) ; }) ?) + } ; (@ field_type ; $ field : ident $ ($ tokens : tt) *) => { compile_error ! (stringify ! (Cannot include nonexistent relation $ field on model "PendingWithdrawal" , available relations are "")) } ; (@ field_module ; $ ($ tokens : tt) *) => { } ; (@ selection_field_to_selection_param ; $ ($ tokens : tt) *) => { compile_error ! (stringify ! ($ ($ tokens) *)) } ; (@ selections_to_params ; : $ macro_name : ident { $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) + }) => { [$ (crate :: prisma :: pending_withdrawal :: $ macro_name ! (@ selection_field_to_selection_param ; $ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) ,) +] } ; (@ filters_to_args ;) => { vec ! [] } ; (@ filters_to_args ; $ ($ t : tt) *) => { $ ($ t) * } ; (@ field_serde_name ; id) => { "id" } ; (@ field_serde_name ; dest) => { "dest" } ; (@ field_serde_name ; encoded) => { "encoded" } ; }
+	macro_rules ! _include_pending_withdrawal { ($ (($ ($ func_arg : ident : $ func_arg_ty : ty) , +) =>) ? $ module_name : ident { $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) + }) => { # [allow (warnings)] pub mod $ module_name { crate :: prisma :: pending_withdrawal :: include ! (@ definitions ; $ module_name ; $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) +) ; use super :: * ; pub struct Selection (Vec < :: prisma_client_rust :: Selection >) ; impl :: prisma_client_rust :: IncludeType for Selection { type Data = Data ; type ModelData = crate :: prisma :: pending_withdrawal :: Data ; fn to_selections (self) -> Vec < :: prisma_client_rust :: Selection > { self . 0 } } pub fn include ($ ($ ($ func_arg : $ func_arg_ty) , +) ?) -> Selection { Selection ([crate :: prisma :: pending_withdrawal :: include ! (@ selections_to_params ; : include { $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) + }) . into_iter () . map (| p | p . to_selection ()) . collect :: < Vec < _ >> () , < crate :: prisma :: pending_withdrawal :: Types as :: prisma_client_rust :: ModelTypes > :: scalar_selections ()] . into_iter () . flatten () . collect :: < Vec < _ >> ()) } } } ; ({ $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) + }) => { { crate :: prisma :: pending_withdrawal :: include ! (@ definitions ; ; $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) +) ; pub struct Selection (Vec < :: prisma_client_rust :: Selection >) ; impl :: prisma_client_rust :: IncludeType for Selection { type Data = Data ; type ModelData = crate :: prisma :: pending_withdrawal :: Data ; fn to_selections (self) -> Vec < :: prisma_client_rust :: Selection > { self . 0 } } Selection ([crate :: prisma :: pending_withdrawal :: include ! (@ selections_to_params ; : include { $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) + }) . into_iter () . map (| p | p . to_selection ()) . collect :: < Vec < _ >> () , < crate :: prisma :: pending_withdrawal :: Types as :: prisma_client_rust :: ModelTypes > :: scalar_selections ()] . into_iter () . flatten () . collect :: < Vec < _ >> ()) } } ; (@ definitions ; $ ($ module_name : ident) ? ; $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) +) => { # [allow (warnings)] enum Fields { } # [allow (warnings)] impl Fields { fn selections () { $ (let _ = Fields :: $ field ;) + } } # [allow (warnings)] # [derive (std :: fmt :: Debug , Clone)] pub struct Data { pub id : i32 , pub dest : String , pub encoded : Vec < u8 > , $ (pub $ field : crate :: prisma :: pending_withdrawal :: include ! (@ field_type ; $ field $ (: $ selection_mode { $ ($ selections) + }) ?) ,) + } impl :: serde :: Serialize for Data { fn serialize < S > (& self , serializer : S) -> Result < S :: Ok , S :: Error > where S : :: serde :: Serializer , { use :: serde :: ser :: SerializeStruct ; let mut state = serializer . serialize_struct ("Data" , [$ (stringify ! ($ field) ,) + stringify ! (id) , stringify ! (dest) , stringify ! (encoded)] . len ()) ? ; $ (state . serialize_field (crate :: prisma :: pending_withdrawal :: $ field :: NAME , & self . $ field) ? ;) * state . serialize_field (crate :: prisma :: pending_withdrawal :: id :: NAME , & self . id) ? ; state . serialize_field (crate :: prisma :: pending_withdrawal :: dest :: NAME , & self . dest) ? ; state . serialize_field (crate :: prisma :: pending_withdrawal :: encoded :: NAME , & self . encoded) ? ; state . end () } } impl < 'de > :: serde :: Deserialize < 'de > for Data { fn deserialize < D > (deserializer : D) -> Result < Self , D :: Error > where D : :: serde :: Deserializer < 'de > , { # [allow (warnings)] enum Field { $ ($ field) , + , id , dest , encoded } impl < 'de > :: serde :: Deserialize < 'de > for Field { fn deserialize < D > (deserializer : D) -> Result < Field , D :: Error > where D : :: serde :: Deserializer < 'de > , { struct FieldVisitor ; impl < 'de > :: serde :: de :: Visitor < 'de > for FieldVisitor { type Value = Field ; fn expecting (& self , formatter : & mut :: std :: fmt :: Formatter) -> :: std :: fmt :: Result { formatter . write_str (& [$ (crate :: prisma :: pending_withdrawal :: $ field :: NAME) , + , crate :: prisma :: pending_withdrawal :: id :: NAME , crate :: prisma :: pending_withdrawal :: dest :: NAME , crate :: prisma :: pending_withdrawal :: encoded :: NAME] . into_iter () . collect :: < Vec < _ >> () . join (", ")) } fn visit_str < E > (self , value : & str) -> Result < Field , E > where E : :: serde :: de :: Error , { match value { $ (crate :: prisma :: pending_withdrawal :: $ field :: NAME => Ok (Field :: $ field)) , * , crate :: prisma :: pending_withdrawal :: id :: NAME => Ok (Field :: id) , crate :: prisma :: pending_withdrawal :: dest :: NAME => Ok (Field :: dest) , crate :: prisma :: pending_withdrawal :: encoded :: NAME => Ok (Field :: encoded) , _ => Err (:: serde :: de :: Error :: unknown_field (value , FIELDS)) , } } } deserializer . deserialize_identifier (FieldVisitor) } } struct DataVisitor ; impl < 'de > :: serde :: de :: Visitor < 'de > for DataVisitor { type Value = Data ; fn expecting (& self , formatter : & mut std :: fmt :: Formatter) -> std :: fmt :: Result { formatter . write_str ("struct Data") } fn visit_map < V > (self , mut map : V) -> Result < Data , V :: Error > where V : :: serde :: de :: MapAccess < 'de > , { $ (let mut $ field = None ;) * let mut id = None ; let mut dest = None ; let mut encoded = None ; while let Some (key) = map . next_key () ? { match key { Field :: id => { if id . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: pending_withdrawal :: id :: NAME)) ; } id = Some (map . next_value () ?) ; } Field :: dest => { if dest . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: pending_withdrawal :: dest :: NAME)) ; } dest = Some (map . next_value () ?) ; } Field :: encoded => { if encoded . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: pending_withdrawal :: encoded :: NAME)) ; } encoded = Some (map . next_value () ?) ; } $ (Field :: $ field => { if $ field . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: pending_withdrawal :: $ field :: NAME)) ; } $ field = Some (map . next_value () ?) ; }) * } } $ (let $ field = $ field . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: pending_withdrawal :: $ field :: NAME)) ? ;) * let id = id . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: pending_withdrawal :: id :: NAME)) ? ; let dest = dest . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: pending_withdrawal :: dest :: NAME)) ? ; let encoded = encoded . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: pending_withdrawal :: encoded :: NAME)) ? ; Ok (Data { id , dest , encoded , $ ($ field) , * }) } } const FIELDS : & 'static [& 'static str] = & ["id" , "dest" , "encoded"] ; deserializer . deserialize_struct ("Data" , FIELDS , DataVisitor) } } $ ($ (pub mod $ field { crate :: prisma :: pending_withdrawal :: $ selection_mode ! (@ field_module ; $ field : $ selection_mode { $ ($ selections) + }) ; }) ?) + } ; (@ field_type ; $ field : ident $ ($ tokens : tt) *) => { compile_error ! (stringify ! (Cannot include nonexistent relation $ field on model "PendingWithdrawal" , available relations are "")) } ; (@ field_module ; $ ($ tokens : tt) *) => { } ; (@ selection_field_to_selection_param ; $ ($ tokens : tt) *) => { compile_error ! (stringify ! ($ ($ tokens) *)) } ; (@ selections_to_params ; : $ macro_name : ident { $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) + }) => { [$ (crate :: prisma :: pending_withdrawal :: $ macro_name ! (@ selection_field_to_selection_param ; $ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) ,) +] } ; (@ filters_to_args ;) => { vec ! [] } ; (@ filters_to_args ; $ ($ t : tt) *) => { $ ($ t) * } ; (@ field_serde_name ; id) => { "id" } ; (@ field_serde_name ; dest) => { "dest" } ; (@ field_serde_name ; encoded) => { "encoded" } ; }
 	pub use _include_pending_withdrawal as include;
 	pub enum IncludeParam {
 		Id(id::Include),
@@ -3091,6 +3091,228 @@ pub mod outbound_rotation_claims {
 			}
 		}
 	}
+	pub mod attempts {
+		use super::{
+			super::*, _prisma::*, OrderByParam, SetParam, UncheckedSetParam, UniqueWhereParam,
+			WhereParam, WithParam,
+		};
+		pub const NAME: &str = "attempts";
+		pub struct Set(pub i32);
+		impl From<Set> for SetParam {
+			fn from(Set(v): Set) -> Self {
+				Self::SetAttempts(v)
+			}
+		}
+		impl From<Set> for UncheckedSetParam {
+			fn from(Set(v): Set) -> Self {
+				Self::Attempts(v)
+			}
+		}
+		pub fn set<T: From<Set>>(value: i32) -> T {
+			Set(value).into()
+		}
+		pub fn order(direction: ::prisma_client_rust::Direction) -> OrderByParam {
+			OrderByParam::Attempts(direction)
+		}
+		pub fn equals(value: i32) -> WhereParam {
+			WhereParam::Attempts(_prisma::read_filters::IntFilter::Equals(value))
+		}
+		::prisma_client_rust::scalar_where_param_fns!(
+			_prisma::read_filters::IntFilter,
+			Attempts,
+			{
+				fn in_vec(_: Vec<i32>) -> InVec;
+				fn not_in_vec(_: Vec<i32>) -> NotInVec;
+				fn lt(_: i32) -> Lt;
+				fn lte(_: i32) -> Lte;
+				fn gt(_: i32) -> Gt;
+				fn gte(_: i32) -> Gte;
+				fn not(_: i32) -> Not;
+			}
+		);
+		pub fn increment(value: i32) -> SetParam {
+			SetParam::IncrementAttempts(value)
+		}
+		pub fn decrement(value: i32) -> SetParam {
+			SetParam::DecrementAttempts(value)
+		}
+		pub fn multiply(value: i32) -> SetParam {
+			SetParam::MultiplyAttempts(value)
+		}
+		pub fn divide(value: i32) -> SetParam {
+			SetParam::DivideAttempts(value)
+		}
+		pub struct Include;
+		impl Into<super::IncludeParam> for Include {
+			fn into(self) -> super::IncludeParam {
+				super::IncludeParam::Attempts(self)
+			}
+		}
+		impl Include {
+			pub fn to_selection(self) -> ::prisma_client_rust::Selection {
+				::prisma_client_rust::sel(NAME)
+			}
+		}
+		pub struct Select;
+		impl Into<super::SelectParam> for Select {
+			fn into(self) -> super::SelectParam {
+				super::SelectParam::Attempts(self)
+			}
+		}
+		impl Select {
+			pub fn to_selection(self) -> ::prisma_client_rust::Selection {
+				::prisma_client_rust::sel(NAME)
+			}
+		}
+	}
+	pub mod failing_since {
+		use super::{
+			super::*, _prisma::*, OrderByParam, SetParam, UncheckedSetParam, UniqueWhereParam,
+			WhereParam, WithParam,
+		};
+		pub const NAME: &str = "failing_since";
+		pub struct Set(pub i32);
+		impl From<Set> for SetParam {
+			fn from(Set(v): Set) -> Self {
+				Self::SetFailingSince(v)
+			}
+		}
+		impl From<Set> for UncheckedSetParam {
+			fn from(Set(v): Set) -> Self {
+				Self::FailingSince(v)
+			}
+		}
+		pub fn set<T: From<Set>>(value: i32) -> T {
+			Set(value).into()
+		}
+		pub fn order(direction: ::prisma_client_rust::Direction) -> OrderByParam {
+			OrderByParam::FailingSince(direction)
+		}
+		pub fn equals(value: i32) -> WhereParam {
+			WhereParam::FailingSince(_prisma::read_filters::IntFilter::Equals(value))
+		}
+		::prisma_client_rust::scalar_where_param_fns!(
+			_prisma::read_filters::IntFilter,
+			FailingSince,
+			{
+				fn in_vec(_: Vec<i32>) -> InVec;
+				fn not_in_vec(_: Vec<i32>) -> NotInVec;
+				fn lt(_: i32) -> Lt;
+				fn lte(_: i32) -> Lte;
+				fn gt(_: i32) -> Gt;
+				fn gte(_: i32) -> Gte;
+				fn not(_: i32) -> Not;
+			}
+		);
+		pub fn increment(value: i32) -> SetParam {
+			SetParam::IncrementFailingSince(value)
+		}
+		pub fn decrement(value: i32) -> SetParam {
+			SetParam::DecrementFailingSince(value)
+		}
+		pub fn multiply(value: i32) -> SetParam {
+			SetParam::MultiplyFailingSince(value)
+		}
+		pub fn divide(value: i32) -> SetParam {
+			SetParam::DivideFailingSince(value)
+		}
+		pub struct Include;
+		impl Into<super::IncludeParam> for Include {
+			fn into(self) -> super::IncludeParam {
+				super::IncludeParam::FailingSince(self)
+			}
+		}
+		impl Include {
+			pub fn to_selection(self) -> ::prisma_client_rust::Selection {
+				::prisma_client_rust::sel(NAME)
+			}
+		}
+		pub struct Select;
+		impl Into<super::SelectParam> for Select {
+			fn into(self) -> super::SelectParam {
+				super::SelectParam::FailingSince(self)
+			}
+		}
+		impl Select {
+			pub fn to_selection(self) -> ::prisma_client_rust::Selection {
+				::prisma_client_rust::sel(NAME)
+			}
+		}
+	}
+	pub mod next_attempt_at {
+		use super::{
+			super::*, _prisma::*, OrderByParam, SetParam, UncheckedSetParam, UniqueWhereParam,
+			WhereParam, WithParam,
+		};
+		pub const NAME: &str = "next_attempt_at";
+		pub struct Set(pub i32);
+		impl From<Set> for SetParam {
+			fn from(Set(v): Set) -> Self {
+				Self::SetNextAttemptAt(v)
+			}
+		}
+		impl From<Set> for UncheckedSetParam {
+			fn from(Set(v): Set) -> Self {
+				Self::NextAttemptAt(v)
+			}
+		}
+		pub fn set<T: From<Set>>(value: i32) -> T {
+			Set(value).into()
+		}
+		pub fn order(direction: ::prisma_client_rust::Direction) -> OrderByParam {
+			OrderByParam::NextAttemptAt(direction)
+		}
+		pub fn equals(value: i32) -> WhereParam {
+			WhereParam::NextAttemptAt(_prisma::read_filters::IntFilter::Equals(value))
+		}
+		::prisma_client_rust::scalar_where_param_fns!(
+			_prisma::read_filters::IntFilter,
+			NextAttemptAt,
+			{
+				fn in_vec(_: Vec<i32>) -> InVec;
+				fn not_in_vec(_: Vec<i32>) -> NotInVec;
+				fn lt(_: i32) -> Lt;
+				fn lte(_: i32) -> Lte;
+				fn gt(_: i32) -> Gt;
+				fn gte(_: i32) -> Gte;
+				fn not(_: i32) -> Not;
+			}
+		);
+		pub fn increment(value: i32) -> SetParam {
+			SetParam::IncrementNextAttemptAt(value)
+		}
+		pub fn decrement(value: i32) -> SetParam {
+			SetParam::DecrementNextAttemptAt(value)
+		}
+		pub fn multiply(value: i32) -> SetParam {
+			SetParam::MultiplyNextAttemptAt(value)
+		}
+		pub fn divide(value: i32) -> SetParam {
+			SetParam::DivideNextAttemptAt(value)
+		}
+		pub struct Include;
+		impl Into<super::IncludeParam> for Include {
+			fn into(self) -> super::IncludeParam {
+				super::IncludeParam::NextAttemptAt(self)
+			}
+		}
+		impl Include {
+			pub fn to_selection(self) -> ::prisma_client_rust::Selection {
+				::prisma_client_rust::sel(NAME)
+			}
+		}
+		pub struct Select;
+		impl Into<super::SelectParam> for Select {
+			fn into(self) -> super::SelectParam {
+				super::SelectParam::NextAttemptAt(self)
+			}
+		}
+		impl Select {
+			pub fn to_selection(self) -> ::prisma_client_rust::Selection {
+				::prisma_client_rust::sel(NAME)
+			}
+		}
+	}
 	pub fn dest_set_id<T: From<UniqueWhereParam>>(dest: String, set_id: i64) -> T {
 		UniqueWhereParam::DestSetIdEquals(dest, set_id).into()
 	}
@@ -3117,7 +3339,7 @@ pub mod outbound_rotation_claims {
 		(dest, set_id, rotation_height, status, created_at, updated_at, _params)
 	}
 	#[macro_export]
-	macro_rules ! _select_outbound_rotation_claims { ($ (($ ($ func_arg : ident : $ func_arg_ty : ty) , +) =>) ? $ module_name : ident { $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) + }) => { # [allow (warnings)] pub mod $ module_name { crate :: prisma :: outbound_rotation_claims :: select ! (@ definitions ; $ module_name ; $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) +) ; use super :: * ; pub struct Selection (Vec < :: prisma_client_rust :: Selection >) ; impl :: prisma_client_rust :: SelectType for Selection { type Data = Data ; type ModelData = crate :: prisma :: outbound_rotation_claims :: Data ; fn to_selections (self) -> Vec < :: prisma_client_rust :: Selection > { self . 0 } } pub fn select ($ ($ ($ func_arg : $ func_arg_ty) , +) ?) -> Selection { Selection ([crate :: prisma :: outbound_rotation_claims :: select ! (@ selections_to_params ; : select { $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) + }) . into_iter () . map (| p | p . to_selection ()) . collect :: < Vec < _ >> () ,] . into_iter () . flatten () . collect :: < Vec < _ >> ()) } } } ; ({ $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) + }) => { { crate :: prisma :: outbound_rotation_claims :: select ! (@ definitions ; ; $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) +) ; pub struct Selection (Vec < :: prisma_client_rust :: Selection >) ; impl :: prisma_client_rust :: SelectType for Selection { type Data = Data ; type ModelData = crate :: prisma :: outbound_rotation_claims :: Data ; fn to_selections (self) -> Vec < :: prisma_client_rust :: Selection > { self . 0 } } Selection ([crate :: prisma :: outbound_rotation_claims :: select ! (@ selections_to_params ; : select { $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) + }) . into_iter () . map (| p | p . to_selection ()) . collect :: < Vec < _ >> () ,] . into_iter () . flatten () . collect :: < Vec < _ >> ()) } } ; (@ definitions ; $ ($ module_name : ident) ? ; $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) +) => { # [allow (warnings)] enum Fields { id , dest , set_id , rotation_height , status , created_at , updated_at , note } # [allow (warnings)] impl Fields { fn selections () { $ (let _ = Fields :: $ field ;) + } } # [allow (warnings)] # [derive (std :: fmt :: Debug , Clone)] pub struct Data { $ (pub $ field : crate :: prisma :: outbound_rotation_claims :: select ! (@ field_type ; $ field $ (: $ selection_mode { $ ($ selections) + }) ?) ,) + } impl :: serde :: Serialize for Data { fn serialize < S > (& self , serializer : S) -> Result < S :: Ok , S :: Error > where S : :: serde :: Serializer , { use :: serde :: ser :: SerializeStruct ; let mut state = serializer . serialize_struct ("Data" , [$ (stringify ! ($ field) ,) +] . len ()) ? ; $ (state . serialize_field (crate :: prisma :: outbound_rotation_claims :: $ field :: NAME , & self . $ field) ? ;) * state . end () } } impl < 'de > :: serde :: Deserialize < 'de > for Data { fn deserialize < D > (deserializer : D) -> Result < Self , D :: Error > where D : :: serde :: Deserializer < 'de > , { # [allow (warnings)] enum Field { $ ($ field) , + } impl < 'de > :: serde :: Deserialize < 'de > for Field { fn deserialize < D > (deserializer : D) -> Result < Field , D :: Error > where D : :: serde :: Deserializer < 'de > , { struct FieldVisitor ; impl < 'de > :: serde :: de :: Visitor < 'de > for FieldVisitor { type Value = Field ; fn expecting (& self , formatter : & mut :: std :: fmt :: Formatter) -> :: std :: fmt :: Result { formatter . write_str (& [$ (crate :: prisma :: outbound_rotation_claims :: $ field :: NAME) , + ,] . into_iter () . collect :: < Vec < _ >> () . join (", ")) } fn visit_str < E > (self , value : & str) -> Result < Field , E > where E : :: serde :: de :: Error , { match value { $ (crate :: prisma :: outbound_rotation_claims :: $ field :: NAME => Ok (Field :: $ field)) , * , _ => Err (:: serde :: de :: Error :: unknown_field (value , FIELDS)) } } } deserializer . deserialize_identifier (FieldVisitor) } } struct DataVisitor ; impl < 'de > :: serde :: de :: Visitor < 'de > for DataVisitor { type Value = Data ; fn expecting (& self , formatter : & mut std :: fmt :: Formatter) -> std :: fmt :: Result { formatter . write_str ("struct Data") } fn visit_map < V > (self , mut map : V) -> Result < Data , V :: Error > where V : :: serde :: de :: MapAccess < 'de > , { $ (let mut $ field = None ;) * while let Some (key) = map . next_key () ? { match key { $ (Field :: $ field => { if $ field . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: outbound_rotation_claims :: $ field :: NAME)) ; } $ field = Some (map . next_value () ?) ; }) * } } $ (let $ field = $ field . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: outbound_rotation_claims :: $ field :: NAME)) ? ;) * Ok (Data { $ ($ field) , * }) } } const FIELDS : & 'static [& 'static str] = & ["id" , "dest" , "set_id" , "rotation_height" , "status" , "created_at" , "updated_at" , "note"] ; deserializer . deserialize_struct ("Data" , FIELDS , DataVisitor) } } $ ($ (pub mod $ field { crate :: prisma :: outbound_rotation_claims :: $ selection_mode ! (@ field_module ; $ field : $ selection_mode { $ ($ selections) + }) ; }) ?) + } ; (@ field_type ; id) => { i32 } ; (@ field_type ; dest) => { String } ; (@ field_type ; set_id) => { i64 } ; (@ field_type ; rotation_height) => { i64 } ; (@ field_type ; status) => { String } ; (@ field_type ; created_at) => { i32 } ; (@ field_type ; updated_at) => { i32 } ; (@ field_type ; note) => { Option < String > } ; (@ field_type ; $ field : ident $ ($ tokens : tt) *) => { compile_error ! (stringify ! (Cannot include nonexistent relation $ field on model "OutboundRotationClaims" , available relations are "id, dest, set_id, rotation_height, status, created_at, updated_at, note")) } ; (@ field_module ; $ ($ tokens : tt) *) => { } ; (@ selection_field_to_selection_param ; id) => { Into :: < crate :: prisma :: outbound_rotation_claims :: SelectParam > :: into (crate :: prisma :: outbound_rotation_claims :: id :: Select) } ; (@ selection_field_to_selection_param ; dest) => { Into :: < crate :: prisma :: outbound_rotation_claims :: SelectParam > :: into (crate :: prisma :: outbound_rotation_claims :: dest :: Select) } ; (@ selection_field_to_selection_param ; set_id) => { Into :: < crate :: prisma :: outbound_rotation_claims :: SelectParam > :: into (crate :: prisma :: outbound_rotation_claims :: set_id :: Select) } ; (@ selection_field_to_selection_param ; rotation_height) => { Into :: < crate :: prisma :: outbound_rotation_claims :: SelectParam > :: into (crate :: prisma :: outbound_rotation_claims :: rotation_height :: Select) } ; (@ selection_field_to_selection_param ; status) => { Into :: < crate :: prisma :: outbound_rotation_claims :: SelectParam > :: into (crate :: prisma :: outbound_rotation_claims :: status :: Select) } ; (@ selection_field_to_selection_param ; created_at) => { Into :: < crate :: prisma :: outbound_rotation_claims :: SelectParam > :: into (crate :: prisma :: outbound_rotation_claims :: created_at :: Select) } ; (@ selection_field_to_selection_param ; updated_at) => { Into :: < crate :: prisma :: outbound_rotation_claims :: SelectParam > :: into (crate :: prisma :: outbound_rotation_claims :: updated_at :: Select) } ; (@ selection_field_to_selection_param ; note) => { Into :: < crate :: prisma :: outbound_rotation_claims :: SelectParam > :: into (crate :: prisma :: outbound_rotation_claims :: note :: Select) } ; (@ selection_field_to_selection_param ; $ ($ tokens : tt) *) => { compile_error ! (stringify ! ($ ($ tokens) *)) } ; (@ selections_to_params ; : $ macro_name : ident { $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) + }) => { [$ (crate :: prisma :: outbound_rotation_claims :: $ macro_name ! (@ selection_field_to_selection_param ; $ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) ,) +] } ; (@ filters_to_args ;) => { vec ! [] } ; (@ filters_to_args ; $ ($ t : tt) *) => { $ ($ t) * } ; (@ field_serde_name ; id) => { "id" } ; (@ field_serde_name ; dest) => { "dest" } ; (@ field_serde_name ; set_id) => { "set_id" } ; (@ field_serde_name ; rotation_height) => { "rotation_height" } ; (@ field_serde_name ; status) => { "status" } ; (@ field_serde_name ; created_at) => { "created_at" } ; (@ field_serde_name ; updated_at) => { "updated_at" } ; (@ field_serde_name ; note) => { "note" } ; }
+	macro_rules ! _select_outbound_rotation_claims { ($ (($ ($ func_arg : ident : $ func_arg_ty : ty) , +) =>) ? $ module_name : ident { $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) + }) => { # [allow (warnings)] pub mod $ module_name { crate :: prisma :: outbound_rotation_claims :: select ! (@ definitions ; $ module_name ; $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) +) ; use super :: * ; pub struct Selection (Vec < :: prisma_client_rust :: Selection >) ; impl :: prisma_client_rust :: SelectType for Selection { type Data = Data ; type ModelData = crate :: prisma :: outbound_rotation_claims :: Data ; fn to_selections (self) -> Vec < :: prisma_client_rust :: Selection > { self . 0 } } pub fn select ($ ($ ($ func_arg : $ func_arg_ty) , +) ?) -> Selection { Selection ([crate :: prisma :: outbound_rotation_claims :: select ! (@ selections_to_params ; : select { $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) + }) . into_iter () . map (| p | p . to_selection ()) . collect :: < Vec < _ >> () ,] . into_iter () . flatten () . collect :: < Vec < _ >> ()) } } } ; ({ $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) + }) => { { crate :: prisma :: outbound_rotation_claims :: select ! (@ definitions ; ; $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) +) ; pub struct Selection (Vec < :: prisma_client_rust :: Selection >) ; impl :: prisma_client_rust :: SelectType for Selection { type Data = Data ; type ModelData = crate :: prisma :: outbound_rotation_claims :: Data ; fn to_selections (self) -> Vec < :: prisma_client_rust :: Selection > { self . 0 } } Selection ([crate :: prisma :: outbound_rotation_claims :: select ! (@ selections_to_params ; : select { $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) + }) . into_iter () . map (| p | p . to_selection ()) . collect :: < Vec < _ >> () ,] . into_iter () . flatten () . collect :: < Vec < _ >> ()) } } ; (@ definitions ; $ ($ module_name : ident) ? ; $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) +) => { # [allow (warnings)] enum Fields { id , dest , set_id , rotation_height , status , created_at , updated_at , note , attempts , failing_since , next_attempt_at } # [allow (warnings)] impl Fields { fn selections () { $ (let _ = Fields :: $ field ;) + } } # [allow (warnings)] # [derive (std :: fmt :: Debug , Clone)] pub struct Data { $ (pub $ field : crate :: prisma :: outbound_rotation_claims :: select ! (@ field_type ; $ field $ (: $ selection_mode { $ ($ selections) + }) ?) ,) + } impl :: serde :: Serialize for Data { fn serialize < S > (& self , serializer : S) -> Result < S :: Ok , S :: Error > where S : :: serde :: Serializer , { use :: serde :: ser :: SerializeStruct ; let mut state = serializer . serialize_struct ("Data" , [$ (stringify ! ($ field) ,) +] . len ()) ? ; $ (state . serialize_field (crate :: prisma :: outbound_rotation_claims :: $ field :: NAME , & self . $ field) ? ;) * state . end () } } impl < 'de > :: serde :: Deserialize < 'de > for Data { fn deserialize < D > (deserializer : D) -> Result < Self , D :: Error > where D : :: serde :: Deserializer < 'de > , { # [allow (warnings)] enum Field { $ ($ field) , + , } impl < 'de > :: serde :: Deserialize < 'de > for Field { fn deserialize < D > (deserializer : D) -> Result < Field , D :: Error > where D : :: serde :: Deserializer < 'de > , { struct FieldVisitor ; impl < 'de > :: serde :: de :: Visitor < 'de > for FieldVisitor { type Value = Field ; fn expecting (& self , formatter : & mut :: std :: fmt :: Formatter) -> :: std :: fmt :: Result { formatter . write_str (& [$ (crate :: prisma :: outbound_rotation_claims :: $ field :: NAME) , + ,] . into_iter () . collect :: < Vec < _ >> () . join (", ")) } fn visit_str < E > (self , value : & str) -> Result < Field , E > where E : :: serde :: de :: Error , { match value { $ (crate :: prisma :: outbound_rotation_claims :: $ field :: NAME => Ok (Field :: $ field)) , * , _ => Err (:: serde :: de :: Error :: unknown_field (value , FIELDS)) , } } } deserializer . deserialize_identifier (FieldVisitor) } } struct DataVisitor ; impl < 'de > :: serde :: de :: Visitor < 'de > for DataVisitor { type Value = Data ; fn expecting (& self , formatter : & mut std :: fmt :: Formatter) -> std :: fmt :: Result { formatter . write_str ("struct Data") } fn visit_map < V > (self , mut map : V) -> Result < Data , V :: Error > where V : :: serde :: de :: MapAccess < 'de > , { $ (let mut $ field = None ;) * while let Some (key) = map . next_key () ? { match key { $ (Field :: $ field => { if $ field . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: outbound_rotation_claims :: $ field :: NAME)) ; } $ field = Some (map . next_value () ?) ; }) * } } $ (let $ field = $ field . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: outbound_rotation_claims :: $ field :: NAME)) ? ;) * Ok (Data { $ ($ field) , * }) } } const FIELDS : & 'static [& 'static str] = & ["id" , "dest" , "set_id" , "rotation_height" , "status" , "created_at" , "updated_at" , "note" , "attempts" , "failing_since" , "next_attempt_at"] ; deserializer . deserialize_struct ("Data" , FIELDS , DataVisitor) } } $ ($ (pub mod $ field { crate :: prisma :: outbound_rotation_claims :: $ selection_mode ! (@ field_module ; $ field : $ selection_mode { $ ($ selections) + }) ; }) ?) + } ; (@ field_type ; id) => { i32 } ; (@ field_type ; dest) => { String } ; (@ field_type ; set_id) => { i64 } ; (@ field_type ; rotation_height) => { i64 } ; (@ field_type ; status) => { String } ; (@ field_type ; created_at) => { i32 } ; (@ field_type ; updated_at) => { i32 } ; (@ field_type ; note) => { Option < String > } ; (@ field_type ; attempts) => { i32 } ; (@ field_type ; failing_since) => { i32 } ; (@ field_type ; next_attempt_at) => { i32 } ; (@ field_type ; $ field : ident $ ($ tokens : tt) *) => { compile_error ! (stringify ! (Cannot include nonexistent relation $ field on model "OutboundRotationClaims" , available relations are "id, dest, set_id, rotation_height, status, created_at, updated_at, note, attempts, failing_since, next_attempt_at")) } ; (@ field_module ; $ ($ tokens : tt) *) => { } ; (@ selection_field_to_selection_param ; id) => { Into :: < crate :: prisma :: outbound_rotation_claims :: SelectParam > :: into (crate :: prisma :: outbound_rotation_claims :: id :: Select) } ; (@ selection_field_to_selection_param ; dest) => { Into :: < crate :: prisma :: outbound_rotation_claims :: SelectParam > :: into (crate :: prisma :: outbound_rotation_claims :: dest :: Select) } ; (@ selection_field_to_selection_param ; set_id) => { Into :: < crate :: prisma :: outbound_rotation_claims :: SelectParam > :: into (crate :: prisma :: outbound_rotation_claims :: set_id :: Select) } ; (@ selection_field_to_selection_param ; rotation_height) => { Into :: < crate :: prisma :: outbound_rotation_claims :: SelectParam > :: into (crate :: prisma :: outbound_rotation_claims :: rotation_height :: Select) } ; (@ selection_field_to_selection_param ; status) => { Into :: < crate :: prisma :: outbound_rotation_claims :: SelectParam > :: into (crate :: prisma :: outbound_rotation_claims :: status :: Select) } ; (@ selection_field_to_selection_param ; created_at) => { Into :: < crate :: prisma :: outbound_rotation_claims :: SelectParam > :: into (crate :: prisma :: outbound_rotation_claims :: created_at :: Select) } ; (@ selection_field_to_selection_param ; updated_at) => { Into :: < crate :: prisma :: outbound_rotation_claims :: SelectParam > :: into (crate :: prisma :: outbound_rotation_claims :: updated_at :: Select) } ; (@ selection_field_to_selection_param ; note) => { Into :: < crate :: prisma :: outbound_rotation_claims :: SelectParam > :: into (crate :: prisma :: outbound_rotation_claims :: note :: Select) } ; (@ selection_field_to_selection_param ; attempts) => { Into :: < crate :: prisma :: outbound_rotation_claims :: SelectParam > :: into (crate :: prisma :: outbound_rotation_claims :: attempts :: Select) } ; (@ selection_field_to_selection_param ; failing_since) => { Into :: < crate :: prisma :: outbound_rotation_claims :: SelectParam > :: into (crate :: prisma :: outbound_rotation_claims :: failing_since :: Select) } ; (@ selection_field_to_selection_param ; next_attempt_at) => { Into :: < crate :: prisma :: outbound_rotation_claims :: SelectParam > :: into (crate :: prisma :: outbound_rotation_claims :: next_attempt_at :: Select) } ; (@ selection_field_to_selection_param ; $ ($ tokens : tt) *) => { compile_error ! (stringify ! ($ ($ tokens) *)) } ; (@ selections_to_params ; : $ macro_name : ident { $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) + }) => { [$ (crate :: prisma :: outbound_rotation_claims :: $ macro_name ! (@ selection_field_to_selection_param ; $ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) ,) +] } ; (@ filters_to_args ;) => { vec ! [] } ; (@ filters_to_args ; $ ($ t : tt) *) => { $ ($ t) * } ; (@ field_serde_name ; id) => { "id" } ; (@ field_serde_name ; dest) => { "dest" } ; (@ field_serde_name ; set_id) => { "set_id" } ; (@ field_serde_name ; rotation_height) => { "rotation_height" } ; (@ field_serde_name ; status) => { "status" } ; (@ field_serde_name ; created_at) => { "created_at" } ; (@ field_serde_name ; updated_at) => { "updated_at" } ; (@ field_serde_name ; note) => { "note" } ; (@ field_serde_name ; attempts) => { "attempts" } ; (@ field_serde_name ; failing_since) => { "failing_since" } ; (@ field_serde_name ; next_attempt_at) => { "next_attempt_at" } ; }
 	pub use _select_outbound_rotation_claims as select;
 	pub enum SelectParam {
 		Id(id::Select),
@@ -3128,6 +3350,9 @@ pub mod outbound_rotation_claims {
 		CreatedAt(created_at::Select),
 		UpdatedAt(updated_at::Select),
 		Note(note::Select),
+		Attempts(attempts::Select),
+		FailingSince(failing_since::Select),
+		NextAttemptAt(next_attempt_at::Select),
 	}
 	impl SelectParam {
 		pub fn to_selection(self) -> ::prisma_client_rust::Selection {
@@ -3140,11 +3365,14 @@ pub mod outbound_rotation_claims {
 				Self::CreatedAt(data) => data.to_selection(),
 				Self::UpdatedAt(data) => data.to_selection(),
 				Self::Note(data) => data.to_selection(),
+				Self::Attempts(data) => data.to_selection(),
+				Self::FailingSince(data) => data.to_selection(),
+				Self::NextAttemptAt(data) => data.to_selection(),
 			}
 		}
 	}
 	#[macro_export]
-	macro_rules ! _include_outbound_rotation_claims { ($ (($ ($ func_arg : ident : $ func_arg_ty : ty) , +) =>) ? $ module_name : ident { $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) + }) => { # [allow (warnings)] pub mod $ module_name { crate :: prisma :: outbound_rotation_claims :: include ! (@ definitions ; $ module_name ; $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) +) ; use super :: * ; pub struct Selection (Vec < :: prisma_client_rust :: Selection >) ; impl :: prisma_client_rust :: IncludeType for Selection { type Data = Data ; type ModelData = crate :: prisma :: outbound_rotation_claims :: Data ; fn to_selections (self) -> Vec < :: prisma_client_rust :: Selection > { self . 0 } } pub fn include ($ ($ ($ func_arg : $ func_arg_ty) , +) ?) -> Selection { Selection ([crate :: prisma :: outbound_rotation_claims :: include ! (@ selections_to_params ; : include { $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) + }) . into_iter () . map (| p | p . to_selection ()) . collect :: < Vec < _ >> () , < crate :: prisma :: outbound_rotation_claims :: Types as :: prisma_client_rust :: ModelTypes > :: scalar_selections ()] . into_iter () . flatten () . collect :: < Vec < _ >> ()) } } } ; ({ $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) + }) => { { crate :: prisma :: outbound_rotation_claims :: include ! (@ definitions ; ; $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) +) ; pub struct Selection (Vec < :: prisma_client_rust :: Selection >) ; impl :: prisma_client_rust :: IncludeType for Selection { type Data = Data ; type ModelData = crate :: prisma :: outbound_rotation_claims :: Data ; fn to_selections (self) -> Vec < :: prisma_client_rust :: Selection > { self . 0 } } Selection ([crate :: prisma :: outbound_rotation_claims :: include ! (@ selections_to_params ; : include { $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) + }) . into_iter () . map (| p | p . to_selection ()) . collect :: < Vec < _ >> () , < crate :: prisma :: outbound_rotation_claims :: Types as :: prisma_client_rust :: ModelTypes > :: scalar_selections ()] . into_iter () . flatten () . collect :: < Vec < _ >> ()) } } ; (@ definitions ; $ ($ module_name : ident) ? ; $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) +) => { # [allow (warnings)] enum Fields { } # [allow (warnings)] impl Fields { fn selections () { $ (let _ = Fields :: $ field ;) + } } # [allow (warnings)] # [derive (std :: fmt :: Debug , Clone)] pub struct Data { pub id : i32 , pub dest : String , pub set_id : i64 , pub rotation_height : i64 , pub status : String , pub created_at : i32 , pub updated_at : i32 , pub note : Option < String > , $ (pub $ field : crate :: prisma :: outbound_rotation_claims :: include ! (@ field_type ; $ field $ (: $ selection_mode { $ ($ selections) + }) ?) ,) + } impl :: serde :: Serialize for Data { fn serialize < S > (& self , serializer : S) -> Result < S :: Ok , S :: Error > where S : :: serde :: Serializer , { use :: serde :: ser :: SerializeStruct ; let mut state = serializer . serialize_struct ("Data" , [$ (stringify ! ($ field) ,) + stringify ! (id) , stringify ! (dest) , stringify ! (set_id) , stringify ! (rotation_height) , stringify ! (status) , stringify ! (created_at) , stringify ! (updated_at) , stringify ! (note)] . len ()) ? ; $ (state . serialize_field (crate :: prisma :: outbound_rotation_claims :: $ field :: NAME , & self . $ field) ? ;) * state . serialize_field (crate :: prisma :: outbound_rotation_claims :: id :: NAME , & self . id) ? ; state . serialize_field (crate :: prisma :: outbound_rotation_claims :: dest :: NAME , & self . dest) ? ; state . serialize_field (crate :: prisma :: outbound_rotation_claims :: set_id :: NAME , & self . set_id) ? ; state . serialize_field (crate :: prisma :: outbound_rotation_claims :: rotation_height :: NAME , & self . rotation_height) ? ; state . serialize_field (crate :: prisma :: outbound_rotation_claims :: status :: NAME , & self . status) ? ; state . serialize_field (crate :: prisma :: outbound_rotation_claims :: created_at :: NAME , & self . created_at) ? ; state . serialize_field (crate :: prisma :: outbound_rotation_claims :: updated_at :: NAME , & self . updated_at) ? ; state . serialize_field (crate :: prisma :: outbound_rotation_claims :: note :: NAME , & self . note) ? ; state . end () } } impl < 'de > :: serde :: Deserialize < 'de > for Data { fn deserialize < D > (deserializer : D) -> Result < Self , D :: Error > where D : :: serde :: Deserializer < 'de > , { # [allow (warnings)] enum Field { $ ($ field) , + , id , dest , set_id , rotation_height , status , created_at , updated_at , note } impl < 'de > :: serde :: Deserialize < 'de > for Field { fn deserialize < D > (deserializer : D) -> Result < Field , D :: Error > where D : :: serde :: Deserializer < 'de > , { struct FieldVisitor ; impl < 'de > :: serde :: de :: Visitor < 'de > for FieldVisitor { type Value = Field ; fn expecting (& self , formatter : & mut :: std :: fmt :: Formatter) -> :: std :: fmt :: Result { formatter . write_str (& [$ (crate :: prisma :: outbound_rotation_claims :: $ field :: NAME) , + , crate :: prisma :: outbound_rotation_claims :: id :: NAME , crate :: prisma :: outbound_rotation_claims :: dest :: NAME , crate :: prisma :: outbound_rotation_claims :: set_id :: NAME , crate :: prisma :: outbound_rotation_claims :: rotation_height :: NAME , crate :: prisma :: outbound_rotation_claims :: status :: NAME , crate :: prisma :: outbound_rotation_claims :: created_at :: NAME , crate :: prisma :: outbound_rotation_claims :: updated_at :: NAME , crate :: prisma :: outbound_rotation_claims :: note :: NAME] . into_iter () . collect :: < Vec < _ >> () . join (", ")) } fn visit_str < E > (self , value : & str) -> Result < Field , E > where E : :: serde :: de :: Error , { match value { $ (crate :: prisma :: outbound_rotation_claims :: $ field :: NAME => Ok (Field :: $ field)) , * , crate :: prisma :: outbound_rotation_claims :: id :: NAME => Ok (Field :: id) , crate :: prisma :: outbound_rotation_claims :: dest :: NAME => Ok (Field :: dest) , crate :: prisma :: outbound_rotation_claims :: set_id :: NAME => Ok (Field :: set_id) , crate :: prisma :: outbound_rotation_claims :: rotation_height :: NAME => Ok (Field :: rotation_height) , crate :: prisma :: outbound_rotation_claims :: status :: NAME => Ok (Field :: status) , crate :: prisma :: outbound_rotation_claims :: created_at :: NAME => Ok (Field :: created_at) , crate :: prisma :: outbound_rotation_claims :: updated_at :: NAME => Ok (Field :: updated_at) , crate :: prisma :: outbound_rotation_claims :: note :: NAME => Ok (Field :: note) , _ => Err (:: serde :: de :: Error :: unknown_field (value , FIELDS)) } } } deserializer . deserialize_identifier (FieldVisitor) } } struct DataVisitor ; impl < 'de > :: serde :: de :: Visitor < 'de > for DataVisitor { type Value = Data ; fn expecting (& self , formatter : & mut std :: fmt :: Formatter) -> std :: fmt :: Result { formatter . write_str ("struct Data") } fn visit_map < V > (self , mut map : V) -> Result < Data , V :: Error > where V : :: serde :: de :: MapAccess < 'de > , { $ (let mut $ field = None ;) * let mut id = None ; let mut dest = None ; let mut set_id = None ; let mut rotation_height = None ; let mut status = None ; let mut created_at = None ; let mut updated_at = None ; let mut note = None ; while let Some (key) = map . next_key () ? { match key { Field :: id => { if id . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: outbound_rotation_claims :: id :: NAME)) ; } id = Some (map . next_value () ?) ; } Field :: dest => { if dest . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: outbound_rotation_claims :: dest :: NAME)) ; } dest = Some (map . next_value () ?) ; } Field :: set_id => { if set_id . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: outbound_rotation_claims :: set_id :: NAME)) ; } set_id = Some (map . next_value () ?) ; } Field :: rotation_height => { if rotation_height . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: outbound_rotation_claims :: rotation_height :: NAME)) ; } rotation_height = Some (map . next_value () ?) ; } Field :: status => { if status . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: outbound_rotation_claims :: status :: NAME)) ; } status = Some (map . next_value () ?) ; } Field :: created_at => { if created_at . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: outbound_rotation_claims :: created_at :: NAME)) ; } created_at = Some (map . next_value () ?) ; } Field :: updated_at => { if updated_at . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: outbound_rotation_claims :: updated_at :: NAME)) ; } updated_at = Some (map . next_value () ?) ; } Field :: note => { if note . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: outbound_rotation_claims :: note :: NAME)) ; } note = Some (map . next_value () ?) ; } $ (Field :: $ field => { if $ field . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: outbound_rotation_claims :: $ field :: NAME)) ; } $ field = Some (map . next_value () ?) ; }) * } } $ (let $ field = $ field . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: outbound_rotation_claims :: $ field :: NAME)) ? ;) * let id = id . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: outbound_rotation_claims :: id :: NAME)) ? ; let dest = dest . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: outbound_rotation_claims :: dest :: NAME)) ? ; let set_id = set_id . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: outbound_rotation_claims :: set_id :: NAME)) ? ; let rotation_height = rotation_height . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: outbound_rotation_claims :: rotation_height :: NAME)) ? ; let status = status . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: outbound_rotation_claims :: status :: NAME)) ? ; let created_at = created_at . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: outbound_rotation_claims :: created_at :: NAME)) ? ; let updated_at = updated_at . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: outbound_rotation_claims :: updated_at :: NAME)) ? ; let note = note . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: outbound_rotation_claims :: note :: NAME)) ? ; Ok (Data { id , dest , set_id , rotation_height , status , created_at , updated_at , note , $ ($ field) , * }) } } const FIELDS : & 'static [& 'static str] = & ["id" , "dest" , "set_id" , "rotation_height" , "status" , "created_at" , "updated_at" , "note"] ; deserializer . deserialize_struct ("Data" , FIELDS , DataVisitor) } } $ ($ (pub mod $ field { crate :: prisma :: outbound_rotation_claims :: $ selection_mode ! (@ field_module ; $ field : $ selection_mode { $ ($ selections) + }) ; }) ?) + } ; (@ field_type ; $ field : ident $ ($ tokens : tt) *) => { compile_error ! (stringify ! (Cannot include nonexistent relation $ field on model "OutboundRotationClaims" , available relations are "")) } ; (@ field_module ; $ ($ tokens : tt) *) => { } ; (@ selection_field_to_selection_param ; $ ($ tokens : tt) *) => { compile_error ! (stringify ! ($ ($ tokens) *)) } ; (@ selections_to_params ; : $ macro_name : ident { $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) + }) => { [$ (crate :: prisma :: outbound_rotation_claims :: $ macro_name ! (@ selection_field_to_selection_param ; $ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) ,) +] } ; (@ filters_to_args ;) => { vec ! [] } ; (@ filters_to_args ; $ ($ t : tt) *) => { $ ($ t) * } ; (@ field_serde_name ; id) => { "id" } ; (@ field_serde_name ; dest) => { "dest" } ; (@ field_serde_name ; set_id) => { "set_id" } ; (@ field_serde_name ; rotation_height) => { "rotation_height" } ; (@ field_serde_name ; status) => { "status" } ; (@ field_serde_name ; created_at) => { "created_at" } ; (@ field_serde_name ; updated_at) => { "updated_at" } ; (@ field_serde_name ; note) => { "note" } ; }
+	macro_rules ! _include_outbound_rotation_claims { ($ (($ ($ func_arg : ident : $ func_arg_ty : ty) , +) =>) ? $ module_name : ident { $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) + }) => { # [allow (warnings)] pub mod $ module_name { crate :: prisma :: outbound_rotation_claims :: include ! (@ definitions ; $ module_name ; $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) +) ; use super :: * ; pub struct Selection (Vec < :: prisma_client_rust :: Selection >) ; impl :: prisma_client_rust :: IncludeType for Selection { type Data = Data ; type ModelData = crate :: prisma :: outbound_rotation_claims :: Data ; fn to_selections (self) -> Vec < :: prisma_client_rust :: Selection > { self . 0 } } pub fn include ($ ($ ($ func_arg : $ func_arg_ty) , +) ?) -> Selection { Selection ([crate :: prisma :: outbound_rotation_claims :: include ! (@ selections_to_params ; : include { $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) + }) . into_iter () . map (| p | p . to_selection ()) . collect :: < Vec < _ >> () , < crate :: prisma :: outbound_rotation_claims :: Types as :: prisma_client_rust :: ModelTypes > :: scalar_selections ()] . into_iter () . flatten () . collect :: < Vec < _ >> ()) } } } ; ({ $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) + }) => { { crate :: prisma :: outbound_rotation_claims :: include ! (@ definitions ; ; $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) +) ; pub struct Selection (Vec < :: prisma_client_rust :: Selection >) ; impl :: prisma_client_rust :: IncludeType for Selection { type Data = Data ; type ModelData = crate :: prisma :: outbound_rotation_claims :: Data ; fn to_selections (self) -> Vec < :: prisma_client_rust :: Selection > { self . 0 } } Selection ([crate :: prisma :: outbound_rotation_claims :: include ! (@ selections_to_params ; : include { $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) + }) . into_iter () . map (| p | p . to_selection ()) . collect :: < Vec < _ >> () , < crate :: prisma :: outbound_rotation_claims :: Types as :: prisma_client_rust :: ModelTypes > :: scalar_selections ()] . into_iter () . flatten () . collect :: < Vec < _ >> ()) } } ; (@ definitions ; $ ($ module_name : ident) ? ; $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) +) => { # [allow (warnings)] enum Fields { } # [allow (warnings)] impl Fields { fn selections () { $ (let _ = Fields :: $ field ;) + } } # [allow (warnings)] # [derive (std :: fmt :: Debug , Clone)] pub struct Data { pub id : i32 , pub dest : String , pub set_id : i64 , pub rotation_height : i64 , pub status : String , pub created_at : i32 , pub updated_at : i32 , pub note : Option < String > , pub attempts : i32 , pub failing_since : i32 , pub next_attempt_at : i32 , $ (pub $ field : crate :: prisma :: outbound_rotation_claims :: include ! (@ field_type ; $ field $ (: $ selection_mode { $ ($ selections) + }) ?) ,) + } impl :: serde :: Serialize for Data { fn serialize < S > (& self , serializer : S) -> Result < S :: Ok , S :: Error > where S : :: serde :: Serializer , { use :: serde :: ser :: SerializeStruct ; let mut state = serializer . serialize_struct ("Data" , [$ (stringify ! ($ field) ,) + stringify ! (id) , stringify ! (dest) , stringify ! (set_id) , stringify ! (rotation_height) , stringify ! (status) , stringify ! (created_at) , stringify ! (updated_at) , stringify ! (note) , stringify ! (attempts) , stringify ! (failing_since) , stringify ! (next_attempt_at)] . len ()) ? ; $ (state . serialize_field (crate :: prisma :: outbound_rotation_claims :: $ field :: NAME , & self . $ field) ? ;) * state . serialize_field (crate :: prisma :: outbound_rotation_claims :: id :: NAME , & self . id) ? ; state . serialize_field (crate :: prisma :: outbound_rotation_claims :: dest :: NAME , & self . dest) ? ; state . serialize_field (crate :: prisma :: outbound_rotation_claims :: set_id :: NAME , & self . set_id) ? ; state . serialize_field (crate :: prisma :: outbound_rotation_claims :: rotation_height :: NAME , & self . rotation_height) ? ; state . serialize_field (crate :: prisma :: outbound_rotation_claims :: status :: NAME , & self . status) ? ; state . serialize_field (crate :: prisma :: outbound_rotation_claims :: created_at :: NAME , & self . created_at) ? ; state . serialize_field (crate :: prisma :: outbound_rotation_claims :: updated_at :: NAME , & self . updated_at) ? ; state . serialize_field (crate :: prisma :: outbound_rotation_claims :: note :: NAME , & self . note) ? ; state . serialize_field (crate :: prisma :: outbound_rotation_claims :: attempts :: NAME , & self . attempts) ? ; state . serialize_field (crate :: prisma :: outbound_rotation_claims :: failing_since :: NAME , & self . failing_since) ? ; state . serialize_field (crate :: prisma :: outbound_rotation_claims :: next_attempt_at :: NAME , & self . next_attempt_at) ? ; state . end () } } impl < 'de > :: serde :: Deserialize < 'de > for Data { fn deserialize < D > (deserializer : D) -> Result < Self , D :: Error > where D : :: serde :: Deserializer < 'de > , { # [allow (warnings)] enum Field { $ ($ field) , + , id , dest , set_id , rotation_height , status , created_at , updated_at , note , attempts , failing_since , next_attempt_at } impl < 'de > :: serde :: Deserialize < 'de > for Field { fn deserialize < D > (deserializer : D) -> Result < Field , D :: Error > where D : :: serde :: Deserializer < 'de > , { struct FieldVisitor ; impl < 'de > :: serde :: de :: Visitor < 'de > for FieldVisitor { type Value = Field ; fn expecting (& self , formatter : & mut :: std :: fmt :: Formatter) -> :: std :: fmt :: Result { formatter . write_str (& [$ (crate :: prisma :: outbound_rotation_claims :: $ field :: NAME) , + , crate :: prisma :: outbound_rotation_claims :: id :: NAME , crate :: prisma :: outbound_rotation_claims :: dest :: NAME , crate :: prisma :: outbound_rotation_claims :: set_id :: NAME , crate :: prisma :: outbound_rotation_claims :: rotation_height :: NAME , crate :: prisma :: outbound_rotation_claims :: status :: NAME , crate :: prisma :: outbound_rotation_claims :: created_at :: NAME , crate :: prisma :: outbound_rotation_claims :: updated_at :: NAME , crate :: prisma :: outbound_rotation_claims :: note :: NAME , crate :: prisma :: outbound_rotation_claims :: attempts :: NAME , crate :: prisma :: outbound_rotation_claims :: failing_since :: NAME , crate :: prisma :: outbound_rotation_claims :: next_attempt_at :: NAME] . into_iter () . collect :: < Vec < _ >> () . join (", ")) } fn visit_str < E > (self , value : & str) -> Result < Field , E > where E : :: serde :: de :: Error , { match value { $ (crate :: prisma :: outbound_rotation_claims :: $ field :: NAME => Ok (Field :: $ field)) , * , crate :: prisma :: outbound_rotation_claims :: id :: NAME => Ok (Field :: id) , crate :: prisma :: outbound_rotation_claims :: dest :: NAME => Ok (Field :: dest) , crate :: prisma :: outbound_rotation_claims :: set_id :: NAME => Ok (Field :: set_id) , crate :: prisma :: outbound_rotation_claims :: rotation_height :: NAME => Ok (Field :: rotation_height) , crate :: prisma :: outbound_rotation_claims :: status :: NAME => Ok (Field :: status) , crate :: prisma :: outbound_rotation_claims :: created_at :: NAME => Ok (Field :: created_at) , crate :: prisma :: outbound_rotation_claims :: updated_at :: NAME => Ok (Field :: updated_at) , crate :: prisma :: outbound_rotation_claims :: note :: NAME => Ok (Field :: note) , crate :: prisma :: outbound_rotation_claims :: attempts :: NAME => Ok (Field :: attempts) , crate :: prisma :: outbound_rotation_claims :: failing_since :: NAME => Ok (Field :: failing_since) , crate :: prisma :: outbound_rotation_claims :: next_attempt_at :: NAME => Ok (Field :: next_attempt_at) , _ => Err (:: serde :: de :: Error :: unknown_field (value , FIELDS)) , } } } deserializer . deserialize_identifier (FieldVisitor) } } struct DataVisitor ; impl < 'de > :: serde :: de :: Visitor < 'de > for DataVisitor { type Value = Data ; fn expecting (& self , formatter : & mut std :: fmt :: Formatter) -> std :: fmt :: Result { formatter . write_str ("struct Data") } fn visit_map < V > (self , mut map : V) -> Result < Data , V :: Error > where V : :: serde :: de :: MapAccess < 'de > , { $ (let mut $ field = None ;) * let mut id = None ; let mut dest = None ; let mut set_id = None ; let mut rotation_height = None ; let mut status = None ; let mut created_at = None ; let mut updated_at = None ; let mut note = None ; let mut attempts = None ; let mut failing_since = None ; let mut next_attempt_at = None ; while let Some (key) = map . next_key () ? { match key { Field :: id => { if id . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: outbound_rotation_claims :: id :: NAME)) ; } id = Some (map . next_value () ?) ; } Field :: dest => { if dest . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: outbound_rotation_claims :: dest :: NAME)) ; } dest = Some (map . next_value () ?) ; } Field :: set_id => { if set_id . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: outbound_rotation_claims :: set_id :: NAME)) ; } set_id = Some (map . next_value () ?) ; } Field :: rotation_height => { if rotation_height . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: outbound_rotation_claims :: rotation_height :: NAME)) ; } rotation_height = Some (map . next_value () ?) ; } Field :: status => { if status . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: outbound_rotation_claims :: status :: NAME)) ; } status = Some (map . next_value () ?) ; } Field :: created_at => { if created_at . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: outbound_rotation_claims :: created_at :: NAME)) ; } created_at = Some (map . next_value () ?) ; } Field :: updated_at => { if updated_at . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: outbound_rotation_claims :: updated_at :: NAME)) ; } updated_at = Some (map . next_value () ?) ; } Field :: note => { if note . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: outbound_rotation_claims :: note :: NAME)) ; } note = Some (map . next_value () ?) ; } Field :: attempts => { if attempts . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: outbound_rotation_claims :: attempts :: NAME)) ; } attempts = Some (map . next_value () ?) ; } Field :: failing_since => { if failing_since . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: outbound_rotation_claims :: failing_since :: NAME)) ; } failing_since = Some (map . next_value () ?) ; } Field :: next_attempt_at => { if next_attempt_at . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: outbound_rotation_claims :: next_attempt_at :: NAME)) ; } next_attempt_at = Some (map . next_value () ?) ; } $ (Field :: $ field => { if $ field . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: outbound_rotation_claims :: $ field :: NAME)) ; } $ field = Some (map . next_value () ?) ; }) * } } $ (let $ field = $ field . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: outbound_rotation_claims :: $ field :: NAME)) ? ;) * let id = id . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: outbound_rotation_claims :: id :: NAME)) ? ; let dest = dest . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: outbound_rotation_claims :: dest :: NAME)) ? ; let set_id = set_id . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: outbound_rotation_claims :: set_id :: NAME)) ? ; let rotation_height = rotation_height . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: outbound_rotation_claims :: rotation_height :: NAME)) ? ; let status = status . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: outbound_rotation_claims :: status :: NAME)) ? ; let created_at = created_at . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: outbound_rotation_claims :: created_at :: NAME)) ? ; let updated_at = updated_at . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: outbound_rotation_claims :: updated_at :: NAME)) ? ; let note = note . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: outbound_rotation_claims :: note :: NAME)) ? ; let attempts = attempts . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: outbound_rotation_claims :: attempts :: NAME)) ? ; let failing_since = failing_since . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: outbound_rotation_claims :: failing_since :: NAME)) ? ; let next_attempt_at = next_attempt_at . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: outbound_rotation_claims :: next_attempt_at :: NAME)) ? ; Ok (Data { id , dest , set_id , rotation_height , status , created_at , updated_at , note , attempts , failing_since , next_attempt_at , $ ($ field) , * }) } } const FIELDS : & 'static [& 'static str] = & ["id" , "dest" , "set_id" , "rotation_height" , "status" , "created_at" , "updated_at" , "note" , "attempts" , "failing_since" , "next_attempt_at"] ; deserializer . deserialize_struct ("Data" , FIELDS , DataVisitor) } } $ ($ (pub mod $ field { crate :: prisma :: outbound_rotation_claims :: $ selection_mode ! (@ field_module ; $ field : $ selection_mode { $ ($ selections) + }) ; }) ?) + } ; (@ field_type ; $ field : ident $ ($ tokens : tt) *) => { compile_error ! (stringify ! (Cannot include nonexistent relation $ field on model "OutboundRotationClaims" , available relations are "")) } ; (@ field_module ; $ ($ tokens : tt) *) => { } ; (@ selection_field_to_selection_param ; $ ($ tokens : tt) *) => { compile_error ! (stringify ! ($ ($ tokens) *)) } ; (@ selections_to_params ; : $ macro_name : ident { $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) + }) => { [$ (crate :: prisma :: outbound_rotation_claims :: $ macro_name ! (@ selection_field_to_selection_param ; $ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) ,) +] } ; (@ filters_to_args ;) => { vec ! [] } ; (@ filters_to_args ; $ ($ t : tt) *) => { $ ($ t) * } ; (@ field_serde_name ; id) => { "id" } ; (@ field_serde_name ; dest) => { "dest" } ; (@ field_serde_name ; set_id) => { "set_id" } ; (@ field_serde_name ; rotation_height) => { "rotation_height" } ; (@ field_serde_name ; status) => { "status" } ; (@ field_serde_name ; created_at) => { "created_at" } ; (@ field_serde_name ; updated_at) => { "updated_at" } ; (@ field_serde_name ; note) => { "note" } ; (@ field_serde_name ; attempts) => { "attempts" } ; (@ field_serde_name ; failing_since) => { "failing_since" } ; (@ field_serde_name ; next_attempt_at) => { "next_attempt_at" } ; }
 	pub use _include_outbound_rotation_claims as include;
 	pub enum IncludeParam {
 		Id(id::Include),
@@ -3155,6 +3383,9 @@ pub mod outbound_rotation_claims {
 		CreatedAt(created_at::Include),
 		UpdatedAt(updated_at::Include),
 		Note(note::Include),
+		Attempts(attempts::Include),
+		FailingSince(failing_since::Include),
+		NextAttemptAt(next_attempt_at::Include),
 	}
 	impl IncludeParam {
 		pub fn to_selection(self) -> ::prisma_client_rust::Selection {
@@ -3167,11 +3398,14 @@ pub mod outbound_rotation_claims {
 				Self::CreatedAt(data) => data.to_selection(),
 				Self::UpdatedAt(data) => data.to_selection(),
 				Self::Note(data) => data.to_selection(),
+				Self::Attempts(data) => data.to_selection(),
+				Self::FailingSince(data) => data.to_selection(),
+				Self::NextAttemptAt(data) => data.to_selection(),
 			}
 		}
 	}
 	#[macro_export]
-	macro_rules ! _partial_unchecked_outbound_rotation_claims { ($ struct_name : ident { $ ($ scalar_field : ident) + }) => { :: prisma_client_rust :: macros :: partial_unchecked ! { crate :: prisma :: outbound_rotation_claims struct $ struct_name { # [serde (rename = "id")] pub id : i32 , # [serde (rename = "dest")] pub dest : String , # [serde (rename = "set_id")] pub set_id : i64 , # [serde (rename = "rotation_height")] pub rotation_height : i64 , # [serde (rename = "status")] pub status : String , # [serde (rename = "created_at")] pub created_at : i32 , # [serde (rename = "updated_at")] pub updated_at : i32 , # [serde (rename = "note")] # [serde (default , with = "::prisma_client_rust::serde::double_option")] pub note : Option < String > } [$ ($ scalar_field) , +] } } ; }
+	macro_rules ! _partial_unchecked_outbound_rotation_claims { ($ struct_name : ident { $ ($ scalar_field : ident) + }) => { :: prisma_client_rust :: macros :: partial_unchecked ! { crate :: prisma :: outbound_rotation_claims struct $ struct_name { # [serde (rename = "id")] pub id : i32 , # [serde (rename = "dest")] pub dest : String , # [serde (rename = "set_id")] pub set_id : i64 , # [serde (rename = "rotation_height")] pub rotation_height : i64 , # [serde (rename = "status")] pub status : String , # [serde (rename = "created_at")] pub created_at : i32 , # [serde (rename = "updated_at")] pub updated_at : i32 , # [serde (rename = "note")] # [serde (default , with = "::prisma_client_rust::serde::double_option")] pub note : Option < String > , # [serde (rename = "attempts")] pub attempts : i32 , # [serde (rename = "failing_since")] pub failing_since : i32 , # [serde (rename = "next_attempt_at")] pub next_attempt_at : i32 } [$ ($ scalar_field) , +] } } ; }
 	pub use _partial_unchecked_outbound_rotation_claims as partial_unchecked;
 	#[derive(Debug, Clone, :: serde :: Serialize, :: serde :: Deserialize)]
 	pub struct Data {
@@ -3191,6 +3425,12 @@ pub mod outbound_rotation_claims {
 		pub updated_at: i32,
 		#[serde(rename = "note")]
 		pub note: Option<String>,
+		#[serde(rename = "attempts")]
+		pub attempts: i32,
+		#[serde(rename = "failing_since")]
+		pub failing_since: i32,
+		#[serde(rename = "next_attempt_at")]
+		pub next_attempt_at: i32,
 	}
 	impl Data {}
 	#[derive(Clone)]
@@ -3230,6 +3470,21 @@ pub mod outbound_rotation_claims {
 		MultiplyUpdatedAt(i32),
 		DivideUpdatedAt(i32),
 		SetNote(Option<String>),
+		SetAttempts(i32),
+		IncrementAttempts(i32),
+		DecrementAttempts(i32),
+		MultiplyAttempts(i32),
+		DivideAttempts(i32),
+		SetFailingSince(i32),
+		IncrementFailingSince(i32),
+		DecrementFailingSince(i32),
+		MultiplyFailingSince(i32),
+		DivideFailingSince(i32),
+		SetNextAttemptAt(i32),
+		IncrementNextAttemptAt(i32),
+		DecrementNextAttemptAt(i32),
+		MultiplyNextAttemptAt(i32),
+		DivideNextAttemptAt(i32),
 	}
 	impl From<SetParam> for (String, ::prisma_client_rust::PrismaValue) {
 		fn from(param: SetParam) -> Self {
@@ -3400,6 +3655,102 @@ pub mod outbound_rotation_claims {
 						.map(|value| ::prisma_client_rust::PrismaValue::String(value))
 						.unwrap_or_else(|| ::prisma_client_rust::PrismaValue::Null),
 				),
+				SetParam::SetAttempts(value) => (
+					attempts::NAME.to_string(),
+					::prisma_client_rust::PrismaValue::Int(value as i64),
+				),
+				SetParam::IncrementAttempts(value) => (
+					attempts::NAME.to_string(),
+					::prisma_client_rust::PrismaValue::Object(vec![(
+						"increment".to_string(),
+						::prisma_client_rust::PrismaValue::Int(value as i64),
+					)]),
+				),
+				SetParam::DecrementAttempts(value) => (
+					attempts::NAME.to_string(),
+					::prisma_client_rust::PrismaValue::Object(vec![(
+						"decrement".to_string(),
+						::prisma_client_rust::PrismaValue::Int(value as i64),
+					)]),
+				),
+				SetParam::MultiplyAttempts(value) => (
+					attempts::NAME.to_string(),
+					::prisma_client_rust::PrismaValue::Object(vec![(
+						"multiply".to_string(),
+						::prisma_client_rust::PrismaValue::Int(value as i64),
+					)]),
+				),
+				SetParam::DivideAttempts(value) => (
+					attempts::NAME.to_string(),
+					::prisma_client_rust::PrismaValue::Object(vec![(
+						"divide".to_string(),
+						::prisma_client_rust::PrismaValue::Int(value as i64),
+					)]),
+				),
+				SetParam::SetFailingSince(value) => (
+					failing_since::NAME.to_string(),
+					::prisma_client_rust::PrismaValue::Int(value as i64),
+				),
+				SetParam::IncrementFailingSince(value) => (
+					failing_since::NAME.to_string(),
+					::prisma_client_rust::PrismaValue::Object(vec![(
+						"increment".to_string(),
+						::prisma_client_rust::PrismaValue::Int(value as i64),
+					)]),
+				),
+				SetParam::DecrementFailingSince(value) => (
+					failing_since::NAME.to_string(),
+					::prisma_client_rust::PrismaValue::Object(vec![(
+						"decrement".to_string(),
+						::prisma_client_rust::PrismaValue::Int(value as i64),
+					)]),
+				),
+				SetParam::MultiplyFailingSince(value) => (
+					failing_since::NAME.to_string(),
+					::prisma_client_rust::PrismaValue::Object(vec![(
+						"multiply".to_string(),
+						::prisma_client_rust::PrismaValue::Int(value as i64),
+					)]),
+				),
+				SetParam::DivideFailingSince(value) => (
+					failing_since::NAME.to_string(),
+					::prisma_client_rust::PrismaValue::Object(vec![(
+						"divide".to_string(),
+						::prisma_client_rust::PrismaValue::Int(value as i64),
+					)]),
+				),
+				SetParam::SetNextAttemptAt(value) => (
+					next_attempt_at::NAME.to_string(),
+					::prisma_client_rust::PrismaValue::Int(value as i64),
+				),
+				SetParam::IncrementNextAttemptAt(value) => (
+					next_attempt_at::NAME.to_string(),
+					::prisma_client_rust::PrismaValue::Object(vec![(
+						"increment".to_string(),
+						::prisma_client_rust::PrismaValue::Int(value as i64),
+					)]),
+				),
+				SetParam::DecrementNextAttemptAt(value) => (
+					next_attempt_at::NAME.to_string(),
+					::prisma_client_rust::PrismaValue::Object(vec![(
+						"decrement".to_string(),
+						::prisma_client_rust::PrismaValue::Int(value as i64),
+					)]),
+				),
+				SetParam::MultiplyNextAttemptAt(value) => (
+					next_attempt_at::NAME.to_string(),
+					::prisma_client_rust::PrismaValue::Object(vec![(
+						"multiply".to_string(),
+						::prisma_client_rust::PrismaValue::Int(value as i64),
+					)]),
+				),
+				SetParam::DivideNextAttemptAt(value) => (
+					next_attempt_at::NAME.to_string(),
+					::prisma_client_rust::PrismaValue::Object(vec![(
+						"divide".to_string(),
+						::prisma_client_rust::PrismaValue::Int(value as i64),
+					)]),
+				),
 			}
 		}
 	}
@@ -3413,6 +3764,9 @@ pub mod outbound_rotation_claims {
 		CreatedAt(i32),
 		UpdatedAt(i32),
 		Note(Option<String>),
+		Attempts(i32),
+		FailingSince(i32),
+		NextAttemptAt(i32),
 	}
 	impl From<UncheckedSetParam> for SetParam {
 		fn from(param: UncheckedSetParam) -> Self {
@@ -3425,6 +3779,9 @@ pub mod outbound_rotation_claims {
 				UncheckedSetParam::CreatedAt(value) => Self::SetCreatedAt(value),
 				UncheckedSetParam::UpdatedAt(value) => Self::SetUpdatedAt(value),
 				UncheckedSetParam::Note(value) => Self::SetNote(value),
+				UncheckedSetParam::Attempts(value) => Self::SetAttempts(value),
+				UncheckedSetParam::FailingSince(value) => Self::SetFailingSince(value),
+				UncheckedSetParam::NextAttemptAt(value) => Self::SetNextAttemptAt(value),
 			}
 		}
 	}
@@ -3438,6 +3795,9 @@ pub mod outbound_rotation_claims {
 		CreatedAt(::prisma_client_rust::Direction),
 		UpdatedAt(::prisma_client_rust::Direction),
 		Note(::prisma_client_rust::Direction),
+		Attempts(::prisma_client_rust::Direction),
+		FailingSince(::prisma_client_rust::Direction),
+		NextAttemptAt(::prisma_client_rust::Direction),
 	}
 	impl Into<(String, ::prisma_client_rust::PrismaValue)> for OrderByParam {
 		fn into(self) -> (String, ::prisma_client_rust::PrismaValue) {
@@ -3474,6 +3834,18 @@ pub mod outbound_rotation_claims {
 					note::NAME.to_string(),
 					::prisma_client_rust::PrismaValue::String(direction.to_string()),
 				),
+				Self::Attempts(direction) => (
+					attempts::NAME.to_string(),
+					::prisma_client_rust::PrismaValue::String(direction.to_string()),
+				),
+				Self::FailingSince(direction) => (
+					failing_since::NAME.to_string(),
+					::prisma_client_rust::PrismaValue::String(direction.to_string()),
+				),
+				Self::NextAttemptAt(direction) => (
+					next_attempt_at::NAME.to_string(),
+					::prisma_client_rust::PrismaValue::String(direction.to_string()),
+				),
 			}
 		}
 	}
@@ -3491,6 +3863,9 @@ pub mod outbound_rotation_claims {
 		CreatedAt(_prisma::read_filters::IntFilter),
 		UpdatedAt(_prisma::read_filters::IntFilter),
 		Note(_prisma::read_filters::StringNullableFilter),
+		Attempts(_prisma::read_filters::IntFilter),
+		FailingSince(_prisma::read_filters::IntFilter),
+		NextAttemptAt(_prisma::read_filters::IntFilter),
 	}
 	impl ::prisma_client_rust::WhereInput for WhereParam {
 		fn serialize(self) -> ::prisma_client_rust::SerializedWhereInput {
@@ -3549,6 +3924,9 @@ pub mod outbound_rotation_claims {
 				Self::CreatedAt(value) => (created_at::NAME, value.into()),
 				Self::UpdatedAt(value) => (updated_at::NAME, value.into()),
 				Self::Note(value) => (note::NAME, value.into()),
+				Self::Attempts(value) => (attempts::NAME, value.into()),
+				Self::FailingSince(value) => (failing_since::NAME, value.into()),
+				Self::NextAttemptAt(value) => (next_attempt_at::NAME, value.into()),
 			};
 			::prisma_client_rust::SerializedWhereInput::new(name, value.into())
 		}
@@ -3598,6 +3976,9 @@ pub mod outbound_rotation_claims {
 				::prisma_client_rust::sel(created_at::NAME),
 				::prisma_client_rust::sel(updated_at::NAME),
 				::prisma_client_rust::sel(note::NAME),
+				::prisma_client_rust::sel(attempts::NAME),
+				::prisma_client_rust::sel(failing_since::NAME),
+				::prisma_client_rust::sel(next_attempt_at::NAME),
 			]
 		}
 	}
@@ -3740,8 +4121,8 @@ pub mod outbound_request_claims {
 	pub const NAME: &str = "OutboundRequestClaims";
 	pub mod id {
 		use super::{
-			super::*, OrderByParam, SetParam, UncheckedSetParam, UniqueWhereParam, WhereParam,
-			WithParam, _prisma::*,
+			super::*, _prisma::*, OrderByParam, SetParam, UncheckedSetParam, UniqueWhereParam,
+			WhereParam, WithParam,
 		};
 		pub const NAME: &str = "id";
 		pub struct Set(pub i32);
@@ -3810,8 +4191,8 @@ pub mod outbound_request_claims {
 	}
 	pub mod dest {
 		use super::{
-			super::*, OrderByParam, SetParam, UncheckedSetParam, UniqueWhereParam, WhereParam,
-			WithParam, _prisma::*,
+			super::*, _prisma::*, OrderByParam, SetParam, UncheckedSetParam, UniqueWhereParam,
+			WhereParam, WithParam,
 		};
 		pub const NAME: &str = "dest";
 		pub struct Set(pub String);
@@ -3871,8 +4252,8 @@ pub mod outbound_request_claims {
 	}
 	pub mod commitment {
 		use super::{
-			super::*, OrderByParam, SetParam, UncheckedSetParam, UniqueWhereParam, WhereParam,
-			WithParam, _prisma::*,
+			super::*, _prisma::*, OrderByParam, SetParam, UncheckedSetParam, UniqueWhereParam,
+			WhereParam, WithParam,
 		};
 		pub const NAME: &str = "commitment";
 		pub struct Set(pub String);
@@ -3936,8 +4317,8 @@ pub mod outbound_request_claims {
 	}
 	pub mod encoded_request {
 		use super::{
-			super::*, OrderByParam, SetParam, UncheckedSetParam, UniqueWhereParam, WhereParam,
-			WithParam, _prisma::*,
+			super::*, _prisma::*, OrderByParam, SetParam, UncheckedSetParam, UniqueWhereParam,
+			WhereParam, WithParam,
 		};
 		pub const NAME: &str = "encoded_request";
 		pub struct Set(pub Vec<u8>);
@@ -3994,8 +4375,8 @@ pub mod outbound_request_claims {
 	}
 	pub mod delivery_height {
 		use super::{
-			super::*, OrderByParam, SetParam, UncheckedSetParam, UniqueWhereParam, WhereParam,
-			WithParam, _prisma::*,
+			super::*, _prisma::*, OrderByParam, SetParam, UncheckedSetParam, UniqueWhereParam,
+			WhereParam, WithParam,
 		};
 		pub const NAME: &str = "delivery_height";
 		pub struct Set(pub i64);
@@ -4068,8 +4449,8 @@ pub mod outbound_request_claims {
 	}
 	pub mod status {
 		use super::{
-			super::*, OrderByParam, SetParam, UncheckedSetParam, UniqueWhereParam, WhereParam,
-			WithParam, _prisma::*,
+			super::*, _prisma::*, OrderByParam, SetParam, UncheckedSetParam, UniqueWhereParam,
+			WhereParam, WithParam,
 		};
 		pub const NAME: &str = "status";
 		pub struct Set(pub String);
@@ -4133,8 +4514,8 @@ pub mod outbound_request_claims {
 	}
 	pub mod created_at {
 		use super::{
-			super::*, OrderByParam, SetParam, UncheckedSetParam, UniqueWhereParam, WhereParam,
-			WithParam, _prisma::*,
+			super::*, _prisma::*, OrderByParam, SetParam, UncheckedSetParam, UniqueWhereParam,
+			WhereParam, WithParam,
 		};
 		pub const NAME: &str = "created_at";
 		pub struct Set(pub i32);
@@ -4207,8 +4588,8 @@ pub mod outbound_request_claims {
 	}
 	pub mod updated_at {
 		use super::{
-			super::*, OrderByParam, SetParam, UncheckedSetParam, UniqueWhereParam, WhereParam,
-			WithParam, _prisma::*,
+			super::*, _prisma::*, OrderByParam, SetParam, UncheckedSetParam, UniqueWhereParam,
+			WhereParam, WithParam,
 		};
 		pub const NAME: &str = "updated_at";
 		pub struct Set(pub i32);
@@ -4281,8 +4662,8 @@ pub mod outbound_request_claims {
 	}
 	pub mod note {
 		use super::{
-			super::*, OrderByParam, SetParam, UncheckedSetParam, UniqueWhereParam, WhereParam,
-			WithParam, _prisma::*,
+			super::*, _prisma::*, OrderByParam, SetParam, UncheckedSetParam, UniqueWhereParam,
+			WhereParam, WithParam,
 		};
 		pub const NAME: &str = "note";
 		pub struct Set(pub Option<String>);
@@ -4344,6 +4725,228 @@ pub mod outbound_request_claims {
 			}
 		}
 	}
+	pub mod attempts {
+		use super::{
+			super::*, _prisma::*, OrderByParam, SetParam, UncheckedSetParam, UniqueWhereParam,
+			WhereParam, WithParam,
+		};
+		pub const NAME: &str = "attempts";
+		pub struct Set(pub i32);
+		impl From<Set> for SetParam {
+			fn from(Set(v): Set) -> Self {
+				Self::SetAttempts(v)
+			}
+		}
+		impl From<Set> for UncheckedSetParam {
+			fn from(Set(v): Set) -> Self {
+				Self::Attempts(v)
+			}
+		}
+		pub fn set<T: From<Set>>(value: i32) -> T {
+			Set(value).into()
+		}
+		pub fn order(direction: ::prisma_client_rust::Direction) -> OrderByParam {
+			OrderByParam::Attempts(direction)
+		}
+		pub fn equals(value: i32) -> WhereParam {
+			WhereParam::Attempts(_prisma::read_filters::IntFilter::Equals(value))
+		}
+		::prisma_client_rust::scalar_where_param_fns!(
+			_prisma::read_filters::IntFilter,
+			Attempts,
+			{
+				fn in_vec(_: Vec<i32>) -> InVec;
+				fn not_in_vec(_: Vec<i32>) -> NotInVec;
+				fn lt(_: i32) -> Lt;
+				fn lte(_: i32) -> Lte;
+				fn gt(_: i32) -> Gt;
+				fn gte(_: i32) -> Gte;
+				fn not(_: i32) -> Not;
+			}
+		);
+		pub fn increment(value: i32) -> SetParam {
+			SetParam::IncrementAttempts(value)
+		}
+		pub fn decrement(value: i32) -> SetParam {
+			SetParam::DecrementAttempts(value)
+		}
+		pub fn multiply(value: i32) -> SetParam {
+			SetParam::MultiplyAttempts(value)
+		}
+		pub fn divide(value: i32) -> SetParam {
+			SetParam::DivideAttempts(value)
+		}
+		pub struct Include;
+		impl Into<super::IncludeParam> for Include {
+			fn into(self) -> super::IncludeParam {
+				super::IncludeParam::Attempts(self)
+			}
+		}
+		impl Include {
+			pub fn to_selection(self) -> ::prisma_client_rust::Selection {
+				::prisma_client_rust::sel(NAME)
+			}
+		}
+		pub struct Select;
+		impl Into<super::SelectParam> for Select {
+			fn into(self) -> super::SelectParam {
+				super::SelectParam::Attempts(self)
+			}
+		}
+		impl Select {
+			pub fn to_selection(self) -> ::prisma_client_rust::Selection {
+				::prisma_client_rust::sel(NAME)
+			}
+		}
+	}
+	pub mod failing_since {
+		use super::{
+			super::*, _prisma::*, OrderByParam, SetParam, UncheckedSetParam, UniqueWhereParam,
+			WhereParam, WithParam,
+		};
+		pub const NAME: &str = "failing_since";
+		pub struct Set(pub i32);
+		impl From<Set> for SetParam {
+			fn from(Set(v): Set) -> Self {
+				Self::SetFailingSince(v)
+			}
+		}
+		impl From<Set> for UncheckedSetParam {
+			fn from(Set(v): Set) -> Self {
+				Self::FailingSince(v)
+			}
+		}
+		pub fn set<T: From<Set>>(value: i32) -> T {
+			Set(value).into()
+		}
+		pub fn order(direction: ::prisma_client_rust::Direction) -> OrderByParam {
+			OrderByParam::FailingSince(direction)
+		}
+		pub fn equals(value: i32) -> WhereParam {
+			WhereParam::FailingSince(_prisma::read_filters::IntFilter::Equals(value))
+		}
+		::prisma_client_rust::scalar_where_param_fns!(
+			_prisma::read_filters::IntFilter,
+			FailingSince,
+			{
+				fn in_vec(_: Vec<i32>) -> InVec;
+				fn not_in_vec(_: Vec<i32>) -> NotInVec;
+				fn lt(_: i32) -> Lt;
+				fn lte(_: i32) -> Lte;
+				fn gt(_: i32) -> Gt;
+				fn gte(_: i32) -> Gte;
+				fn not(_: i32) -> Not;
+			}
+		);
+		pub fn increment(value: i32) -> SetParam {
+			SetParam::IncrementFailingSince(value)
+		}
+		pub fn decrement(value: i32) -> SetParam {
+			SetParam::DecrementFailingSince(value)
+		}
+		pub fn multiply(value: i32) -> SetParam {
+			SetParam::MultiplyFailingSince(value)
+		}
+		pub fn divide(value: i32) -> SetParam {
+			SetParam::DivideFailingSince(value)
+		}
+		pub struct Include;
+		impl Into<super::IncludeParam> for Include {
+			fn into(self) -> super::IncludeParam {
+				super::IncludeParam::FailingSince(self)
+			}
+		}
+		impl Include {
+			pub fn to_selection(self) -> ::prisma_client_rust::Selection {
+				::prisma_client_rust::sel(NAME)
+			}
+		}
+		pub struct Select;
+		impl Into<super::SelectParam> for Select {
+			fn into(self) -> super::SelectParam {
+				super::SelectParam::FailingSince(self)
+			}
+		}
+		impl Select {
+			pub fn to_selection(self) -> ::prisma_client_rust::Selection {
+				::prisma_client_rust::sel(NAME)
+			}
+		}
+	}
+	pub mod next_attempt_at {
+		use super::{
+			super::*, _prisma::*, OrderByParam, SetParam, UncheckedSetParam, UniqueWhereParam,
+			WhereParam, WithParam,
+		};
+		pub const NAME: &str = "next_attempt_at";
+		pub struct Set(pub i32);
+		impl From<Set> for SetParam {
+			fn from(Set(v): Set) -> Self {
+				Self::SetNextAttemptAt(v)
+			}
+		}
+		impl From<Set> for UncheckedSetParam {
+			fn from(Set(v): Set) -> Self {
+				Self::NextAttemptAt(v)
+			}
+		}
+		pub fn set<T: From<Set>>(value: i32) -> T {
+			Set(value).into()
+		}
+		pub fn order(direction: ::prisma_client_rust::Direction) -> OrderByParam {
+			OrderByParam::NextAttemptAt(direction)
+		}
+		pub fn equals(value: i32) -> WhereParam {
+			WhereParam::NextAttemptAt(_prisma::read_filters::IntFilter::Equals(value))
+		}
+		::prisma_client_rust::scalar_where_param_fns!(
+			_prisma::read_filters::IntFilter,
+			NextAttemptAt,
+			{
+				fn in_vec(_: Vec<i32>) -> InVec;
+				fn not_in_vec(_: Vec<i32>) -> NotInVec;
+				fn lt(_: i32) -> Lt;
+				fn lte(_: i32) -> Lte;
+				fn gt(_: i32) -> Gt;
+				fn gte(_: i32) -> Gte;
+				fn not(_: i32) -> Not;
+			}
+		);
+		pub fn increment(value: i32) -> SetParam {
+			SetParam::IncrementNextAttemptAt(value)
+		}
+		pub fn decrement(value: i32) -> SetParam {
+			SetParam::DecrementNextAttemptAt(value)
+		}
+		pub fn multiply(value: i32) -> SetParam {
+			SetParam::MultiplyNextAttemptAt(value)
+		}
+		pub fn divide(value: i32) -> SetParam {
+			SetParam::DivideNextAttemptAt(value)
+		}
+		pub struct Include;
+		impl Into<super::IncludeParam> for Include {
+			fn into(self) -> super::IncludeParam {
+				super::IncludeParam::NextAttemptAt(self)
+			}
+		}
+		impl Include {
+			pub fn to_selection(self) -> ::prisma_client_rust::Selection {
+				::prisma_client_rust::sel(NAME)
+			}
+		}
+		pub struct Select;
+		impl Into<super::SelectParam> for Select {
+			fn into(self) -> super::SelectParam {
+				super::SelectParam::NextAttemptAt(self)
+			}
+		}
+		impl Select {
+			pub fn to_selection(self) -> ::prisma_client_rust::Selection {
+				::prisma_client_rust::sel(NAME)
+			}
+		}
+	}
 	pub fn create(
 		dest: String,
 		commitment: String,
@@ -4387,7 +4990,7 @@ pub mod outbound_request_claims {
 		)
 	}
 	#[macro_export]
-	macro_rules ! _select_outbound_request_claims { ($ (($ ($ func_arg : ident : $ func_arg_ty : ty) , +) =>) ? $ module_name : ident { $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) + }) => { # [allow (warnings)] pub mod $ module_name { crate :: prisma :: outbound_request_claims :: select ! (@ definitions ; $ module_name ; $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) +) ; use super :: * ; pub struct Selection (Vec < :: prisma_client_rust :: Selection >) ; impl :: prisma_client_rust :: SelectType for Selection { type Data = Data ; type ModelData = crate :: prisma :: outbound_request_claims :: Data ; fn to_selections (self) -> Vec < :: prisma_client_rust :: Selection > { self . 0 } } pub fn select ($ ($ ($ func_arg : $ func_arg_ty) , +) ?) -> Selection { Selection ([crate :: prisma :: outbound_request_claims :: select ! (@ selections_to_params ; : select { $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) + }) . into_iter () . map (| p | p . to_selection ()) . collect :: < Vec < _ >> () ,] . into_iter () . flatten () . collect :: < Vec < _ >> ()) } } } ; ({ $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) + }) => { { crate :: prisma :: outbound_request_claims :: select ! (@ definitions ; ; $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) +) ; pub struct Selection (Vec < :: prisma_client_rust :: Selection >) ; impl :: prisma_client_rust :: SelectType for Selection { type Data = Data ; type ModelData = crate :: prisma :: outbound_request_claims :: Data ; fn to_selections (self) -> Vec < :: prisma_client_rust :: Selection > { self . 0 } } Selection ([crate :: prisma :: outbound_request_claims :: select ! (@ selections_to_params ; : select { $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) + }) . into_iter () . map (| p | p . to_selection ()) . collect :: < Vec < _ >> () ,] . into_iter () . flatten () . collect :: < Vec < _ >> ()) } } ; (@ definitions ; $ ($ module_name : ident) ? ; $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) +) => { # [allow (warnings)] enum Fields { id , dest , commitment , encoded_request , delivery_height , status , created_at , updated_at , note } # [allow (warnings)] impl Fields { fn selections () { $ (let _ = Fields :: $ field ;) + } } # [allow (warnings)] # [derive (std :: fmt :: Debug , Clone)] pub struct Data { $ (pub $ field : crate :: prisma :: outbound_request_claims :: select ! (@ field_type ; $ field $ (: $ selection_mode { $ ($ selections) + }) ?) ,) + } impl :: serde :: Serialize for Data { fn serialize < S > (& self , serializer : S) -> Result < S :: Ok , S :: Error > where S : :: serde :: Serializer , { use :: serde :: ser :: SerializeStruct ; let mut state = serializer . serialize_struct ("Data" , [$ (stringify ! ($ field) ,) +] . len ()) ? ; $ (state . serialize_field (crate :: prisma :: outbound_request_claims :: $ field :: NAME , & self . $ field) ? ;) * state . end () } } impl < 'de > :: serde :: Deserialize < 'de > for Data { fn deserialize < D > (deserializer : D) -> Result < Self , D :: Error > where D : :: serde :: Deserializer < 'de > , { # [allow (warnings)] enum Field { $ ($ field) , + , } impl < 'de > :: serde :: Deserialize < 'de > for Field { fn deserialize < D > (deserializer : D) -> Result < Field , D :: Error > where D : :: serde :: Deserializer < 'de > , { struct FieldVisitor ; impl < 'de > :: serde :: de :: Visitor < 'de > for FieldVisitor { type Value = Field ; fn expecting (& self , formatter : & mut :: std :: fmt :: Formatter) -> :: std :: fmt :: Result { formatter . write_str (& [$ (crate :: prisma :: outbound_request_claims :: $ field :: NAME) , + ,] . into_iter () . collect :: < Vec < _ >> () . join (", ")) } fn visit_str < E > (self , value : & str) -> Result < Field , E > where E : :: serde :: de :: Error , { match value { $ (crate :: prisma :: outbound_request_claims :: $ field :: NAME => Ok (Field :: $ field)) , * , _ => Err (:: serde :: de :: Error :: unknown_field (value , FIELDS)) , } } } deserializer . deserialize_identifier (FieldVisitor) } } struct DataVisitor ; impl < 'de > :: serde :: de :: Visitor < 'de > for DataVisitor { type Value = Data ; fn expecting (& self , formatter : & mut std :: fmt :: Formatter) -> std :: fmt :: Result { formatter . write_str ("struct Data") } fn visit_map < V > (self , mut map : V) -> Result < Data , V :: Error > where V : :: serde :: de :: MapAccess < 'de > , { $ (let mut $ field = None ;) * while let Some (key) = map . next_key () ? { match key { $ (Field :: $ field => { if $ field . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: outbound_request_claims :: $ field :: NAME)) ; } $ field = Some (map . next_value () ?) ; }) * } } $ (let $ field = $ field . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: outbound_request_claims :: $ field :: NAME)) ? ;) * Ok (Data { $ ($ field) , * }) } } const FIELDS : & 'static [& 'static str] = & ["id" , "dest" , "commitment" , "encoded_request" , "delivery_height" , "status" , "created_at" , "updated_at" , "note"] ; deserializer . deserialize_struct ("Data" , FIELDS , DataVisitor) } } $ ($ (pub mod $ field { crate :: prisma :: outbound_request_claims :: $ selection_mode ! (@ field_module ; $ field : $ selection_mode { $ ($ selections) + }) ; }) ?) + } ; (@ field_type ; id) => { i32 } ; (@ field_type ; dest) => { String } ; (@ field_type ; commitment) => { String } ; (@ field_type ; encoded_request) => { Vec < u8 > } ; (@ field_type ; delivery_height) => { i64 } ; (@ field_type ; status) => { String } ; (@ field_type ; created_at) => { i32 } ; (@ field_type ; updated_at) => { i32 } ; (@ field_type ; note) => { Option < String > } ; (@ field_type ; $ field : ident $ ($ tokens : tt) *) => { compile_error ! (stringify ! (Cannot include nonexistent relation $ field on model "OutboundRequestClaims" , available relations are "id, dest, commitment, encoded_request, delivery_height, status, created_at, updated_at, note")) } ; (@ field_module ; $ ($ tokens : tt) *) => { } ; (@ selection_field_to_selection_param ; id) => { Into :: < crate :: prisma :: outbound_request_claims :: SelectParam > :: into (crate :: prisma :: outbound_request_claims :: id :: Select) } ; (@ selection_field_to_selection_param ; dest) => { Into :: < crate :: prisma :: outbound_request_claims :: SelectParam > :: into (crate :: prisma :: outbound_request_claims :: dest :: Select) } ; (@ selection_field_to_selection_param ; commitment) => { Into :: < crate :: prisma :: outbound_request_claims :: SelectParam > :: into (crate :: prisma :: outbound_request_claims :: commitment :: Select) } ; (@ selection_field_to_selection_param ; encoded_request) => { Into :: < crate :: prisma :: outbound_request_claims :: SelectParam > :: into (crate :: prisma :: outbound_request_claims :: encoded_request :: Select) } ; (@ selection_field_to_selection_param ; delivery_height) => { Into :: < crate :: prisma :: outbound_request_claims :: SelectParam > :: into (crate :: prisma :: outbound_request_claims :: delivery_height :: Select) } ; (@ selection_field_to_selection_param ; status) => { Into :: < crate :: prisma :: outbound_request_claims :: SelectParam > :: into (crate :: prisma :: outbound_request_claims :: status :: Select) } ; (@ selection_field_to_selection_param ; created_at) => { Into :: < crate :: prisma :: outbound_request_claims :: SelectParam > :: into (crate :: prisma :: outbound_request_claims :: created_at :: Select) } ; (@ selection_field_to_selection_param ; updated_at) => { Into :: < crate :: prisma :: outbound_request_claims :: SelectParam > :: into (crate :: prisma :: outbound_request_claims :: updated_at :: Select) } ; (@ selection_field_to_selection_param ; note) => { Into :: < crate :: prisma :: outbound_request_claims :: SelectParam > :: into (crate :: prisma :: outbound_request_claims :: note :: Select) } ; (@ selection_field_to_selection_param ; $ ($ tokens : tt) *) => { compile_error ! (stringify ! ($ ($ tokens) *)) } ; (@ selections_to_params ; : $ macro_name : ident { $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) + }) => { [$ (crate :: prisma :: outbound_request_claims :: $ macro_name ! (@ selection_field_to_selection_param ; $ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) ,) +] } ; (@ filters_to_args ;) => { vec ! [] } ; (@ filters_to_args ; $ ($ t : tt) *) => { $ ($ t) * } ; (@ field_serde_name ; id) => { "id" } ; (@ field_serde_name ; dest) => { "dest" } ; (@ field_serde_name ; commitment) => { "commitment" } ; (@ field_serde_name ; encoded_request) => { "encoded_request" } ; (@ field_serde_name ; delivery_height) => { "delivery_height" } ; (@ field_serde_name ; status) => { "status" } ; (@ field_serde_name ; created_at) => { "created_at" } ; (@ field_serde_name ; updated_at) => { "updated_at" } ; (@ field_serde_name ; note) => { "note" } ; }
+	macro_rules ! _select_outbound_request_claims { ($ (($ ($ func_arg : ident : $ func_arg_ty : ty) , +) =>) ? $ module_name : ident { $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) + }) => { # [allow (warnings)] pub mod $ module_name { crate :: prisma :: outbound_request_claims :: select ! (@ definitions ; $ module_name ; $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) +) ; use super :: * ; pub struct Selection (Vec < :: prisma_client_rust :: Selection >) ; impl :: prisma_client_rust :: SelectType for Selection { type Data = Data ; type ModelData = crate :: prisma :: outbound_request_claims :: Data ; fn to_selections (self) -> Vec < :: prisma_client_rust :: Selection > { self . 0 } } pub fn select ($ ($ ($ func_arg : $ func_arg_ty) , +) ?) -> Selection { Selection ([crate :: prisma :: outbound_request_claims :: select ! (@ selections_to_params ; : select { $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) + }) . into_iter () . map (| p | p . to_selection ()) . collect :: < Vec < _ >> () ,] . into_iter () . flatten () . collect :: < Vec < _ >> ()) } } } ; ({ $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) + }) => { { crate :: prisma :: outbound_request_claims :: select ! (@ definitions ; ; $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) +) ; pub struct Selection (Vec < :: prisma_client_rust :: Selection >) ; impl :: prisma_client_rust :: SelectType for Selection { type Data = Data ; type ModelData = crate :: prisma :: outbound_request_claims :: Data ; fn to_selections (self) -> Vec < :: prisma_client_rust :: Selection > { self . 0 } } Selection ([crate :: prisma :: outbound_request_claims :: select ! (@ selections_to_params ; : select { $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) + }) . into_iter () . map (| p | p . to_selection ()) . collect :: < Vec < _ >> () ,] . into_iter () . flatten () . collect :: < Vec < _ >> ()) } } ; (@ definitions ; $ ($ module_name : ident) ? ; $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) +) => { # [allow (warnings)] enum Fields { id , dest , commitment , encoded_request , delivery_height , status , created_at , updated_at , note , attempts , failing_since , next_attempt_at } # [allow (warnings)] impl Fields { fn selections () { $ (let _ = Fields :: $ field ;) + } } # [allow (warnings)] # [derive (std :: fmt :: Debug , Clone)] pub struct Data { $ (pub $ field : crate :: prisma :: outbound_request_claims :: select ! (@ field_type ; $ field $ (: $ selection_mode { $ ($ selections) + }) ?) ,) + } impl :: serde :: Serialize for Data { fn serialize < S > (& self , serializer : S) -> Result < S :: Ok , S :: Error > where S : :: serde :: Serializer , { use :: serde :: ser :: SerializeStruct ; let mut state = serializer . serialize_struct ("Data" , [$ (stringify ! ($ field) ,) +] . len ()) ? ; $ (state . serialize_field (crate :: prisma :: outbound_request_claims :: $ field :: NAME , & self . $ field) ? ;) * state . end () } } impl < 'de > :: serde :: Deserialize < 'de > for Data { fn deserialize < D > (deserializer : D) -> Result < Self , D :: Error > where D : :: serde :: Deserializer < 'de > , { # [allow (warnings)] enum Field { $ ($ field) , + , } impl < 'de > :: serde :: Deserialize < 'de > for Field { fn deserialize < D > (deserializer : D) -> Result < Field , D :: Error > where D : :: serde :: Deserializer < 'de > , { struct FieldVisitor ; impl < 'de > :: serde :: de :: Visitor < 'de > for FieldVisitor { type Value = Field ; fn expecting (& self , formatter : & mut :: std :: fmt :: Formatter) -> :: std :: fmt :: Result { formatter . write_str (& [$ (crate :: prisma :: outbound_request_claims :: $ field :: NAME) , + ,] . into_iter () . collect :: < Vec < _ >> () . join (", ")) } fn visit_str < E > (self , value : & str) -> Result < Field , E > where E : :: serde :: de :: Error , { match value { $ (crate :: prisma :: outbound_request_claims :: $ field :: NAME => Ok (Field :: $ field)) , * , _ => Err (:: serde :: de :: Error :: unknown_field (value , FIELDS)) , } } } deserializer . deserialize_identifier (FieldVisitor) } } struct DataVisitor ; impl < 'de > :: serde :: de :: Visitor < 'de > for DataVisitor { type Value = Data ; fn expecting (& self , formatter : & mut std :: fmt :: Formatter) -> std :: fmt :: Result { formatter . write_str ("struct Data") } fn visit_map < V > (self , mut map : V) -> Result < Data , V :: Error > where V : :: serde :: de :: MapAccess < 'de > , { $ (let mut $ field = None ;) * while let Some (key) = map . next_key () ? { match key { $ (Field :: $ field => { if $ field . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: outbound_request_claims :: $ field :: NAME)) ; } $ field = Some (map . next_value () ?) ; }) * } } $ (let $ field = $ field . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: outbound_request_claims :: $ field :: NAME)) ? ;) * Ok (Data { $ ($ field) , * }) } } const FIELDS : & 'static [& 'static str] = & ["id" , "dest" , "commitment" , "encoded_request" , "delivery_height" , "status" , "created_at" , "updated_at" , "note" , "attempts" , "failing_since" , "next_attempt_at"] ; deserializer . deserialize_struct ("Data" , FIELDS , DataVisitor) } } $ ($ (pub mod $ field { crate :: prisma :: outbound_request_claims :: $ selection_mode ! (@ field_module ; $ field : $ selection_mode { $ ($ selections) + }) ; }) ?) + } ; (@ field_type ; id) => { i32 } ; (@ field_type ; dest) => { String } ; (@ field_type ; commitment) => { String } ; (@ field_type ; encoded_request) => { Vec < u8 > } ; (@ field_type ; delivery_height) => { i64 } ; (@ field_type ; status) => { String } ; (@ field_type ; created_at) => { i32 } ; (@ field_type ; updated_at) => { i32 } ; (@ field_type ; note) => { Option < String > } ; (@ field_type ; attempts) => { i32 } ; (@ field_type ; failing_since) => { i32 } ; (@ field_type ; next_attempt_at) => { i32 } ; (@ field_type ; $ field : ident $ ($ tokens : tt) *) => { compile_error ! (stringify ! (Cannot include nonexistent relation $ field on model "OutboundRequestClaims" , available relations are "id, dest, commitment, encoded_request, delivery_height, status, created_at, updated_at, note, attempts, failing_since, next_attempt_at")) } ; (@ field_module ; $ ($ tokens : tt) *) => { } ; (@ selection_field_to_selection_param ; id) => { Into :: < crate :: prisma :: outbound_request_claims :: SelectParam > :: into (crate :: prisma :: outbound_request_claims :: id :: Select) } ; (@ selection_field_to_selection_param ; dest) => { Into :: < crate :: prisma :: outbound_request_claims :: SelectParam > :: into (crate :: prisma :: outbound_request_claims :: dest :: Select) } ; (@ selection_field_to_selection_param ; commitment) => { Into :: < crate :: prisma :: outbound_request_claims :: SelectParam > :: into (crate :: prisma :: outbound_request_claims :: commitment :: Select) } ; (@ selection_field_to_selection_param ; encoded_request) => { Into :: < crate :: prisma :: outbound_request_claims :: SelectParam > :: into (crate :: prisma :: outbound_request_claims :: encoded_request :: Select) } ; (@ selection_field_to_selection_param ; delivery_height) => { Into :: < crate :: prisma :: outbound_request_claims :: SelectParam > :: into (crate :: prisma :: outbound_request_claims :: delivery_height :: Select) } ; (@ selection_field_to_selection_param ; status) => { Into :: < crate :: prisma :: outbound_request_claims :: SelectParam > :: into (crate :: prisma :: outbound_request_claims :: status :: Select) } ; (@ selection_field_to_selection_param ; created_at) => { Into :: < crate :: prisma :: outbound_request_claims :: SelectParam > :: into (crate :: prisma :: outbound_request_claims :: created_at :: Select) } ; (@ selection_field_to_selection_param ; updated_at) => { Into :: < crate :: prisma :: outbound_request_claims :: SelectParam > :: into (crate :: prisma :: outbound_request_claims :: updated_at :: Select) } ; (@ selection_field_to_selection_param ; note) => { Into :: < crate :: prisma :: outbound_request_claims :: SelectParam > :: into (crate :: prisma :: outbound_request_claims :: note :: Select) } ; (@ selection_field_to_selection_param ; attempts) => { Into :: < crate :: prisma :: outbound_request_claims :: SelectParam > :: into (crate :: prisma :: outbound_request_claims :: attempts :: Select) } ; (@ selection_field_to_selection_param ; failing_since) => { Into :: < crate :: prisma :: outbound_request_claims :: SelectParam > :: into (crate :: prisma :: outbound_request_claims :: failing_since :: Select) } ; (@ selection_field_to_selection_param ; next_attempt_at) => { Into :: < crate :: prisma :: outbound_request_claims :: SelectParam > :: into (crate :: prisma :: outbound_request_claims :: next_attempt_at :: Select) } ; (@ selection_field_to_selection_param ; $ ($ tokens : tt) *) => { compile_error ! (stringify ! ($ ($ tokens) *)) } ; (@ selections_to_params ; : $ macro_name : ident { $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) + }) => { [$ (crate :: prisma :: outbound_request_claims :: $ macro_name ! (@ selection_field_to_selection_param ; $ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) ,) +] } ; (@ filters_to_args ;) => { vec ! [] } ; (@ filters_to_args ; $ ($ t : tt) *) => { $ ($ t) * } ; (@ field_serde_name ; id) => { "id" } ; (@ field_serde_name ; dest) => { "dest" } ; (@ field_serde_name ; commitment) => { "commitment" } ; (@ field_serde_name ; encoded_request) => { "encoded_request" } ; (@ field_serde_name ; delivery_height) => { "delivery_height" } ; (@ field_serde_name ; status) => { "status" } ; (@ field_serde_name ; created_at) => { "created_at" } ; (@ field_serde_name ; updated_at) => { "updated_at" } ; (@ field_serde_name ; note) => { "note" } ; (@ field_serde_name ; attempts) => { "attempts" } ; (@ field_serde_name ; failing_since) => { "failing_since" } ; (@ field_serde_name ; next_attempt_at) => { "next_attempt_at" } ; }
 	pub use _select_outbound_request_claims as select;
 	pub enum SelectParam {
 		Id(id::Select),
@@ -4399,6 +5002,9 @@ pub mod outbound_request_claims {
 		CreatedAt(created_at::Select),
 		UpdatedAt(updated_at::Select),
 		Note(note::Select),
+		Attempts(attempts::Select),
+		FailingSince(failing_since::Select),
+		NextAttemptAt(next_attempt_at::Select),
 	}
 	impl SelectParam {
 		pub fn to_selection(self) -> ::prisma_client_rust::Selection {
@@ -4412,11 +5018,14 @@ pub mod outbound_request_claims {
 				Self::CreatedAt(data) => data.to_selection(),
 				Self::UpdatedAt(data) => data.to_selection(),
 				Self::Note(data) => data.to_selection(),
+				Self::Attempts(data) => data.to_selection(),
+				Self::FailingSince(data) => data.to_selection(),
+				Self::NextAttemptAt(data) => data.to_selection(),
 			}
 		}
 	}
 	#[macro_export]
-	macro_rules ! _include_outbound_request_claims { ($ (($ ($ func_arg : ident : $ func_arg_ty : ty) , +) =>) ? $ module_name : ident { $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) + }) => { # [allow (warnings)] pub mod $ module_name { crate :: prisma :: outbound_request_claims :: include ! (@ definitions ; $ module_name ; $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) +) ; use super :: * ; pub struct Selection (Vec < :: prisma_client_rust :: Selection >) ; impl :: prisma_client_rust :: IncludeType for Selection { type Data = Data ; type ModelData = crate :: prisma :: outbound_request_claims :: Data ; fn to_selections (self) -> Vec < :: prisma_client_rust :: Selection > { self . 0 } } pub fn include ($ ($ ($ func_arg : $ func_arg_ty) , +) ?) -> Selection { Selection ([crate :: prisma :: outbound_request_claims :: include ! (@ selections_to_params ; : include { $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) + }) . into_iter () . map (| p | p . to_selection ()) . collect :: < Vec < _ >> () , < crate :: prisma :: outbound_request_claims :: Types as :: prisma_client_rust :: ModelTypes > :: scalar_selections ()] . into_iter () . flatten () . collect :: < Vec < _ >> ()) } } } ; ({ $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) + }) => { { crate :: prisma :: outbound_request_claims :: include ! (@ definitions ; ; $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) +) ; pub struct Selection (Vec < :: prisma_client_rust :: Selection >) ; impl :: prisma_client_rust :: IncludeType for Selection { type Data = Data ; type ModelData = crate :: prisma :: outbound_request_claims :: Data ; fn to_selections (self) -> Vec < :: prisma_client_rust :: Selection > { self . 0 } } Selection ([crate :: prisma :: outbound_request_claims :: include ! (@ selections_to_params ; : include { $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) + }) . into_iter () . map (| p | p . to_selection ()) . collect :: < Vec < _ >> () , < crate :: prisma :: outbound_request_claims :: Types as :: prisma_client_rust :: ModelTypes > :: scalar_selections ()] . into_iter () . flatten () . collect :: < Vec < _ >> ()) } } ; (@ definitions ; $ ($ module_name : ident) ? ; $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) +) => { # [allow (warnings)] enum Fields { } # [allow (warnings)] impl Fields { fn selections () { $ (let _ = Fields :: $ field ;) + } } # [allow (warnings)] # [derive (std :: fmt :: Debug , Clone)] pub struct Data { pub id : i32 , pub dest : String , pub commitment : String , pub encoded_request : Vec < u8 > , pub delivery_height : i64 , pub status : String , pub created_at : i32 , pub updated_at : i32 , pub note : Option < String > , $ (pub $ field : crate :: prisma :: outbound_request_claims :: include ! (@ field_type ; $ field $ (: $ selection_mode { $ ($ selections) + }) ?) ,) + } impl :: serde :: Serialize for Data { fn serialize < S > (& self , serializer : S) -> Result < S :: Ok , S :: Error > where S : :: serde :: Serializer , { use :: serde :: ser :: SerializeStruct ; let mut state = serializer . serialize_struct ("Data" , [$ (stringify ! ($ field) ,) + stringify ! (id) , stringify ! (dest) , stringify ! (commitment) , stringify ! (encoded_request) , stringify ! (delivery_height) , stringify ! (status) , stringify ! (created_at) , stringify ! (updated_at) , stringify ! (note)] . len ()) ? ; $ (state . serialize_field (crate :: prisma :: outbound_request_claims :: $ field :: NAME , & self . $ field) ? ;) * state . serialize_field (crate :: prisma :: outbound_request_claims :: id :: NAME , & self . id) ? ; state . serialize_field (crate :: prisma :: outbound_request_claims :: dest :: NAME , & self . dest) ? ; state . serialize_field (crate :: prisma :: outbound_request_claims :: commitment :: NAME , & self . commitment) ? ; state . serialize_field (crate :: prisma :: outbound_request_claims :: encoded_request :: NAME , & self . encoded_request) ? ; state . serialize_field (crate :: prisma :: outbound_request_claims :: delivery_height :: NAME , & self . delivery_height) ? ; state . serialize_field (crate :: prisma :: outbound_request_claims :: status :: NAME , & self . status) ? ; state . serialize_field (crate :: prisma :: outbound_request_claims :: created_at :: NAME , & self . created_at) ? ; state . serialize_field (crate :: prisma :: outbound_request_claims :: updated_at :: NAME , & self . updated_at) ? ; state . serialize_field (crate :: prisma :: outbound_request_claims :: note :: NAME , & self . note) ? ; state . end () } } impl < 'de > :: serde :: Deserialize < 'de > for Data { fn deserialize < D > (deserializer : D) -> Result < Self , D :: Error > where D : :: serde :: Deserializer < 'de > , { # [allow (warnings)] enum Field { $ ($ field) , + , id , dest , commitment , encoded_request , delivery_height , status , created_at , updated_at , note } impl < 'de > :: serde :: Deserialize < 'de > for Field { fn deserialize < D > (deserializer : D) -> Result < Field , D :: Error > where D : :: serde :: Deserializer < 'de > , { struct FieldVisitor ; impl < 'de > :: serde :: de :: Visitor < 'de > for FieldVisitor { type Value = Field ; fn expecting (& self , formatter : & mut :: std :: fmt :: Formatter) -> :: std :: fmt :: Result { formatter . write_str (& [$ (crate :: prisma :: outbound_request_claims :: $ field :: NAME) , + , crate :: prisma :: outbound_request_claims :: id :: NAME , crate :: prisma :: outbound_request_claims :: dest :: NAME , crate :: prisma :: outbound_request_claims :: commitment :: NAME , crate :: prisma :: outbound_request_claims :: encoded_request :: NAME , crate :: prisma :: outbound_request_claims :: delivery_height :: NAME , crate :: prisma :: outbound_request_claims :: status :: NAME , crate :: prisma :: outbound_request_claims :: created_at :: NAME , crate :: prisma :: outbound_request_claims :: updated_at :: NAME , crate :: prisma :: outbound_request_claims :: note :: NAME] . into_iter () . collect :: < Vec < _ >> () . join (", ")) } fn visit_str < E > (self , value : & str) -> Result < Field , E > where E : :: serde :: de :: Error , { match value { $ (crate :: prisma :: outbound_request_claims :: $ field :: NAME => Ok (Field :: $ field)) , * , crate :: prisma :: outbound_request_claims :: id :: NAME => Ok (Field :: id) , crate :: prisma :: outbound_request_claims :: dest :: NAME => Ok (Field :: dest) , crate :: prisma :: outbound_request_claims :: commitment :: NAME => Ok (Field :: commitment) , crate :: prisma :: outbound_request_claims :: encoded_request :: NAME => Ok (Field :: encoded_request) , crate :: prisma :: outbound_request_claims :: delivery_height :: NAME => Ok (Field :: delivery_height) , crate :: prisma :: outbound_request_claims :: status :: NAME => Ok (Field :: status) , crate :: prisma :: outbound_request_claims :: created_at :: NAME => Ok (Field :: created_at) , crate :: prisma :: outbound_request_claims :: updated_at :: NAME => Ok (Field :: updated_at) , crate :: prisma :: outbound_request_claims :: note :: NAME => Ok (Field :: note) , _ => Err (:: serde :: de :: Error :: unknown_field (value , FIELDS)) , } } } deserializer . deserialize_identifier (FieldVisitor) } } struct DataVisitor ; impl < 'de > :: serde :: de :: Visitor < 'de > for DataVisitor { type Value = Data ; fn expecting (& self , formatter : & mut std :: fmt :: Formatter) -> std :: fmt :: Result { formatter . write_str ("struct Data") } fn visit_map < V > (self , mut map : V) -> Result < Data , V :: Error > where V : :: serde :: de :: MapAccess < 'de > , { $ (let mut $ field = None ;) * let mut id = None ; let mut dest = None ; let mut commitment = None ; let mut encoded_request = None ; let mut delivery_height = None ; let mut status = None ; let mut created_at = None ; let mut updated_at = None ; let mut note = None ; while let Some (key) = map . next_key () ? { match key { Field :: id => { if id . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: outbound_request_claims :: id :: NAME)) ; } id = Some (map . next_value () ?) ; } Field :: dest => { if dest . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: outbound_request_claims :: dest :: NAME)) ; } dest = Some (map . next_value () ?) ; } Field :: commitment => { if commitment . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: outbound_request_claims :: commitment :: NAME)) ; } commitment = Some (map . next_value () ?) ; } Field :: encoded_request => { if encoded_request . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: outbound_request_claims :: encoded_request :: NAME)) ; } encoded_request = Some (map . next_value () ?) ; } Field :: delivery_height => { if delivery_height . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: outbound_request_claims :: delivery_height :: NAME)) ; } delivery_height = Some (map . next_value () ?) ; } Field :: status => { if status . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: outbound_request_claims :: status :: NAME)) ; } status = Some (map . next_value () ?) ; } Field :: created_at => { if created_at . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: outbound_request_claims :: created_at :: NAME)) ; } created_at = Some (map . next_value () ?) ; } Field :: updated_at => { if updated_at . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: outbound_request_claims :: updated_at :: NAME)) ; } updated_at = Some (map . next_value () ?) ; } Field :: note => { if note . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: outbound_request_claims :: note :: NAME)) ; } note = Some (map . next_value () ?) ; } $ (Field :: $ field => { if $ field . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: outbound_request_claims :: $ field :: NAME)) ; } $ field = Some (map . next_value () ?) ; }) * } } $ (let $ field = $ field . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: outbound_request_claims :: $ field :: NAME)) ? ;) * let id = id . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: outbound_request_claims :: id :: NAME)) ? ; let dest = dest . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: outbound_request_claims :: dest :: NAME)) ? ; let commitment = commitment . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: outbound_request_claims :: commitment :: NAME)) ? ; let encoded_request = encoded_request . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: outbound_request_claims :: encoded_request :: NAME)) ? ; let delivery_height = delivery_height . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: outbound_request_claims :: delivery_height :: NAME)) ? ; let status = status . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: outbound_request_claims :: status :: NAME)) ? ; let created_at = created_at . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: outbound_request_claims :: created_at :: NAME)) ? ; let updated_at = updated_at . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: outbound_request_claims :: updated_at :: NAME)) ? ; let note = note . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: outbound_request_claims :: note :: NAME)) ? ; Ok (Data { id , dest , commitment , encoded_request , delivery_height , status , created_at , updated_at , note , $ ($ field) , * }) } } const FIELDS : & 'static [& 'static str] = & ["id" , "dest" , "commitment" , "encoded_request" , "delivery_height" , "status" , "created_at" , "updated_at" , "note"] ; deserializer . deserialize_struct ("Data" , FIELDS , DataVisitor) } } $ ($ (pub mod $ field { crate :: prisma :: outbound_request_claims :: $ selection_mode ! (@ field_module ; $ field : $ selection_mode { $ ($ selections) + }) ; }) ?) + } ; (@ field_type ; $ field : ident $ ($ tokens : tt) *) => { compile_error ! (stringify ! (Cannot include nonexistent relation $ field on model "OutboundRequestClaims" , available relations are "")) } ; (@ field_module ; $ ($ tokens : tt) *) => { } ; (@ selection_field_to_selection_param ; $ ($ tokens : tt) *) => { compile_error ! (stringify ! ($ ($ tokens) *)) } ; (@ selections_to_params ; : $ macro_name : ident { $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) + }) => { [$ (crate :: prisma :: outbound_request_claims :: $ macro_name ! (@ selection_field_to_selection_param ; $ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) ,) +] } ; (@ filters_to_args ;) => { vec ! [] } ; (@ filters_to_args ; $ ($ t : tt) *) => { $ ($ t) * } ; (@ field_serde_name ; id) => { "id" } ; (@ field_serde_name ; dest) => { "dest" } ; (@ field_serde_name ; commitment) => { "commitment" } ; (@ field_serde_name ; encoded_request) => { "encoded_request" } ; (@ field_serde_name ; delivery_height) => { "delivery_height" } ; (@ field_serde_name ; status) => { "status" } ; (@ field_serde_name ; created_at) => { "created_at" } ; (@ field_serde_name ; updated_at) => { "updated_at" } ; (@ field_serde_name ; note) => { "note" } ; }
+	macro_rules ! _include_outbound_request_claims { ($ (($ ($ func_arg : ident : $ func_arg_ty : ty) , +) =>) ? $ module_name : ident { $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) + }) => { # [allow (warnings)] pub mod $ module_name { crate :: prisma :: outbound_request_claims :: include ! (@ definitions ; $ module_name ; $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) +) ; use super :: * ; pub struct Selection (Vec < :: prisma_client_rust :: Selection >) ; impl :: prisma_client_rust :: IncludeType for Selection { type Data = Data ; type ModelData = crate :: prisma :: outbound_request_claims :: Data ; fn to_selections (self) -> Vec < :: prisma_client_rust :: Selection > { self . 0 } } pub fn include ($ ($ ($ func_arg : $ func_arg_ty) , +) ?) -> Selection { Selection ([crate :: prisma :: outbound_request_claims :: include ! (@ selections_to_params ; : include { $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) + }) . into_iter () . map (| p | p . to_selection ()) . collect :: < Vec < _ >> () , < crate :: prisma :: outbound_request_claims :: Types as :: prisma_client_rust :: ModelTypes > :: scalar_selections ()] . into_iter () . flatten () . collect :: < Vec < _ >> ()) } } } ; ({ $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) + }) => { { crate :: prisma :: outbound_request_claims :: include ! (@ definitions ; ; $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) +) ; pub struct Selection (Vec < :: prisma_client_rust :: Selection >) ; impl :: prisma_client_rust :: IncludeType for Selection { type Data = Data ; type ModelData = crate :: prisma :: outbound_request_claims :: Data ; fn to_selections (self) -> Vec < :: prisma_client_rust :: Selection > { self . 0 } } Selection ([crate :: prisma :: outbound_request_claims :: include ! (@ selections_to_params ; : include { $ ($ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) + }) . into_iter () . map (| p | p . to_selection ()) . collect :: < Vec < _ >> () , < crate :: prisma :: outbound_request_claims :: Types as :: prisma_client_rust :: ModelTypes > :: scalar_selections ()] . into_iter () . flatten () . collect :: < Vec < _ >> ()) } } ; (@ definitions ; $ ($ module_name : ident) ? ; $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) +) => { # [allow (warnings)] enum Fields { } # [allow (warnings)] impl Fields { fn selections () { $ (let _ = Fields :: $ field ;) + } } # [allow (warnings)] # [derive (std :: fmt :: Debug , Clone)] pub struct Data { pub id : i32 , pub dest : String , pub commitment : String , pub encoded_request : Vec < u8 > , pub delivery_height : i64 , pub status : String , pub created_at : i32 , pub updated_at : i32 , pub note : Option < String > , pub attempts : i32 , pub failing_since : i32 , pub next_attempt_at : i32 , $ (pub $ field : crate :: prisma :: outbound_request_claims :: include ! (@ field_type ; $ field $ (: $ selection_mode { $ ($ selections) + }) ?) ,) + } impl :: serde :: Serialize for Data { fn serialize < S > (& self , serializer : S) -> Result < S :: Ok , S :: Error > where S : :: serde :: Serializer , { use :: serde :: ser :: SerializeStruct ; let mut state = serializer . serialize_struct ("Data" , [$ (stringify ! ($ field) ,) + stringify ! (id) , stringify ! (dest) , stringify ! (commitment) , stringify ! (encoded_request) , stringify ! (delivery_height) , stringify ! (status) , stringify ! (created_at) , stringify ! (updated_at) , stringify ! (note) , stringify ! (attempts) , stringify ! (failing_since) , stringify ! (next_attempt_at)] . len ()) ? ; $ (state . serialize_field (crate :: prisma :: outbound_request_claims :: $ field :: NAME , & self . $ field) ? ;) * state . serialize_field (crate :: prisma :: outbound_request_claims :: id :: NAME , & self . id) ? ; state . serialize_field (crate :: prisma :: outbound_request_claims :: dest :: NAME , & self . dest) ? ; state . serialize_field (crate :: prisma :: outbound_request_claims :: commitment :: NAME , & self . commitment) ? ; state . serialize_field (crate :: prisma :: outbound_request_claims :: encoded_request :: NAME , & self . encoded_request) ? ; state . serialize_field (crate :: prisma :: outbound_request_claims :: delivery_height :: NAME , & self . delivery_height) ? ; state . serialize_field (crate :: prisma :: outbound_request_claims :: status :: NAME , & self . status) ? ; state . serialize_field (crate :: prisma :: outbound_request_claims :: created_at :: NAME , & self . created_at) ? ; state . serialize_field (crate :: prisma :: outbound_request_claims :: updated_at :: NAME , & self . updated_at) ? ; state . serialize_field (crate :: prisma :: outbound_request_claims :: note :: NAME , & self . note) ? ; state . serialize_field (crate :: prisma :: outbound_request_claims :: attempts :: NAME , & self . attempts) ? ; state . serialize_field (crate :: prisma :: outbound_request_claims :: failing_since :: NAME , & self . failing_since) ? ; state . serialize_field (crate :: prisma :: outbound_request_claims :: next_attempt_at :: NAME , & self . next_attempt_at) ? ; state . end () } } impl < 'de > :: serde :: Deserialize < 'de > for Data { fn deserialize < D > (deserializer : D) -> Result < Self , D :: Error > where D : :: serde :: Deserializer < 'de > , { # [allow (warnings)] enum Field { $ ($ field) , + , id , dest , commitment , encoded_request , delivery_height , status , created_at , updated_at , note , attempts , failing_since , next_attempt_at } impl < 'de > :: serde :: Deserialize < 'de > for Field { fn deserialize < D > (deserializer : D) -> Result < Field , D :: Error > where D : :: serde :: Deserializer < 'de > , { struct FieldVisitor ; impl < 'de > :: serde :: de :: Visitor < 'de > for FieldVisitor { type Value = Field ; fn expecting (& self , formatter : & mut :: std :: fmt :: Formatter) -> :: std :: fmt :: Result { formatter . write_str (& [$ (crate :: prisma :: outbound_request_claims :: $ field :: NAME) , + , crate :: prisma :: outbound_request_claims :: id :: NAME , crate :: prisma :: outbound_request_claims :: dest :: NAME , crate :: prisma :: outbound_request_claims :: commitment :: NAME , crate :: prisma :: outbound_request_claims :: encoded_request :: NAME , crate :: prisma :: outbound_request_claims :: delivery_height :: NAME , crate :: prisma :: outbound_request_claims :: status :: NAME , crate :: prisma :: outbound_request_claims :: created_at :: NAME , crate :: prisma :: outbound_request_claims :: updated_at :: NAME , crate :: prisma :: outbound_request_claims :: note :: NAME , crate :: prisma :: outbound_request_claims :: attempts :: NAME , crate :: prisma :: outbound_request_claims :: failing_since :: NAME , crate :: prisma :: outbound_request_claims :: next_attempt_at :: NAME] . into_iter () . collect :: < Vec < _ >> () . join (", ")) } fn visit_str < E > (self , value : & str) -> Result < Field , E > where E : :: serde :: de :: Error , { match value { $ (crate :: prisma :: outbound_request_claims :: $ field :: NAME => Ok (Field :: $ field)) , * , crate :: prisma :: outbound_request_claims :: id :: NAME => Ok (Field :: id) , crate :: prisma :: outbound_request_claims :: dest :: NAME => Ok (Field :: dest) , crate :: prisma :: outbound_request_claims :: commitment :: NAME => Ok (Field :: commitment) , crate :: prisma :: outbound_request_claims :: encoded_request :: NAME => Ok (Field :: encoded_request) , crate :: prisma :: outbound_request_claims :: delivery_height :: NAME => Ok (Field :: delivery_height) , crate :: prisma :: outbound_request_claims :: status :: NAME => Ok (Field :: status) , crate :: prisma :: outbound_request_claims :: created_at :: NAME => Ok (Field :: created_at) , crate :: prisma :: outbound_request_claims :: updated_at :: NAME => Ok (Field :: updated_at) , crate :: prisma :: outbound_request_claims :: note :: NAME => Ok (Field :: note) , crate :: prisma :: outbound_request_claims :: attempts :: NAME => Ok (Field :: attempts) , crate :: prisma :: outbound_request_claims :: failing_since :: NAME => Ok (Field :: failing_since) , crate :: prisma :: outbound_request_claims :: next_attempt_at :: NAME => Ok (Field :: next_attempt_at) , _ => Err (:: serde :: de :: Error :: unknown_field (value , FIELDS)) , } } } deserializer . deserialize_identifier (FieldVisitor) } } struct DataVisitor ; impl < 'de > :: serde :: de :: Visitor < 'de > for DataVisitor { type Value = Data ; fn expecting (& self , formatter : & mut std :: fmt :: Formatter) -> std :: fmt :: Result { formatter . write_str ("struct Data") } fn visit_map < V > (self , mut map : V) -> Result < Data , V :: Error > where V : :: serde :: de :: MapAccess < 'de > , { $ (let mut $ field = None ;) * let mut id = None ; let mut dest = None ; let mut commitment = None ; let mut encoded_request = None ; let mut delivery_height = None ; let mut status = None ; let mut created_at = None ; let mut updated_at = None ; let mut note = None ; let mut attempts = None ; let mut failing_since = None ; let mut next_attempt_at = None ; while let Some (key) = map . next_key () ? { match key { Field :: id => { if id . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: outbound_request_claims :: id :: NAME)) ; } id = Some (map . next_value () ?) ; } Field :: dest => { if dest . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: outbound_request_claims :: dest :: NAME)) ; } dest = Some (map . next_value () ?) ; } Field :: commitment => { if commitment . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: outbound_request_claims :: commitment :: NAME)) ; } commitment = Some (map . next_value () ?) ; } Field :: encoded_request => { if encoded_request . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: outbound_request_claims :: encoded_request :: NAME)) ; } encoded_request = Some (map . next_value () ?) ; } Field :: delivery_height => { if delivery_height . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: outbound_request_claims :: delivery_height :: NAME)) ; } delivery_height = Some (map . next_value () ?) ; } Field :: status => { if status . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: outbound_request_claims :: status :: NAME)) ; } status = Some (map . next_value () ?) ; } Field :: created_at => { if created_at . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: outbound_request_claims :: created_at :: NAME)) ; } created_at = Some (map . next_value () ?) ; } Field :: updated_at => { if updated_at . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: outbound_request_claims :: updated_at :: NAME)) ; } updated_at = Some (map . next_value () ?) ; } Field :: note => { if note . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: outbound_request_claims :: note :: NAME)) ; } note = Some (map . next_value () ?) ; } Field :: attempts => { if attempts . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: outbound_request_claims :: attempts :: NAME)) ; } attempts = Some (map . next_value () ?) ; } Field :: failing_since => { if failing_since . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: outbound_request_claims :: failing_since :: NAME)) ; } failing_since = Some (map . next_value () ?) ; } Field :: next_attempt_at => { if next_attempt_at . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: outbound_request_claims :: next_attempt_at :: NAME)) ; } next_attempt_at = Some (map . next_value () ?) ; } $ (Field :: $ field => { if $ field . is_some () { return Err (:: serde :: de :: Error :: duplicate_field (crate :: prisma :: outbound_request_claims :: $ field :: NAME)) ; } $ field = Some (map . next_value () ?) ; }) * } } $ (let $ field = $ field . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: outbound_request_claims :: $ field :: NAME)) ? ;) * let id = id . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: outbound_request_claims :: id :: NAME)) ? ; let dest = dest . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: outbound_request_claims :: dest :: NAME)) ? ; let commitment = commitment . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: outbound_request_claims :: commitment :: NAME)) ? ; let encoded_request = encoded_request . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: outbound_request_claims :: encoded_request :: NAME)) ? ; let delivery_height = delivery_height . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: outbound_request_claims :: delivery_height :: NAME)) ? ; let status = status . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: outbound_request_claims :: status :: NAME)) ? ; let created_at = created_at . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: outbound_request_claims :: created_at :: NAME)) ? ; let updated_at = updated_at . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: outbound_request_claims :: updated_at :: NAME)) ? ; let note = note . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: outbound_request_claims :: note :: NAME)) ? ; let attempts = attempts . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: outbound_request_claims :: attempts :: NAME)) ? ; let failing_since = failing_since . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: outbound_request_claims :: failing_since :: NAME)) ? ; let next_attempt_at = next_attempt_at . ok_or_else (|| serde :: de :: Error :: missing_field (crate :: prisma :: outbound_request_claims :: next_attempt_at :: NAME)) ? ; Ok (Data { id , dest , commitment , encoded_request , delivery_height , status , created_at , updated_at , note , attempts , failing_since , next_attempt_at , $ ($ field) , * }) } } const FIELDS : & 'static [& 'static str] = & ["id" , "dest" , "commitment" , "encoded_request" , "delivery_height" , "status" , "created_at" , "updated_at" , "note" , "attempts" , "failing_since" , "next_attempt_at"] ; deserializer . deserialize_struct ("Data" , FIELDS , DataVisitor) } } $ ($ (pub mod $ field { crate :: prisma :: outbound_request_claims :: $ selection_mode ! (@ field_module ; $ field : $ selection_mode { $ ($ selections) + }) ; }) ?) + } ; (@ field_type ; $ field : ident $ ($ tokens : tt) *) => { compile_error ! (stringify ! (Cannot include nonexistent relation $ field on model "OutboundRequestClaims" , available relations are "")) } ; (@ field_module ; $ ($ tokens : tt) *) => { } ; (@ selection_field_to_selection_param ; $ ($ tokens : tt) *) => { compile_error ! (stringify ! ($ ($ tokens) *)) } ; (@ selections_to_params ; : $ macro_name : ident { $ ($ field : ident $ (($ ($ filters : tt) +) $ (. $ arg : ident ($ ($ arg_params : tt) *)) *) ? $ (: $ selection_mode : ident { $ ($ selections : tt) + }) ?) + }) => { [$ (crate :: prisma :: outbound_request_claims :: $ macro_name ! (@ selection_field_to_selection_param ; $ field $ (($ ($ filters) +) $ (. $ arg ($ ($ arg_params) *)) *) ? $ (: $ selection_mode { $ ($ selections) + }) ?) ,) +] } ; (@ filters_to_args ;) => { vec ! [] } ; (@ filters_to_args ; $ ($ t : tt) *) => { $ ($ t) * } ; (@ field_serde_name ; id) => { "id" } ; (@ field_serde_name ; dest) => { "dest" } ; (@ field_serde_name ; commitment) => { "commitment" } ; (@ field_serde_name ; encoded_request) => { "encoded_request" } ; (@ field_serde_name ; delivery_height) => { "delivery_height" } ; (@ field_serde_name ; status) => { "status" } ; (@ field_serde_name ; created_at) => { "created_at" } ; (@ field_serde_name ; updated_at) => { "updated_at" } ; (@ field_serde_name ; note) => { "note" } ; (@ field_serde_name ; attempts) => { "attempts" } ; (@ field_serde_name ; failing_since) => { "failing_since" } ; (@ field_serde_name ; next_attempt_at) => { "next_attempt_at" } ; }
 	pub use _include_outbound_request_claims as include;
 	pub enum IncludeParam {
 		Id(id::Include),
@@ -4428,6 +5037,9 @@ pub mod outbound_request_claims {
 		CreatedAt(created_at::Include),
 		UpdatedAt(updated_at::Include),
 		Note(note::Include),
+		Attempts(attempts::Include),
+		FailingSince(failing_since::Include),
+		NextAttemptAt(next_attempt_at::Include),
 	}
 	impl IncludeParam {
 		pub fn to_selection(self) -> ::prisma_client_rust::Selection {
@@ -4441,11 +5053,14 @@ pub mod outbound_request_claims {
 				Self::CreatedAt(data) => data.to_selection(),
 				Self::UpdatedAt(data) => data.to_selection(),
 				Self::Note(data) => data.to_selection(),
+				Self::Attempts(data) => data.to_selection(),
+				Self::FailingSince(data) => data.to_selection(),
+				Self::NextAttemptAt(data) => data.to_selection(),
 			}
 		}
 	}
 	#[macro_export]
-	macro_rules ! _partial_unchecked_outbound_request_claims { ($ struct_name : ident { $ ($ scalar_field : ident) + }) => { :: prisma_client_rust :: macros :: partial_unchecked ! { crate :: prisma :: outbound_request_claims struct $ struct_name { # [serde (rename = "id")] pub id : i32 , # [serde (rename = "dest")] pub dest : String , # [serde (rename = "commitment")] pub commitment : String , # [serde (rename = "encoded_request")] pub encoded_request : Vec < u8 > , # [serde (rename = "delivery_height")] pub delivery_height : i64 , # [serde (rename = "status")] pub status : String , # [serde (rename = "created_at")] pub created_at : i32 , # [serde (rename = "updated_at")] pub updated_at : i32 , # [serde (rename = "note")] # [serde (default , with = "::prisma_client_rust::serde::double_option")] pub note : Option < String > } [$ ($ scalar_field) , +] } } ; }
+	macro_rules ! _partial_unchecked_outbound_request_claims { ($ struct_name : ident { $ ($ scalar_field : ident) + }) => { :: prisma_client_rust :: macros :: partial_unchecked ! { crate :: prisma :: outbound_request_claims struct $ struct_name { # [serde (rename = "id")] pub id : i32 , # [serde (rename = "dest")] pub dest : String , # [serde (rename = "commitment")] pub commitment : String , # [serde (rename = "encoded_request")] pub encoded_request : Vec < u8 > , # [serde (rename = "delivery_height")] pub delivery_height : i64 , # [serde (rename = "status")] pub status : String , # [serde (rename = "created_at")] pub created_at : i32 , # [serde (rename = "updated_at")] pub updated_at : i32 , # [serde (rename = "note")] # [serde (default , with = "::prisma_client_rust::serde::double_option")] pub note : Option < String > , # [serde (rename = "attempts")] pub attempts : i32 , # [serde (rename = "failing_since")] pub failing_since : i32 , # [serde (rename = "next_attempt_at")] pub next_attempt_at : i32 } [$ ($ scalar_field) , +] } } ; }
 	pub use _partial_unchecked_outbound_request_claims as partial_unchecked;
 	#[derive(Debug, Clone, :: serde :: Serialize, :: serde :: Deserialize)]
 	pub struct Data {
@@ -4467,6 +5082,12 @@ pub mod outbound_request_claims {
 		pub updated_at: i32,
 		#[serde(rename = "note")]
 		pub note: Option<String>,
+		#[serde(rename = "attempts")]
+		pub attempts: i32,
+		#[serde(rename = "failing_since")]
+		pub failing_since: i32,
+		#[serde(rename = "next_attempt_at")]
+		pub next_attempt_at: i32,
 	}
 	impl Data {}
 	#[derive(Clone)]
@@ -4503,6 +5124,21 @@ pub mod outbound_request_claims {
 		MultiplyUpdatedAt(i32),
 		DivideUpdatedAt(i32),
 		SetNote(Option<String>),
+		SetAttempts(i32),
+		IncrementAttempts(i32),
+		DecrementAttempts(i32),
+		MultiplyAttempts(i32),
+		DivideAttempts(i32),
+		SetFailingSince(i32),
+		IncrementFailingSince(i32),
+		DecrementFailingSince(i32),
+		MultiplyFailingSince(i32),
+		DivideFailingSince(i32),
+		SetNextAttemptAt(i32),
+		IncrementNextAttemptAt(i32),
+		DecrementNextAttemptAt(i32),
+		MultiplyNextAttemptAt(i32),
+		DivideNextAttemptAt(i32),
 	}
 	impl From<SetParam> for (String, ::prisma_client_rust::PrismaValue) {
 		fn from(param: SetParam) -> Self {
@@ -4649,6 +5285,102 @@ pub mod outbound_request_claims {
 						.map(|value| ::prisma_client_rust::PrismaValue::String(value))
 						.unwrap_or_else(|| ::prisma_client_rust::PrismaValue::Null),
 				),
+				SetParam::SetAttempts(value) => (
+					attempts::NAME.to_string(),
+					::prisma_client_rust::PrismaValue::Int(value as i64),
+				),
+				SetParam::IncrementAttempts(value) => (
+					attempts::NAME.to_string(),
+					::prisma_client_rust::PrismaValue::Object(vec![(
+						"increment".to_string(),
+						::prisma_client_rust::PrismaValue::Int(value as i64),
+					)]),
+				),
+				SetParam::DecrementAttempts(value) => (
+					attempts::NAME.to_string(),
+					::prisma_client_rust::PrismaValue::Object(vec![(
+						"decrement".to_string(),
+						::prisma_client_rust::PrismaValue::Int(value as i64),
+					)]),
+				),
+				SetParam::MultiplyAttempts(value) => (
+					attempts::NAME.to_string(),
+					::prisma_client_rust::PrismaValue::Object(vec![(
+						"multiply".to_string(),
+						::prisma_client_rust::PrismaValue::Int(value as i64),
+					)]),
+				),
+				SetParam::DivideAttempts(value) => (
+					attempts::NAME.to_string(),
+					::prisma_client_rust::PrismaValue::Object(vec![(
+						"divide".to_string(),
+						::prisma_client_rust::PrismaValue::Int(value as i64),
+					)]),
+				),
+				SetParam::SetFailingSince(value) => (
+					failing_since::NAME.to_string(),
+					::prisma_client_rust::PrismaValue::Int(value as i64),
+				),
+				SetParam::IncrementFailingSince(value) => (
+					failing_since::NAME.to_string(),
+					::prisma_client_rust::PrismaValue::Object(vec![(
+						"increment".to_string(),
+						::prisma_client_rust::PrismaValue::Int(value as i64),
+					)]),
+				),
+				SetParam::DecrementFailingSince(value) => (
+					failing_since::NAME.to_string(),
+					::prisma_client_rust::PrismaValue::Object(vec![(
+						"decrement".to_string(),
+						::prisma_client_rust::PrismaValue::Int(value as i64),
+					)]),
+				),
+				SetParam::MultiplyFailingSince(value) => (
+					failing_since::NAME.to_string(),
+					::prisma_client_rust::PrismaValue::Object(vec![(
+						"multiply".to_string(),
+						::prisma_client_rust::PrismaValue::Int(value as i64),
+					)]),
+				),
+				SetParam::DivideFailingSince(value) => (
+					failing_since::NAME.to_string(),
+					::prisma_client_rust::PrismaValue::Object(vec![(
+						"divide".to_string(),
+						::prisma_client_rust::PrismaValue::Int(value as i64),
+					)]),
+				),
+				SetParam::SetNextAttemptAt(value) => (
+					next_attempt_at::NAME.to_string(),
+					::prisma_client_rust::PrismaValue::Int(value as i64),
+				),
+				SetParam::IncrementNextAttemptAt(value) => (
+					next_attempt_at::NAME.to_string(),
+					::prisma_client_rust::PrismaValue::Object(vec![(
+						"increment".to_string(),
+						::prisma_client_rust::PrismaValue::Int(value as i64),
+					)]),
+				),
+				SetParam::DecrementNextAttemptAt(value) => (
+					next_attempt_at::NAME.to_string(),
+					::prisma_client_rust::PrismaValue::Object(vec![(
+						"decrement".to_string(),
+						::prisma_client_rust::PrismaValue::Int(value as i64),
+					)]),
+				),
+				SetParam::MultiplyNextAttemptAt(value) => (
+					next_attempt_at::NAME.to_string(),
+					::prisma_client_rust::PrismaValue::Object(vec![(
+						"multiply".to_string(),
+						::prisma_client_rust::PrismaValue::Int(value as i64),
+					)]),
+				),
+				SetParam::DivideNextAttemptAt(value) => (
+					next_attempt_at::NAME.to_string(),
+					::prisma_client_rust::PrismaValue::Object(vec![(
+						"divide".to_string(),
+						::prisma_client_rust::PrismaValue::Int(value as i64),
+					)]),
+				),
 			}
 		}
 	}
@@ -4663,6 +5395,9 @@ pub mod outbound_request_claims {
 		CreatedAt(i32),
 		UpdatedAt(i32),
 		Note(Option<String>),
+		Attempts(i32),
+		FailingSince(i32),
+		NextAttemptAt(i32),
 	}
 	impl From<UncheckedSetParam> for SetParam {
 		fn from(param: UncheckedSetParam) -> Self {
@@ -4676,6 +5411,9 @@ pub mod outbound_request_claims {
 				UncheckedSetParam::CreatedAt(value) => Self::SetCreatedAt(value),
 				UncheckedSetParam::UpdatedAt(value) => Self::SetUpdatedAt(value),
 				UncheckedSetParam::Note(value) => Self::SetNote(value),
+				UncheckedSetParam::Attempts(value) => Self::SetAttempts(value),
+				UncheckedSetParam::FailingSince(value) => Self::SetFailingSince(value),
+				UncheckedSetParam::NextAttemptAt(value) => Self::SetNextAttemptAt(value),
 			}
 		}
 	}
@@ -4690,6 +5428,9 @@ pub mod outbound_request_claims {
 		CreatedAt(::prisma_client_rust::Direction),
 		UpdatedAt(::prisma_client_rust::Direction),
 		Note(::prisma_client_rust::Direction),
+		Attempts(::prisma_client_rust::Direction),
+		FailingSince(::prisma_client_rust::Direction),
+		NextAttemptAt(::prisma_client_rust::Direction),
 	}
 	impl Into<(String, ::prisma_client_rust::PrismaValue)> for OrderByParam {
 		fn into(self) -> (String, ::prisma_client_rust::PrismaValue) {
@@ -4730,6 +5471,18 @@ pub mod outbound_request_claims {
 					note::NAME.to_string(),
 					::prisma_client_rust::PrismaValue::String(direction.to_string()),
 				),
+				Self::Attempts(direction) => (
+					attempts::NAME.to_string(),
+					::prisma_client_rust::PrismaValue::String(direction.to_string()),
+				),
+				Self::FailingSince(direction) => (
+					failing_since::NAME.to_string(),
+					::prisma_client_rust::PrismaValue::String(direction.to_string()),
+				),
+				Self::NextAttemptAt(direction) => (
+					next_attempt_at::NAME.to_string(),
+					::prisma_client_rust::PrismaValue::String(direction.to_string()),
+				),
 			}
 		}
 	}
@@ -4747,6 +5500,9 @@ pub mod outbound_request_claims {
 		CreatedAt(_prisma::read_filters::IntFilter),
 		UpdatedAt(_prisma::read_filters::IntFilter),
 		Note(_prisma::read_filters::StringNullableFilter),
+		Attempts(_prisma::read_filters::IntFilter),
+		FailingSince(_prisma::read_filters::IntFilter),
+		NextAttemptAt(_prisma::read_filters::IntFilter),
 	}
 	impl ::prisma_client_rust::WhereInput for WhereParam {
 		fn serialize(self) -> ::prisma_client_rust::SerializedWhereInput {
@@ -4796,6 +5552,9 @@ pub mod outbound_request_claims {
 				Self::CreatedAt(value) => (created_at::NAME, value.into()),
 				Self::UpdatedAt(value) => (updated_at::NAME, value.into()),
 				Self::Note(value) => (note::NAME, value.into()),
+				Self::Attempts(value) => (attempts::NAME, value.into()),
+				Self::FailingSince(value) => (failing_since::NAME, value.into()),
+				Self::NextAttemptAt(value) => (next_attempt_at::NAME, value.into()),
 			};
 			::prisma_client_rust::SerializedWhereInput::new(name, value.into())
 		}
@@ -4846,6 +5605,9 @@ pub mod outbound_request_claims {
 				::prisma_client_rust::sel(created_at::NAME),
 				::prisma_client_rust::sel(updated_at::NAME),
 				::prisma_client_rust::sel(note::NAME),
+				::prisma_client_rust::sel(attempts::NAME),
+				::prisma_client_rust::sel(failing_since::NAME),
+				::prisma_client_rust::sel(next_attempt_at::NAME),
 			]
 		}
 	}
@@ -4994,8 +5756,8 @@ pub mod processed_heights {
 	pub const NAME: &str = "ProcessedHeights";
 	pub mod id {
 		use super::{
-			super::*, OrderByParam, SetParam, UncheckedSetParam, UniqueWhereParam, WhereParam,
-			WithParam, _prisma::*,
+			super::*, _prisma::*, OrderByParam, SetParam, UncheckedSetParam, UniqueWhereParam,
+			WhereParam, WithParam,
 		};
 		pub const NAME: &str = "id";
 		pub struct Set(pub i32);
@@ -5064,8 +5826,8 @@ pub mod processed_heights {
 	}
 	pub mod source {
 		use super::{
-			super::*, OrderByParam, SetParam, UncheckedSetParam, UniqueWhereParam, WhereParam,
-			WithParam, _prisma::*,
+			super::*, _prisma::*, OrderByParam, SetParam, UncheckedSetParam, UniqueWhereParam,
+			WhereParam, WithParam,
 		};
 		pub const NAME: &str = "source";
 		pub struct Set(pub String);
@@ -5129,8 +5891,8 @@ pub mod processed_heights {
 	}
 	pub mod dest {
 		use super::{
-			super::*, OrderByParam, SetParam, UncheckedSetParam, UniqueWhereParam, WhereParam,
-			WithParam, _prisma::*,
+			super::*, _prisma::*, OrderByParam, SetParam, UncheckedSetParam, UniqueWhereParam,
+			WhereParam, WithParam,
 		};
 		pub const NAME: &str = "dest";
 		pub struct Set(pub String);
@@ -5190,8 +5952,8 @@ pub mod processed_heights {
 	}
 	pub mod height {
 		use super::{
-			super::*, OrderByParam, SetParam, UncheckedSetParam, UniqueWhereParam, WhereParam,
-			WithParam, _prisma::*,
+			super::*, _prisma::*, OrderByParam, SetParam, UncheckedSetParam, UniqueWhereParam,
+			WhereParam, WithParam,
 		};
 		pub const NAME: &str = "height";
 		pub struct Set(pub i64);
@@ -5264,8 +6026,8 @@ pub mod processed_heights {
 	}
 	pub mod updated_at {
 		use super::{
-			super::*, OrderByParam, SetParam, UncheckedSetParam, UniqueWhereParam, WhereParam,
-			WithParam, _prisma::*,
+			super::*, _prisma::*, OrderByParam, SetParam, UncheckedSetParam, UniqueWhereParam,
+			WhereParam, WithParam,
 		};
 		pub const NAME: &str = "updated_at";
 		pub struct Set(pub i32);
@@ -6002,6 +6764,12 @@ pub mod _prisma {
 		UpdatedAt,
 		#[serde(rename = "note")]
 		Note,
+		#[serde(rename = "attempts")]
+		Attempts,
+		#[serde(rename = "failing_since")]
+		FailingSince,
+		#[serde(rename = "next_attempt_at")]
+		NextAttemptAt,
 	}
 	impl ToString for OutboundRequestClaimsScalarFieldEnum {
 		fn to_string(&self) -> String {
@@ -6015,6 +6783,9 @@ pub mod _prisma {
 				Self::CreatedAt => "created_at".to_string(),
 				Self::UpdatedAt => "updated_at".to_string(),
 				Self::Note => "note".to_string(),
+				Self::Attempts => "attempts".to_string(),
+				Self::FailingSince => "failing_since".to_string(),
+				Self::NextAttemptAt => "next_attempt_at".to_string(),
 			}
 		}
 	}
@@ -6036,6 +6807,12 @@ pub mod _prisma {
 		UpdatedAt,
 		#[serde(rename = "note")]
 		Note,
+		#[serde(rename = "attempts")]
+		Attempts,
+		#[serde(rename = "failing_since")]
+		FailingSince,
+		#[serde(rename = "next_attempt_at")]
+		NextAttemptAt,
 	}
 	impl ToString for OutboundRotationClaimsScalarFieldEnum {
 		fn to_string(&self) -> String {
@@ -6048,6 +6825,9 @@ pub mod _prisma {
 				Self::CreatedAt => "created_at".to_string(),
 				Self::UpdatedAt => "updated_at".to_string(),
 				Self::Note => "note".to_string(),
+				Self::Attempts => "attempts".to_string(),
+				Self::FailingSince => "failing_since".to_string(),
+				Self::NextAttemptAt => "next_attempt_at".to_string(),
 			}
 		}
 	}

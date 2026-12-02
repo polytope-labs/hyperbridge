@@ -61,6 +61,13 @@ fn http_url(rpc_ws: &str) -> Option<String> {
 		.or_else(|| rpc_ws.strip_prefix("wss://").map(|rest| format!("https://{rest}")))
 }
 
+/// Every concurrent http request holds its own connection, so an unbounded burst of queries from
+/// one client can run the process out of file descriptors. Requests past this limit wait for a free
+/// slot. The limit is per client and a relayer builds many of them, so it still needs a raised
+/// open file limit.
+#[cfg(feature = "std")]
+const MAX_CONCURRENT_HTTP_REQUESTS: usize = 100;
+
 #[cfg(feature = "std")]
 fn route_requests_over_http(
 	ws: ReconnectingRpcClient,
@@ -70,6 +77,7 @@ fn route_requests_over_http(
 	let Some(url) = http_url(rpc_ws) else { return Ok(RpcClient::new(ws)) };
 
 	let http = jsonrpsee::http_client::HttpClientBuilder::default()
+		.max_concurrent_requests(MAX_CONCURRENT_HTTP_REQUESTS)
 		.max_request_size(max_rpc_payload_size)
 		.max_response_size(max_rpc_payload_size)
 		.build(&url)

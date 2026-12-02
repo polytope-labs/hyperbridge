@@ -23,7 +23,7 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use anyhow::{anyhow, Context as _};
 use codec::Decode;
-use futures::{stream::FuturesUnordered, StreamExt};
+use futures::StreamExt;
 use ismp::{
 	consensus::StateMachineHeight, host::StateMachine, messaging::Proof, router::PostRequest,
 };
@@ -42,7 +42,12 @@ use tesseract_primitives::{
 use tesseract_substrate::{config::KeccakSubstrateChain, SubstrateClient};
 use tokio::time::MissedTickBehavior;
 use tracing::Instrument;
-use transaction_fees::TransactionPayment;
+use transaction_fees::{unix_now, TransactionPayment};
+
+use crate::{
+	outbound_claim::{advance_lagging_destinations, claim_height, committed_heights, live_claims},
+	retries::{next_retry_state, retry_is_due, RetryDue},
+};
 
 const LOG_TARGET: &str = "messaging-outbound-request-claim";
 
@@ -60,8 +65,12 @@ pub async fn run(
 
 	loop {
 		interval.tick().await;
+		let now = unix_now();
 
-		let pending = read_pending_claims(&tx_payment).await;
+		let pending =
+			live_claims(read_pending_claims(&tx_payment).await, &destinations, now, |c| {
+				(c.destination(), c.retry)
+			});
 		if pending.is_empty() {
 			continue;
 		}
@@ -84,76 +93,109 @@ pub async fn run(
 				count = claimed.len(),
 				"dropping claims already redeemed on Hyperbridge",
 			);
-			if let Some(tp) = &tx_payment {
-				for row in &claimed {
-					let key = hex::encode(row.commitment().0);
-					if let Err(err) = tp.delete_request_claim(&key).await {
-						tracing::warn!(
-							target: LOG_TARGET,
-							?err,
-							commitment = %row.commitment(),
-							"failed to delete already-claimed row",
-						);
-					}
-				}
-			}
+			delete_claims(&tx_payment, &claimed).await;
 		}
+
+		let mut committed = committed_heights(
+			&hyperbridge,
+			&destinations,
+			unclaimed.iter().map(|c| c.destination()),
+		)
+		.await;
 
 		// Bring Hyperbridge's view of any lagging destination up to the highest
 		// pending delivery height before fanning out — once per destination,
 		// not per claim, so concurrent claims don't submit byte-identical
 		// consensus proofs that collide in Hyperbridge's transaction pool.
-		crate::outbound_claim::advance_lagging_destinations(
+		let advanced = advance_lagging_destinations(
 			&hb_provider,
-			&destinations,
 			&consensus_hosts,
+			&committed,
 			unclaimed.iter().map(|c| (c.destination(), c.delivery_height)),
 		)
 		.await;
+		committed
+			.extend(committed_heights(&hyperbridge, &destinations, advanced.into_iter()).await);
 
-		let mut tasks = FuturesUnordered::new();
-		for pending in unclaimed {
-			let span = tracing::info_span!(
-				"outbound_request_claim",
-				destination = %pending.destination(),
-				delivery_height = pending.delivery_height,
-				commitment = %pending.commitment(),
-			);
-			let dest = destinations.get(&pending.destination()).cloned();
-			let hb = hyperbridge.clone();
-			let hb_view = hb_provider.clone();
-			let tp = tx_payment.clone();
-			tasks.push(
-				async move {
-					let Some(dest) = dest else {
-						tracing::warn!(
-							target: LOG_TARGET,
-							"no provider for destination; dropping claim"
-						);
-						return;
-					};
-					let commitment = pending.commitment();
-					match process_claim(&hb, hb_view, dest, &pending, payee_bytes).await {
-						Ok(()) => {
-							tracing::info!(target: LOG_TARGET, "claim submitted");
-							if let Some(tp) = &tp {
-								let _ = tp.delete_request_claim(&hex::encode(commitment.0)).await;
-							}
-						},
-						Err(err) => {
-							tracing::error!(
-								target: LOG_TARGET,
-								?err,
-								"claim failed; will retry on next tick",
-							);
-						},
+		let claims = unclaimed.into_iter().filter_map(|pending| {
+			let dest = destinations.get(&pending.destination())?.clone();
+			let committed = committed.get(&pending.destination()).copied();
+			let dest_height = claim_height(pending.retry, committed, pending.delivery_height, now)?;
+			Some((pending, dest, dest_height))
+		});
+
+		futures::stream::iter(claims)
+			.for_each_concurrent(
+				hb_provider.max_concurrent_queries(),
+				|(pending, dest, dest_height)| {
+					let span = tracing::info_span!(
+						"outbound_request_claim",
+						destination = %pending.destination(),
+						delivery_height = pending.delivery_height,
+						commitment = %pending.commitment(),
+					);
+					let hb = &hyperbridge;
+					let hb_view = hb_provider.clone();
+					let tp = tx_payment.clone();
+					async move {
+						match process_claim(hb, hb_view, dest, &pending, payee_bytes, dest_height)
+							.await
+						{
+							Ok(()) => {
+								tracing::info!(target: LOG_TARGET, "claim submitted");
+								delete_claims(&tp, std::slice::from_ref(&pending)).await;
+							},
+							Err(err) => {
+								tracing::error!(target: LOG_TARGET, ?err, "claim failed");
+								let Some(tp) = &tp else { return };
+								let retry = next_retry_state(
+									pending.retry,
+									now,
+									Duration::from_secs(crate::CLAIM_INTERVAL_SECS),
+									true,
+								);
+								if retry_is_due(retry, now) == RetryDue::Expired {
+									tracing::warn!(
+										target: LOG_TARGET,
+										attempts = retry.attempts,
+										"claim kept failing; leaving it with its last error for an operator",
+									);
+								}
+								let commitment = hex::encode(pending.commitment().0);
+								if let Err(err) = tp
+									.record_request_claim_failure(
+										&commitment,
+										retry,
+										format!("{err:#}"),
+									)
+									.await
+								{
+									tracing::warn!(target: LOG_TARGET, ?err, "failed to record claim failure");
+								}
+							},
+						}
 					}
-				}
-				.instrument(span),
+					.instrument(span)
+				},
+			)
+			.await;
+	}
+}
+
+async fn delete_claims(
+	tx_payment: &Option<Arc<TransactionPayment>>,
+	claims: &[PendingRequestDeliveryClaim],
+) {
+	let Some(tp) = tx_payment else { return };
+	for claim in claims {
+		if let Err(err) = tp.delete_request_claim(&hex::encode(claim.commitment().0)).await {
+			tracing::warn!(
+				target: LOG_TARGET,
+				?err,
+				commitment = %claim.commitment(),
+				"failed to delete claim row",
 			);
 		}
-
-		while tasks.next().await.is_some() {}
 	}
 }
 
@@ -181,6 +223,7 @@ async fn read_pending_claims(
 					Some(PendingRequestDeliveryClaim {
 						request,
 						delivery_height: row.delivery_height as u64,
+						retry: row.retry,
 					})
 				})
 				.collect();
@@ -238,25 +281,10 @@ pub async fn process_claim(
 	dest: Arc<dyn IsmpProvider>,
 	pending: &PendingRequestDeliveryClaim,
 	payee: [u8; 32],
+	dest_height: u64,
 ) -> anyhow::Result<()> {
 	let destination = pending.destination();
 	let commitment = pending.commitment();
-
-	let committed = hb_provider
-		.query_latest_height(dest.state_machine_id())
-		.await
-		.context("query_latest_height")?;
-
-	if (committed as u64) < pending.delivery_height {
-		return Err(anyhow!(
-			"Hyperbridge has only committed {} for {}, delivery block {} not yet reachable",
-			committed,
-			destination,
-			pending.delivery_height,
-		));
-	}
-
-	let dest_height = committed as u64;
 
 	observe_challenge_period(dest.clone(), hb_provider.clone(), dest_height)
 		.await

@@ -12,7 +12,7 @@ use ismp_parachain::{
 		parachain_header_storage_key, ParachainConsensusProof, ASSET_HUB_PARA_ID,
 		PARACHAIN_CONSENSUS_ID, PASEO_CONSENSUS_ID, PASSET_HUB_TESTNET_CHAIN_ID,
 	},
-	CurrentRelayChainStateRoots, Parachains, SlotDurations,
+	CurrentRelayChainStateRoots, ParachainData, Parachains, SlotDurations,
 };
 use pallet_ismp::{TimestampDigest, ISMP_TIMESTAMP_ID};
 use sp_consensus_aura::{Slot, AURA_ENGINE_ID};
@@ -22,7 +22,7 @@ use sp_state_machine::{prove_read, TrieBackendBuilder};
 use sp_trie::{trie_types::TrieDBMutBuilderV0, PrefixedMemoryDB};
 use trie_db::TrieMut;
 
-use crate::runtime::{new_test_ext, Ismp, Test};
+use crate::runtime::{new_test_ext, Ismp, IsmpParachain, RuntimeOrigin, Test};
 
 /// Polkadot Hub's aura slot duration in milliseconds.
 const SLOT_DURATION: u64 = 24_000;
@@ -156,5 +156,30 @@ fn a_header_with_neither_digest_is_rejected() {
 		let error = verify(setup(ASSET_HUB_PARA_ID, &header)).unwrap_err();
 
 		assert!(format!("{error:?}").contains("Timestamp not found"), "{error:?}");
+	})
+}
+
+/// Asset Hub's heights are committed under its EVM chain id, so its challenge period has to be
+/// stored there too, or every proof from it fails with `ChallengePeriodNotConfigured`.
+#[test]
+fn asset_hub_gets_its_challenge_period_under_the_id_its_heights_use() {
+	new_test_ext().execute_with(|| {
+		let other_para = 2000;
+		IsmpParachain::add_parachain(
+			RuntimeOrigin::root(),
+			vec![ParachainData { id: ASSET_HUB_PARA_ID }, ParachainData { id: other_para }],
+		)
+		.unwrap();
+
+		let host = Ismp::default();
+		let period = |state_id| {
+			host.challenge_period(StateMachineId {
+				state_id,
+				consensus_state_id: PASEO_CONSENSUS_ID,
+			})
+		};
+		assert!(period(StateMachine::Evm(PASSET_HUB_TESTNET_CHAIN_ID)).is_some());
+		assert!(period(StateMachine::Kusama(ASSET_HUB_PARA_ID)).is_none());
+		assert!(period(StateMachine::Kusama(other_para)).is_some());
 	})
 }

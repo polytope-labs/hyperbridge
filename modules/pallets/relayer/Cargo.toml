@@ -14,6 +14,7 @@ pallet-ismp-host-executive = { workspace = true }
 ismp = { workspace = true }
 crypto-utils = { workspace = true }
 pharos-primitives = { workspace = true }
+ismp-parachain = { workspace = true }
 
 # crates.io
 log = { workspace = true, default-features = false }
@@ -60,6 +61,7 @@ std = [
     "pallet-ismp-host-executive/std",
     "anyhow/std",
     "crypto-utils/std",
-    "pharos-primitives/std"
+    "pharos-primitives/std",
+    "ismp-parachain/std",
 ]
 try-runtime = ["polkadot-sdk/try-runtime"]

@@ -198,8 +198,8 @@ where
 	}
 
 	/// Decode the `address` value from `EvmHost._epochs[set_id]` as returned
-	/// by `EvmStateMachine::verify_state_proof`. Standard EVM chains RLP-encode
-	/// the value; Pharos stores it as a raw 32-byte ABI-padded word.
+	/// by the destination's state machine. Standard EVM chains RLP-encode the
+	/// value; Pharos and Polkadot Hub store it as a raw 32-byte ABI-padded word.
 	pub fn decode_epochs_slot_address(
 		state_id: ismp::host::StateMachine,
 		raw: &[u8],
@@ -208,7 +208,7 @@ where
 		if let Ok(addr) = Address::decode(&mut &*raw) {
 			return if addr == Address::ZERO { None } else { Some(addr) };
 		}
-		if crate::is_pharos(&state_id) && raw.len() == 32 {
+		if crate::stores_raw_words(&state_id) && raw.len() == 32 {
 			let addr = Address::from_slice(&raw[12..]);
 			return if addr == Address::ZERO { None } else { Some(addr) };
 		}

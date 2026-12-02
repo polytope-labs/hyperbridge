@@ -17846,6 +17846,7 @@ dependencies = [
  "hex",
  "ismp",
  "ismp-bsc",
+ "ismp-parachain",
  "ismp-sync-committee",
  "log",
  "pallet-ismp",

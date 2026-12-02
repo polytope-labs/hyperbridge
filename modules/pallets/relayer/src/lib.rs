@@ -64,15 +64,17 @@ pub type ModuleIdBound = sp_core::ConstU32<64>;
 /// of truth.
 pub use evm_state_machine::presets::REQUEST_RECEIPTS_SLOT;
 
-/// Returns true if `state_id` is a Pharos state machine. Pharos stores trie
-/// values as raw ABI-encoded bytes rather than RLP, so the proof-decoding
+/// Returns true if the proven contract storage of `state_id` comes back as raw
+/// 32-byte words rather than RLP. Pharos stores trie values ABI-encoded, and Polkadot
+/// Hub keeps `pallet-revive` contract storage in a child trie, so the proof-decoding
 /// paths in this pallet branch on it.
-pub fn is_pharos(state_id: &StateMachine) -> bool {
+pub fn stores_raw_words(state_id: &StateMachine) -> bool {
 	use pharos_primitives::{PHAROS_ATLANTIC_CHAIN_ID, PHAROS_MAINNET_CHAIN_ID};
-	matches!(
-		state_id,
-		StateMachine::Evm(id) if *id == PHAROS_MAINNET_CHAIN_ID || *id == PHAROS_ATLANTIC_CHAIN_ID
-	)
+	ismp_parachain::is_asset_hub_evm(state_id) ||
+		matches!(
+			state_id,
+			StateMachine::Evm(id) if *id == PHAROS_MAINNET_CHAIN_ID || *id == PHAROS_ATLANTIC_CHAIN_ID
+		)
 }
 
 #[frame_support::pallet]

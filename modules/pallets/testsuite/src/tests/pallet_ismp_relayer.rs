@@ -1203,6 +1203,29 @@ mod outbound_consensus_delivery {
 			assert!(pallet_ismp_relayer::Pallet::<Test>::decode_epochs_slot_address(ismp::host::StateMachine::Evm(1), &raw).is_none());
 		}
 
+		/// Polkadot Hub keeps contract storage in `pallet-revive` child tries,
+		/// so the slot comes back as the raw ABI-padded word, with no RLP prefix.
+		#[test]
+		fn decodes_polkadot_hubs_raw_word() {
+			let mut raw = vec![0u8; 12];
+			raw.extend_from_slice(&RELAYER_ADDR);
+			for chain_id in [
+				ismp_parachain::ASSET_HUB_MAINNET_CHAIN_ID,
+				ismp_parachain::PASSET_HUB_TESTNET_CHAIN_ID,
+			] {
+				let decoded = pallet_ismp_relayer::Pallet::<Test>::decode_epochs_slot_address(
+					ismp::host::StateMachine::Evm(chain_id),
+					&raw,
+				);
+				assert_eq!(decoded, Some(AlloyAddress::from_slice(&RELAYER_ADDR)));
+			}
+			assert!(pallet_ismp_relayer::Pallet::<Test>::decode_epochs_slot_address(
+				ismp::host::StateMachine::Evm(ismp_parachain::ASSET_HUB_MAINNET_CHAIN_ID),
+				&[0u8; 32],
+			)
+			.is_none());
+		}
+
 		/// Anything longer than 20 bytes (after stripping the RLP
 		/// prefix) cannot be an address. Reject rather than truncate.
 		#[test]
@@ -1749,6 +1772,25 @@ mod outbound_request_delivery {
 		}
 
 		#[test]
+		fn decodes_polkadot_hubs_raw_word() {
+			new_test_ext().execute_with(|| {
+				let hub = StateMachine::Evm(ismp_parachain::ASSET_HUB_MAINNET_CHAIN_ID);
+				let address = [0x11u8; 20];
+				let mut raw = vec![0u8; 12];
+				raw.extend_from_slice(&address);
+
+				let decoded =
+					pallet_ismp_relayer::Pallet::<Test>::decode_receipt_relayer(hub, &raw).unwrap();
+				assert_eq!(decoded, address.to_vec());
+
+				let rlp = alloy_rlp::encode(alloy_primitives::Address::from(address));
+				assert!(
+					pallet_ismp_relayer::Pallet::<Test>::decode_receipt_relayer(hub, &rlp).is_err()
+				);
+			})
+		}
+
+		#[test]
 		fn unsupported_returns_error() {
 			new_test_ext().execute_with(|| {
 				let raw = vec![0u8; 21];
@@ -1757,6 +1799,35 @@ mod outbound_request_delivery {
 					&raw,
 				)
 				.is_err());
+			})
+		}
+	}
+
+	mod decode_request_fee {
+		use super::*;
+
+		#[test]
+		fn decodes_an_rlp_fee_on_evm() {
+			new_test_ext().execute_with(|| {
+				let raw = alloy_rlp::encode(alloy_primitives::U256::from(5_000_000u64));
+				let fee = pallet_ismp_relayer::Pallet::<Test>::decode_request_fee(EVM_DEST, &raw)
+					.unwrap();
+				assert_eq!(fee, U256::from(5_000_000u64));
+			})
+		}
+
+		/// Polkadot Hub's proven storage is the raw 32-byte word, which RLP can't read.
+		#[test]
+		fn decodes_polkadot_hubs_raw_word() {
+			new_test_ext().execute_with(|| {
+				let hub = StateMachine::Evm(ismp_parachain::ASSET_HUB_MAINNET_CHAIN_ID);
+				let raw = U256::from(5_000_000u64).to_big_endian();
+
+				let fee =
+					pallet_ismp_relayer::Pallet::<Test>::decode_request_fee(hub, &raw).unwrap();
+				assert_eq!(fee, U256::from(5_000_000u64));
+				assert!(pallet_ismp_relayer::Pallet::<Test>::decode_request_fee(hub, &raw[1..])
+					.is_err());
 			})
 		}
 	}

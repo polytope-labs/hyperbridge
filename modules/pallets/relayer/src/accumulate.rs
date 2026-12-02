@@ -257,33 +257,8 @@ where
 					continue;
 				};
 
-			let fee = match proof.source_proof.height.id.state_id {
-				s if crate::is_pharos(&s) =>
-					if encoded_metadata.len() == 32 {
-						U256::from_big_endian(&encoded_metadata)
-					} else {
-						return Err(Error::<T>::ProofValidationError);
-					},
-				s if s.is_evm() => {
-					use alloy_rlp::Decodable;
-					let fee = alloy_primitives::U256::decode(&mut &*encoded_metadata)
-						.map_err(|_| Error::<T>::ProofValidationError)?;
-					U256::from_big_endian(&fee.to_be_bytes::<32>())
-				},
-				s if s.is_substrate() => {
-					use codec::Decode;
-					let fee: u128 = pallet_ismp::dispatcher::RequestMetadata::<T>::decode(
-						&mut &*encoded_metadata,
-					)
-					.map_err(|_| Error::<T>::ProofValidationError)?
-					.fee
-					.fee
-					.into();
-					U256::from(fee)
-				},
-				// unsupported
-				_ => Err(Error::<T>::MismatchedStateMachine)?,
-			};
+			let fee =
+				Self::decode_request_fee(proof.source_proof.height.id.state_id, &encoded_metadata)?;
 			let encoded_receipt = dest_result
 				.get(&dest_key)
 				.cloned()
@@ -315,13 +290,47 @@ pub fn beneficiary_message(
 }
 
 impl<T: Config> Pallet<T> {
+	/// Decode a proven request fee from the source chain's storage. EVM stores
+	/// it RLP encoded, or as a raw word on chains whose storage holds raw words,
+	/// and substrate stores the request's metadata.
+	pub fn decode_request_fee(state_id: StateMachine, raw: &[u8]) -> Result<U256, Error<T>>
+	where
+		T::Balance: Into<u128>,
+	{
+		match state_id {
+			s if crate::stores_raw_words(&s) =>
+				if raw.len() == 32 {
+					Ok(U256::from_big_endian(raw))
+				} else {
+					Err(Error::<T>::ProofValidationError)
+				},
+			s if s.is_evm() => {
+				use alloy_rlp::Decodable;
+				let fee = alloy_primitives::U256::decode(&mut &*raw)
+					.map_err(|_| Error::<T>::ProofValidationError)?;
+				Ok(U256::from_big_endian(&fee.to_be_bytes::<32>()))
+			},
+			s if s.is_substrate() => {
+				use codec::Decode;
+				let fee: u128 = pallet_ismp::dispatcher::RequestMetadata::<T>::decode(&mut &*raw)
+					.map_err(|_| Error::<T>::ProofValidationError)?
+					.fee
+					.fee
+					.into();
+				Ok(U256::from(fee))
+			},
+			_ => Err(Error::<T>::MismatchedStateMachine),
+		}
+	}
+
 	/// Decode a proven `RequestReceipts[commitment]` value into the delivering
-	/// relayer's bytes. EVM stores the address RLP encoded, substrate stores the
+	/// relayer's bytes. EVM stores the address RLP encoded, or as a raw word on
+	/// chains whose storage holds raw words, substrate stores the
 	/// signer bytes or a signature to recover the signer from. Used by both fee
 	/// accumulation and the outbound request delivery claim.
 	pub fn decode_receipt_relayer(state_id: StateMachine, raw: &[u8]) -> Result<Vec<u8>, Error<T>> {
 		match state_id {
-			s if crate::is_pharos(&s) =>
+			s if crate::stores_raw_words(&s) =>
 				if raw.len() == 32 {
 					Ok(Address::from_slice(&raw[12..]).0.to_vec())
 				} else {

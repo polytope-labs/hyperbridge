@@ -54,6 +54,32 @@ pub const ASSET_HUB_PARA_ID: u32 = 1000;
 /// AssetHub mainnet EVM chain ID
 pub const ASSET_HUB_MAINNET_CHAIN_ID: u32 = 420420419;
 
+/// The state machine a parachain's state is committed under on a host running on `host`. Asset
+/// Hub's state is committed under its EVM chain id, the chain its `pallet-revive` contracts run
+/// on, so heights, challenge periods and proofs for it all share that key. `None` when the host
+/// isn't a parachain.
+pub fn parachain_state_machine(host: StateMachine, para_id: u32) -> Option<StateMachine> {
+	match host {
+		StateMachine::Kusama(_) if para_id == ASSET_HUB_PARA_ID =>
+			Some(StateMachine::Evm(PASSET_HUB_TESTNET_CHAIN_ID)),
+		StateMachine::Polkadot(_) if para_id == ASSET_HUB_PARA_ID =>
+			Some(StateMachine::Evm(ASSET_HUB_MAINNET_CHAIN_ID)),
+		StateMachine::Kusama(_) => Some(StateMachine::Kusama(para_id)),
+		StateMachine::Polkadot(_) => Some(StateMachine::Polkadot(para_id)),
+		_ => None,
+	}
+}
+
+/// Whether `state_id` is Asset Hub's EVM chain. Its contract storage is read from `pallet-revive`'s
+/// child tries, where values are raw 32-byte words rather than the RLP an Ethereum state trie
+/// holds.
+pub fn is_asset_hub_evm(state_id: &StateMachine) -> bool {
+	matches!(
+		state_id,
+		StateMachine::Evm(id) if *id == ASSET_HUB_MAINNET_CHAIN_ID || *id == PASSET_HUB_TESTNET_CHAIN_ID
+	)
+}
+
 /// The state machine provider that resolves to a `StateMachineClient`
 pub trait ParachainStateMachineProvider<T> {
 	/// Returns the `StateMachineClient` for a given para_id.
@@ -164,11 +190,8 @@ where
 
 			let height: u32 = (*header.number()).into();
 
-			let mut state_id = match host.host_state_machine() {
-				StateMachine::Kusama(_) => StateMachine::Kusama(id),
-				StateMachine::Polkadot(_) => StateMachine::Polkadot(id),
-				_ => Err(Error::Custom("Host state machine should be a parachain".into()))?,
-			};
+			let state_id = parachain_state_machine(host.host_state_machine(), id)
+				.ok_or_else(|| Error::Custom("Host state machine should be a parachain".into()))?;
 
 			let intermediate = match T::Coprocessor::get() {
 				Some(id) if id == state_id => StateCommitmentHeight {
@@ -191,18 +214,6 @@ where
 			};
 
 			state_commitments_vec.push(intermediate);
-			// if the parachain is asset hub modify the evm state machine ID to be an EVM state
-			// machine
-			if id == ASSET_HUB_PARA_ID {
-				match host.host_state_machine() {
-					StateMachine::Kusama(_) =>
-						state_id = StateMachine::Evm(PASSET_HUB_TESTNET_CHAIN_ID),
-					StateMachine::Polkadot(_) =>
-						state_id = StateMachine::Evm(ASSET_HUB_MAINNET_CHAIN_ID),
-					_ => {},
-				}
-			}
-
 			intermediates
 				.insert(StateMachineId { state_id, consensus_state_id }, state_commitments_vec);
 		}
@@ -228,10 +239,7 @@ where
 	fn state_machine(&self, id: StateMachine) -> Result<Box<dyn StateMachineClient>, Error> {
 		let para_id = match id {
 			StateMachine::Polkadot(id) | StateMachine::Kusama(id) => id,
-			StateMachine::Evm(chain_id) if chain_id == ASSET_HUB_MAINNET_CHAIN_ID =>
-				ASSET_HUB_PARA_ID,
-			StateMachine::Evm(chain_id) if chain_id == PASSET_HUB_TESTNET_CHAIN_ID =>
-				ASSET_HUB_PARA_ID,
+			id if is_asset_hub_evm(&id) => ASSET_HUB_PARA_ID,
 			_ => Err(Error::Custom(
 				"State Machine is not supported by this consensus client".to_string(),
 			))?,

@@ -18,7 +18,7 @@ use std::{
 	sync::Arc,
 };
 
-use anyhow::anyhow;
+use anyhow::{anyhow, Context as _};
 use codec::{Decode, Encode};
 use futures::{stream::FuturesUnordered, FutureExt, StreamExt};
 use ismp::{
@@ -47,9 +47,15 @@ use crate::events::{
 const LOG_TARGET: &str = concat!("messaging", "-outbound");
 
 /// Checkpoint dest for the newest proof height the outbound fan-out has read. Each destination
-/// also keeps its own cursor under [`dest_checkpoint`], which only falls behind this one while that
-/// destination's events can't be translated.
+/// also keeps its own cursor under [`dest_checkpoint`]. It falls behind this one while that
+/// destination's events can't be read or translated, or while it is left out of the config, but
+/// never by more than [`MAX_CURSOR_LAG`] blocks.
 const OUTBOUND_CHECKPOINT_DEST: &str = "outbound";
+
+/// How many Hyperbridge blocks a destination's cursor may fall behind the newest proof. Past this
+/// its unread range is given up, so a destination that was down for long, or left out of the
+/// config, doesn't make every proof read a huge range.
+const MAX_CURSOR_LAG: u64 = 1_000;
 
 fn dest_checkpoint(dest: StateMachine) -> String {
 	format!("{OUTBOUND_CHECKPOINT_DEST}-{dest}")
@@ -129,7 +135,7 @@ pub async fn run(
 	let source_name = hyperbridge.name();
 	let source = hb_state_machine_id.state_id.to_string();
 	let mut stream = hyperbridge.proof_accepted_notification().await?;
-	let latest: u64 = match claim_tx_payment.as_ref() {
+	let mut latest: u64 = match claim_tx_payment.as_ref() {
 		Some(tx_payment) =>
 			crate::resume_height(
 				tx_payment,
@@ -240,26 +246,20 @@ pub async fn run(
 			latest_height: new_height,
 		};
 
-		// Destinations normally share one cursor, so this is usually a single query.
-		let mut events_from = BTreeMap::new();
-		for cursor in cursors.values().copied().collect::<BTreeSet<_>>() {
-			match hyperbridge.query_ismp_events(cursor, synth.clone()).await {
-				Ok(events) => {
-					events_from.insert(cursor, events);
-				},
-				Err(err) => tracing::error!(
+		let events = match hyperbridge.query_ismp_events(latest, synth).await {
+			Ok(events) => events,
+			Err(err) => {
+				tracing::error!(
 					target: LOG_TARGET,
 					source = %source_name,
-					cursor,
+					cursor = latest,
 					to = new_height,
 					?err,
 					"query_ismp_events failed",
-				),
-			}
-		}
-		if events_from.is_empty() {
-			continue;
-		}
+				);
+				continue;
+			},
+		};
 
 		let proof_key = new_set_id.map_or(ProofKey::Messaging(new_height), ProofKey::Rotation);
 		let proof_bytes = match proof_source.fetch(proof_key).await {
@@ -283,7 +283,7 @@ pub async fn run(
 			height = new_height,
 			set_id = ?new_set_id,
 			mandatory = is_mandatory,
-			events = events_from.values().map(Vec::len).max().unwrap_or_default(),
+			events = events.len(),
 			"Received New Beefy Proof",
 		);
 
@@ -303,11 +303,22 @@ pub async fn run(
 		};
 
 		let mut tasks = FuturesUnordered::new();
+		for (dest, cursor) in cursors.iter_mut() {
+			if latest.saturating_sub(*cursor) > MAX_CURSOR_LAG {
+				tracing::warn!(
+					target: LOG_TARGET,
+					source = %source_name,
+					%dest,
+					cursor = *cursor,
+					latest,
+					"destination fell too far behind; giving up its unread events",
+				);
+				*cursor = latest;
+			}
+		}
+
 		for (&dest_state_machine, dest) in &destinations {
-			let Some(events) = cursors.get(&dest_state_machine).and_then(|c| events_from.get(c))
-			else {
-				continue;
-			};
+			let cursor = cursors.get(&dest_state_machine).copied().unwrap_or(latest);
 			let fee_sender = fee_senders.get(&dest.state_machine_id().state_id).cloned();
 			let dest_name = dest.name();
 			let dest_span = tracing::info_span!(
@@ -317,7 +328,7 @@ pub async fn run(
 				height = new_height,
 				mandatory = is_mandatory,
 			);
-			let event_ctx = OutboundEventContext {
+			let mut event_ctx = OutboundEventContext {
 				hyperbridge: hyperbridge.clone(),
 				hb_state_machine_id,
 				coprocessor,
@@ -336,10 +347,26 @@ pub async fn run(
 				fee_sender,
 				claim_tx_payment: claim_tx_payment.clone(),
 			};
+			// A destination behind the others reads its own earlier range here, so it doesn't hold
+			// up their batches.
+			let backlog = (cursor < latest).then_some(StateMachineUpdated {
+				state_machine_id: hb_state_machine_id,
+				latest_height: latest,
+			});
 			tasks.push(
-				submit_for_dest(event_ctx, dest_ctx)
-					.instrument(dest_span)
-					.map(move |r| (dest_state_machine, dest_name, r)),
+				async move {
+					if let Some(backlog) = backlog {
+						let earlier = event_ctx
+							.hyperbridge
+							.query_ismp_events(cursor, backlog)
+							.await
+							.context(EventsUnread)?;
+						event_ctx.events.splice(0..0, earlier);
+					}
+					submit_for_dest(event_ctx, dest_ctx).await
+				}
+				.instrument(dest_span)
+				.map(move |r| (dest_state_machine, dest_name, r)),
 			);
 		}
 		while let Some((dest_state_machine, dest_name, res)) = tasks.next().await {
@@ -354,21 +381,22 @@ pub async fn run(
 				?err,
 				"submit_for_dest failed",
 			);
-			if err.is::<EventsNotTranslated>() {
+			if err.is::<EventsUnread>() {
 				tracing::warn!(
 					target: LOG_TARGET,
 					source = %source_name,
 					dest = %dest_name,
 					to = new_height,
-					"keeping this destination's cursor so its untranslated events are read again with the next proof",
+					"keeping this destination's cursor so its events are read again with the next proof",
 				);
 			} else {
 				cursors.insert(dest_state_machine, new_height);
 			}
 		}
 
+		latest = new_height;
 		if let Some(tx_payment) = claim_tx_payment.as_ref() {
-			crate::save_height(tx_payment, &source, OUTBOUND_CHECKPOINT_DEST, new_height).await;
+			crate::save_height(tx_payment, &source, OUTBOUND_CHECKPOINT_DEST, latest).await;
 			for (dest, cursor) in &cursors {
 				crate::save_height(tx_payment, &source, &dest_checkpoint(*dest), *cursor).await;
 			}
@@ -534,7 +562,7 @@ async fn submit_for_dest(
 				batch.extend(deliverable);
 				Ok(())
 			},
-			Err(err) => Err(err.context(EventsNotTranslated)),
+			Err(err) => Err(err.context(EventsUnread)),
 		}
 	} else {
 		Ok(())
@@ -684,14 +712,14 @@ async fn submit_for_dest(
 	translated
 }
 
-/// The events for a destination could not be turned into messages, so that destination's cursor
-/// has to stay where it is for them to be read again with the next proof.
+/// The events for a destination could not be read or turned into messages, so that destination's
+/// cursor has to stay where it is for them to be read again with the next proof.
 #[derive(Debug)]
-struct EventsNotTranslated;
+struct EventsUnread;
 
-impl std::fmt::Display for EventsNotTranslated {
+impl std::fmt::Display for EventsUnread {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		f.write_str("translate_events_to_messages failed")
+		f.write_str("events for this destination were not read or translated")
 	}
 }
 

@@ -30,10 +30,15 @@ If the slot names another relayer, the row is deleted, because the pallet would 
 ## Outbound delivery
 
 Each destination keeps its own outbound cursor, saved under the checkpoint dest
-`outbound-<state machine>`, while `outbound` holds the newest proof height read. When
-`translate_events_to_messages` fails for a destination, only that destination's cursor stays put
-and its range is read again with the next proof. Other destinations keep moving, and failures to
-submit still move the cursor.
+`outbound-<state machine>`, while `outbound` holds the newest proof height read. Hyperbridge
+events for the newest range are read once per proof. A destination whose cursor is behind reads
+its earlier range inside its own task, so it never holds up the others. When that read or
+`translate_events_to_messages` fails, only that destination's cursor stays put and its range is
+read again with the next proof. Failures to submit still move the cursor.
+
+A cursor never falls more than `MAX_CURSOR_LAG` (1,000) Hyperbridge blocks behind the newest
+proof. Past that, the cursor jumps to the newest height and the unread range is given up. This
+also covers a destination that comes back into the config after a long time out of it.
 
 ## Connections
 

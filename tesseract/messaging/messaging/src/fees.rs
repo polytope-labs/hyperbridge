@@ -281,7 +281,7 @@ async fn deliver_post_request_evm<D: IsmpProvider>(
 							target_height = max_block,
 							"waiting for proof accepted",
 						);
-						let mut stream = hyperbridge.proof_accepted_notification().await?;
+						let mut stream = hyperbridge.proof_accepted_notification(None).await?;
 
 						(latest_height, proof_key) = loop {
 							match stream.next().await {

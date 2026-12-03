@@ -134,7 +134,6 @@ pub async fn run(
 	let coprocessor = hb_state_machine_id.state_id;
 	let source_name = hyperbridge.name();
 	let source = hb_state_machine_id.state_id.to_string();
-	let mut stream = hyperbridge.proof_accepted_notification().await?;
 	let mut latest: u64 = match claim_tx_payment.as_ref() {
 		Some(tx_payment) =>
 			crate::resume_height(
@@ -157,6 +156,12 @@ pub async fn run(
 		};
 		cursors.insert(*dest, start);
 	}
+
+	// Proofs accepted since the checkpoint are replayed, so messages that already have a proof are
+	// relayed right away instead of waiting for the next one.
+	let finalized = hyperbridge.query_finalized_height().await?;
+	let replay_from = latest.max(finalized.saturating_sub(MAX_CURSOR_LAG));
+	let mut stream = hyperbridge.proof_accepted_notification(Some(replay_from)).await?;
 
 	tracing::info!(target: LOG_TARGET, source = %source_name, ?cursors, "Subscribed to Beefy Proof Notifications");
 
@@ -238,6 +243,9 @@ pub async fn run(
 		};
 
 		let new_height = accepted.height;
+		if new_height <= latest {
+			continue;
+		}
 		let is_mandatory = accepted.new_set_id.is_some();
 		let new_set_id = accepted.new_set_id;
 

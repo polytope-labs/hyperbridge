@@ -406,6 +406,11 @@ mod tests {
 			),
 			(
 				"bandwidth",
+				"PurchaseIgnored(string,bytes,string,uint8,uint32,bytes32)",
+				"ddd9e74d9501380477f28f1ba48a2f456d30b24a4040be5854cc1c31dd79c60a",
+			),
+			(
+				"bandwidth",
 				"TierSet(uint8,(bool,(uint128,uint64)))",
 				"8cbf01d7c997bd1e5c31b6dfec09586b406f0e1c22e17b51fc5863a7924ed2dd",
 			),

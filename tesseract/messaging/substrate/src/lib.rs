@@ -164,6 +164,19 @@ where
 		let (client, rpc_client) =
 			subxt_utils::client::ws_client::<C>(&config.rpc_ws, max_rpc_payload_size).await?;
 		let rpc = LegacyRpcMethods::<C>::new(rpc_client.clone());
+
+		// Keep the metadata and runtime version current across runtime upgrades. The subscription
+		// ends whenever the socket drops, so it is started again.
+		let updater = client.updater();
+		tokio::spawn(async move {
+			loop {
+				if let Err(err) = updater.perform_runtime_updates().await {
+					log::warn!(target: LOG_TARGET, "runtime update subscription failed: {err:?}");
+				}
+				tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+			}
+		});
+
 		// If latest height of the state machine on the counterparty is not provided in config
 		// Set it to the latest parachain height
 		let initial_height = if let Some(initial_height) = config.initial_height {

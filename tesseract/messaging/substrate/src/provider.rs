@@ -131,23 +131,40 @@ where
 			.state_query_storage(vec![&events_key.0[..]], from_hash, Some(to_hash))
 			.await?;
 
-		let metadata = self.client.metadata();
+		let decode = |events: Vec<u8>, metadata: subxt::Metadata| -> Result<_, anyhow::Error> {
+			let mut proofs = Vec::new();
+			for ev in Events::<C>::decode_from(events, metadata).iter() {
+				let ev = ev?;
+				if ev.pallet_name() == "BeefyConsensusProofs" &&
+					ev.variant_name() == "ProofAccepted"
+				{
+					let fields = ProofAcceptedFields::decode(&mut ev.field_bytes())?;
+					proofs.push(ProofAccepted {
+						height: fields.height,
+						new_set_id: fields.new_set_id,
+					});
+				}
+			}
+			Ok(proofs)
+		};
+
+		let mut metadata = self.client.metadata();
 		let mut mandatory: Vec<ProofAccepted> = Vec::new();
 		let mut latest_messaging: Option<ProofAccepted> = None;
 		for change in changes {
 			let Some(events_data) = change.changes.into_iter().find_map(|(_, data)| data) else {
 				continue;
 			};
-			let events = Events::<C>::decode_from(events_data.0, metadata.clone());
-			for ev in events.iter() {
-				let ev = ev?;
-				if ev.pallet_name() != "BeefyConsensusProofs" ||
-					ev.variant_name() != "ProofAccepted"
-				{
-					continue;
-				}
-				let fields = ProofAcceptedFields::decode(&mut ev.field_bytes())?;
-				let out = ProofAccepted { height: fields.height, new_set_id: fields.new_set_id };
+			// A block built by a runtime other than the one the cached metadata describes, such as
+			// one right after an upgrade, is decoded again with that block's own metadata.
+			let proofs = match decode(events_data.0.clone(), metadata.clone()) {
+				Ok(proofs) => proofs,
+				Err(_) => {
+					metadata = self.metadata_at(change.block).await?;
+					decode(events_data.0, metadata.clone())?
+				},
+			};
+			for out in proofs {
 				if out.new_set_id.is_some() {
 					mandatory.push(out);
 				} else if latest_messaging.as_ref().map_or(true, |cur| out.height > cur.height) {
@@ -165,7 +182,31 @@ where
 		}
 		Ok(mandatory)
 	}
+
+	/// The metadata of the runtime that built `block`. A node answers `state_getMetadata` from the
+	/// block's post state, which for the block enacting an upgrade is already the next runtime, so
+	/// the question goes to the parent.
+	async fn metadata_at(&self, block: HashFor<C>) -> Result<subxt::Metadata, anyhow::Error> {
+		let number: u64 = self
+			.rpc
+			.chain_get_header(Some(block))
+			.await?
+			.ok_or_else(|| anyhow!("header for {block:?} not found"))?
+			.number()
+			.into();
+		let parent = self
+			.rpc
+			.chain_get_block_hash(Some(number.saturating_sub(1).into()))
+			.await?
+			.ok_or_else(|| anyhow!("block {} not found", number.saturating_sub(1)))?;
+		let raw = self.rpc.state_get_metadata(Some(parent)).await?.into_raw();
+		Ok(subxt::Metadata::decode(&mut &*raw)?)
+	}
 }
+
+/// Consecutive failed polls after which the `ProofAccepted` stream ends, so the relayer restarts
+/// instead of retrying the same window in silence.
+const MAX_PROOF_POLL_FAILURES: u32 = 30;
 
 #[async_trait::async_trait]
 impl<C> IsmpProvider for SubstrateClient<C>
@@ -757,17 +798,22 @@ where
 		Ok(Box::pin(stream))
 	}
 
-	async fn proof_accepted_notification(&self) -> Result<BoxStream<ProofAccepted>, anyhow::Error> {
+	async fn proof_accepted_notification(
+		&self,
+		from: Option<u64>,
+	) -> Result<BoxStream<ProofAccepted>, anyhow::Error> {
 		use futures::StreamExt;
 
 		let client = self.clone();
 		let (tx, rx) = tokio::sync::mpsc::channel::<ProofAccepted>(512);
 
-		let initial_height = client.query_finalized_height().await?;
+		let finalized = client.query_finalized_height().await?;
+		let initial_height = from.map_or(finalized, |from| from.min(finalized));
 		let state_machine = client.state_machine;
 
 		tokio::task::spawn(async move {
 			let mut cursor = initial_height;
+			let mut failures = 0;
 			let poll_interval = client.config.poll_interval.unwrap_or(10);
 
 			loop {
@@ -787,14 +833,23 @@ where
 				let proofs = match client.proof_accepted_in_range(cursor, tip).await {
 					Ok(p) => p,
 					Err(err) => {
+						failures += 1;
 						log::error!(
 							target: crate::LOG_TARGET,
 							"{state_machine:?} proof_accepted_in_range({}, {tip}): {err:?}",
 							cursor + 1,
 						);
+						if failures >= MAX_PROOF_POLL_FAILURES {
+							log::error!(
+								target: crate::LOG_TARGET,
+								"{state_machine:?} ProofAccepted poll failed {failures} times in a row; ending the stream",
+							);
+							return;
+						}
 						continue;
 					},
 				};
+				failures = 0;
 
 				// `try_send` so the poller never blocks on a slow
 				// consumer. On `Closed`, the receiver is gone — exit.
@@ -1133,6 +1188,47 @@ mod tests {
 				"messaging proof must be the last entry",
 			);
 		}
+	}
+
+	/// Nexus block 13021007 emits `Bandwidth.AvailableTiersSet`, a variant spec 8900 added. A
+	/// client still holding the spec 8800 metadata that built block 13019588 must decode that
+	/// block with its own metadata and find the messaging proof accepted for it, instead of
+	/// failing the window.
+	///
+	/// Hits a remote RPC, gated with `#[ignore]` so CI skips it. Run with
+	/// `cargo test -p tesseract-substrate -- --ignored stale_metadata`.
+	#[tokio::test]
+	#[ignore]
+	async fn stale_metadata_still_finds_proofs_after_an_upgrade() {
+		const BEFORE_UPGRADE: u64 = 13019588;
+		const DISPATCH_BLOCK: u64 = 13021007;
+		const TIP: u64 = 13021225;
+
+		let config = SubstrateConfig {
+			state_machine: Some(StateMachine::Polkadot(3367)),
+			consensus_state_id: Some("DOT0".to_string()),
+			..gargantua_config("wss://nexus.rpc.polytope.technology")
+		};
+		let client = SubstrateClient::<Hyperbridge>::new(config).await.expect("connect to nexus");
+
+		let old_runtime = client
+			.rpc
+			.chain_get_block_hash(Some(BEFORE_UPGRADE.into()))
+			.await
+			.expect("block hash")
+			.expect("block exists");
+		client
+			.client
+			.set_metadata(client.metadata_at(old_runtime).await.expect("8800 metadata"));
+
+		let proofs = client
+			.proof_accepted_in_range(DISPATCH_BLOCK - 1, TIP)
+			.await
+			.expect("the window decodes despite the stale metadata");
+		assert!(
+			proofs.iter().any(|p| p.height >= DISPATCH_BLOCK),
+			"expected a proof covering block {DISPATCH_BLOCK}, got: {proofs:?}",
+		);
 	}
 
 	// Compile-time nudge so we notice if ProofAccepted's shape drifts.

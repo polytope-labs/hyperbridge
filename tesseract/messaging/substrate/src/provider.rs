@@ -183,9 +183,23 @@ where
 		Ok(mandatory)
 	}
 
-	/// The metadata of the runtime that built `block`.
+	/// The metadata of the runtime that built `block`. A node answers `state_getMetadata` from the
+	/// block's post state, which for the block enacting an upgrade is already the next runtime, so
+	/// the question goes to the parent.
 	async fn metadata_at(&self, block: HashFor<C>) -> Result<subxt::Metadata, anyhow::Error> {
-		let raw = self.rpc.state_get_metadata(Some(block)).await?.into_raw();
+		let number: u64 = self
+			.rpc
+			.chain_get_header(Some(block))
+			.await?
+			.ok_or_else(|| anyhow!("header for {block:?} not found"))?
+			.number()
+			.into();
+		let parent = self
+			.rpc
+			.chain_get_block_hash(Some(number.saturating_sub(1).into()))
+			.await?
+			.ok_or_else(|| anyhow!("block {} not found", number.saturating_sub(1)))?;
+		let raw = self.rpc.state_get_metadata(Some(parent)).await?.into_raw();
 		Ok(subxt::Metadata::decode(&mut &*raw)?)
 	}
 }
@@ -1177,9 +1191,9 @@ mod tests {
 	}
 
 	/// Nexus block 13021007 emits `Bandwidth.AvailableTiersSet`, a variant spec 8900 added. A
-	/// client still holding the spec 8800 metadata from block 13019588 must decode that block with
-	/// its own metadata and find the messaging proof accepted for it, instead of failing the
-	/// window.
+	/// client still holding the spec 8800 metadata that built block 13019588 must decode that
+	/// block with its own metadata and find the messaging proof accepted for it, instead of
+	/// failing the window.
 	///
 	/// Hits a remote RPC, gated with `#[ignore]` so CI skips it. Run with
 	/// `cargo test -p tesseract-substrate -- --ignored stale_metadata`.

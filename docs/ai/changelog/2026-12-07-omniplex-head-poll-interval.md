@@ -18,6 +18,30 @@ provider.
 tip check get it without a request. The measured interval is not written to the manifest, because
 rindexer's client takes its `block_poll_frequency` once, when it is built.
 
+- The block time is measured after the head is stored, without holding the head lock, so head reads
+  don't wait on it.
+- A head below the one last read comes from a node behind it. It is returned without restarting the
+  interval, so the next call reads the head again.
+- `head_poll_interval_ms = 0` is refused at load. A measurement with no time between the two
+  timestamps counts as failed.
+
+## Live windows
+
+A live window covers every block since the last head read, about six on a chain with sub-second
+blocks. On a chain with `reorg_safe_distance = 0` it ends at the tip, where a node behind the tip
+can answer without the logs of the window's last blocks. Checking only the tip block's bloom would
+miss logs in the blocks before it.
+
+So a window that reaches the tip and spans at most 32 blocks (`LIVE_WINDOW_BLOCKS`) is checked
+block by block. Its blocks before the tip are read in one batched `eth_getBlockByNumber`, and each
+block whose bloom matches the stream but that the answer has no logs in is asked by its hash. The
+range is then asked again, and after two retries the hashes' answers supply the logs. Live windows
+are treated as short, so their errors are retried in place instead of going back to rindexer.
+
+The batch costs one HTTP request per live window, carrying about five calls on Arbitrum and Base.
+Longer windows that reach the tip are history catching up, and only their tip block is checked, as
+before.
+
 ## Effect
 
 Indexed data trails the head by up to one interval, at most 2 s by default, on top of
@@ -26,3 +50,7 @@ single `eth_getLogs`, so log requests drop as well on chains faster than the int
 
 `omniplex_rpc_requests_total{method="eth_getBlockByNumber"}` no longer counts head reads that the
 interval answers, because those never reach `first_answer`.
+
+rindexer fills log timestamps from the heads it reads, and with fewer heads, from the logs'
+`blockTimestamp`. The public Ethereum, Arbitrum, Base, BSC and Polygon RPCs return it, so no extra
+block reads are needed for timestamps.

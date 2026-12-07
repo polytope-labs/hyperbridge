@@ -67,13 +67,35 @@ impl HeadCache {
 		(read_at.elapsed() < self.interval).then(|| head.clone())
 	}
 
+	/**
+	 * Keeps `head` for the interval. A head below the one last read comes from a node behind
+	 * it, so it is kept without restarting the interval, and the next call reads the head again
+	 * instead of holding indexing back for a whole interval.
+	 */
 	pub fn store(&mut self, head: Arc<AnyRpcBlock>) {
-		self.head = Some((Instant::now(), head));
+		let read_at = match &self.head {
+			Some((read_at, last)) if head.header.number < last.header.number => *read_at,
+			_ => Instant::now(),
+		};
+		self.head = Some((read_at, head));
 	}
 
 	/** Whether the block time is due to be measured. */
 	pub fn measure_due(&self) -> bool {
 		self.poll == HeadPoll::Measured && self.measure_at.is_none_or(|at| Instant::now() >= at)
+	}
+
+	/**
+	 * Whether to measure the block time now. Calls meanwhile are told not to, and a measurement
+	 * that never reports back with [`HeadCache::measured`] is tried again after
+	 * [`RETRY_MEASURE_AFTER`].
+	 */
+	pub fn begin_measure(&mut self) -> bool {
+		let due = self.measure_due();
+		if due {
+			self.measure_at = Some(Instant::now() + RETRY_MEASURE_AFTER);
+		}
+		due
 	}
 
 	/** Takes a measured block time, or `None` when measuring failed. */
@@ -97,11 +119,13 @@ pub fn interval_for(block_time: Duration) -> Duration {
 /**
  * The average time between `sample` and `head`, from their timestamps. Timestamps are whole
  * seconds, which over [`SAMPLE_BLOCKS`] blocks still gives tens of milliseconds' precision on a
- * chain with sub-second blocks. `None` when `sample` isn't below `head`.
+ * chain with sub-second blocks. `None` when `sample` isn't below `head`, or when no time passed
+ * between them, which no real chain shows over that many blocks: a zero interval would read the
+ * head on every call.
  */
 pub fn block_time(head: &AnyRpcBlock, sample: &AnyRpcBlock) -> Option<Duration> {
 	let blocks = head.header.number.checked_sub(sample.header.number).filter(|n| *n > 0)?;
-	let seconds = head.header.timestamp.saturating_sub(sample.header.timestamp);
+	let seconds = head.header.timestamp.checked_sub(sample.header.timestamp).filter(|s| *s > 0)?;
 	Some(Duration::from_millis(seconds.saturating_mul(1000) / blocks))
 }
 
@@ -143,8 +167,9 @@ pub(crate) mod tests {
 		);
 		// Ethereum: 100 blocks in 1,200 s.
 		assert_eq!(block_time(&block(100, 2_200), &block(0, 1_000)), Some(Duration::from_secs(12)));
-		// Timestamps that go backwards read as no time at all.
-		assert_eq!(block_time(&block(10, 5), &block(0, 9)), Some(Duration::ZERO));
+		// No time passing, or timestamps that go backwards, measure nothing.
+		assert_eq!(block_time(&block(10, 5), &block(0, 5)), None);
+		assert_eq!(block_time(&block(10, 5), &block(0, 9)), None);
 		assert_eq!(block_time(&block(10, 5), &block(10, 5)), None);
 	}
 
@@ -160,6 +185,29 @@ pub(crate) mod tests {
 		assert!(cache.fresh().is_none());
 		// A fixed interval is never measured.
 		assert!(!cache.measure_due());
+	}
+
+	/** A head below the last one, from a node behind it, doesn't restart the interval. */
+	#[tokio::test(start_paused = true)]
+	async fn a_lower_head_is_read_again_on_the_next_call() {
+		let mut cache = HeadCache::new(HeadPoll::Fixed(Duration::from_secs(1)));
+		cache.store(Arc::new(block(10, 0)));
+		tokio::time::advance(Duration::from_millis(1_000)).await;
+		cache.store(Arc::new(block(9, 0)));
+		assert!(cache.fresh().is_none(), "the interval since 10 was read has passed");
+		cache.store(Arc::new(block(11, 0)));
+		assert_eq!(cache.fresh().map(|b| b.header.number), Some(11));
+	}
+
+	/** Only one call measures at a time, and one that never reports back is retried. */
+	#[tokio::test(start_paused = true)]
+	async fn one_measurement_runs_at_a_time() {
+		let mut cache = HeadCache::new(HeadPoll::Measured);
+		assert!(cache.begin_measure());
+		assert!(!cache.begin_measure());
+		tokio::time::advance(RETRY_MEASURE_AFTER).await;
+		assert!(cache.begin_measure());
+		assert!(!HeadCache::new(HeadPoll::Fixed(Duration::ZERO)).begin_measure());
 	}
 
 	#[tokio::test(start_paused = true)]

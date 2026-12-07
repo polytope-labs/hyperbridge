@@ -595,6 +595,10 @@ pub trait IsmpProvider: ByzantineHandler + Send + Sync {
 	/// the chain's handler contract supports it (one tx per call) and fall back to
 	/// the legacy one-tx-per-message path otherwise; both are wire-compatible from
 	/// the caller's perspective.
+	///
+	/// The substrate implementation sends all consensus messages of a call as one
+	/// `handle_unsigned`. They are applied in order and atomically, so one invalid update
+	/// rejects them all. Every other message goes as its own extrinsic.
 	async fn submit(
 		&self,
 		messages: Vec<Message>,

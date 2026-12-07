@@ -35,7 +35,8 @@ use tesseract_primitives::{IsmpHost, IsmpProvider};
 
 /// Maximum number of consensus messages bundled into a single transaction while
 /// the light client is catching up. Batching amortizes the per-transaction
-/// overhead instead of submitting each sync/enactment update on its own.
+/// overhead instead of submitting each sync/enactment update on its own. The
+/// counterparty applies the batch in order, as one atomic call.
 const MAX_CONSENSUS_MESSAGES_PER_TX: usize = 8;
 
 #[async_trait::async_trait]
@@ -210,6 +211,8 @@ impl<C: Config> IsmpHost for BscPosHost<C> {
 						"🛰️ Transmitting {} consensus message(s) from {} to {}",
 						consensus_messages.len(), provider.name(), counterparty.name()
 					);
+					let batch_len = consensus_messages.len();
+					let first_update = consensus_messages[0].clone();
 					let res = counterparty
 						.submit(
 							consensus_messages.into_iter().map(Message::Consensus).collect(),
@@ -220,7 +223,24 @@ impl<C: Config> IsmpHost for BscPosHost<C> {
 						log::error!(
 							target: "tesseract", "Failed to submit transaction to {}: {err:?}",
 							counterparty.name()
-						)
+						);
+						// The batch is applied atomically, so one bad update rejects all of them,
+						// and the stream waits for the on-chain consensus state to change before
+						// building the next batch. Resubmit the first update alone so it lands.
+						if batch_len > 1 {
+							let res = counterparty
+								.submit(
+									vec![Message::Consensus(first_update)],
+									counterparty.state_machine_id().state_id,
+								)
+								.await;
+							if let Err(err) = res {
+								log::error!(
+									target: "tesseract", "Failed to submit first consensus update to {}: {err:?}",
+									counterparty.name()
+								)
+							}
+						}
 					}
 				},
 				Err(e) => {

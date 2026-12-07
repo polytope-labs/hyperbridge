@@ -605,6 +605,53 @@ fn consensus_messages_without_state_update_get_unique_provides_tags() {
 	})
 }
 
+// A chained consensus update reads the trusted state the previous update stored, so it is only
+// valid when applied after it. A call runs its messages in order and pool validation runs the
+// same execution, so a chain validates as one call but not as separate calls. This is why the
+// relayer sends chained consensus updates as one call (issue #1491).
+#[test]
+fn chained_consensus_messages_validate_as_one_call() {
+	use ismp::messaging::ConsensusMessage;
+	use polkadot_sdk::{
+		frame_support::pallet_prelude::ValidateUnsigned,
+		sp_runtime::transaction_validity::TransactionSource,
+	};
+
+	new_test_ext().execute_with(|| {
+		let host = Ismp::default();
+		setup_mock_client::<_, Test>(&host);
+
+		// Builds an update that only applies on top of `required_state` and moves the
+		// consensus state to `next_state`.
+		let make = |required_state: &[u8], next_state: &[u8]| {
+			let mut consensus_proof = b"__chained__".to_vec();
+			(required_state.to_vec(), next_state.to_vec()).encode_to(&mut consensus_proof);
+			Message::Consensus(ConsensusMessage {
+				consensus_proof,
+				consensus_state_id: MOCK_CONSENSUS_STATE_ID,
+				signer: vec![],
+			})
+		};
+
+		let validate = |messages: Vec<Message>| {
+			let call = pallet_ismp::Call::<Test>::handle_unsigned { messages };
+			<pallet_ismp::Pallet<Test> as ValidateUnsigned>::validate_unsigned(
+				TransactionSource::External,
+				&call,
+			)
+		};
+
+		// `setup_mock_client` stores an empty consensus state.
+		let step_one = make(b"", b"one");
+		let step_two = make(b"one", b"two");
+
+		// Validation does not roll back storage here, so the failing case must run first,
+		// while storage still holds the initial state.
+		assert!(validate(vec![step_two.clone()]).is_err());
+		validate(vec![step_one, step_two]).expect("chained updates should validate as one call");
+	})
+}
+
 #[test]
 fn should_charge_fee_for_request() {
 	new_test_ext().execute_with(|| {

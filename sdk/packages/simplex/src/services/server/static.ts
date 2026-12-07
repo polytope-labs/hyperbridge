@@ -15,6 +15,7 @@ const MIME_TYPES: Record<string, string> = {
 	".ico": "image/x-icon",
 	".map": "application/json",
 	".woff2": "font/woff2",
+	".ttf": "font/ttf",
 	".txt": "text/plain; charset=utf-8",
 }
 

@@ -1,9 +1,10 @@
 const style = `
-:root{color-scheme:dark;--bg:#131417;--card:oklch(0.243 0.0123 264.31);--raised:oklch(0.2593 0.0144 261.67);--text:#fff;--muted:#929daa;--border:rgba(255,255,255,.08);--strong:rgba(255,255,255,.14);--ok:#74e998;--err:#ff7a89;--focus:#4adeff;--ease:cubic-bezier(.23,1,.32,1)}
+:root{color-scheme:dark;--bg:#131417;--card:linear-gradient(180deg,rgba(255,255,255,.04),rgba(255,255,255,.01)),oklch(0.2212 0.0108 260.68);--raised:oklch(0.2593 0.0144 261.67);--text:#fff;--muted:#929daa;--border:rgba(255,255,255,.08);--strong:rgba(255,255,255,.14);--ok:#74e998;--err:#ff7a89;--focus:#4adeff;--ease:cubic-bezier(.23,1,.32,1)}
 *{box-sizing:border-box}
 html{background:var(--bg)}
+body::before{position:fixed;top:0;right:0;left:0;height:3px;background:linear-gradient(90deg,#fff 0%,#fff 10%,#4adeff 29.71%,#ff35eb 78.68%,#ffed4a 100%);content:""}
 body{display:grid;min-height:100dvh;place-items:center;margin:0;padding:2rem 1rem;background:radial-gradient(circle at 12% 0%,rgba(74,222,255,.055),transparent 28rem),radial-gradient(circle at 88% 4%,rgba(255,53,235,.04),transparent 30rem),var(--bg);color:var(--text);font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif;-webkit-font-smoothing:antialiased}
-main{display:grid;gap:1.25rem;width:min(100%,26rem);padding:2.25rem;border:1px solid var(--border);border-radius:1.25rem;background:var(--card);box-shadow:0 24px 64px rgba(0,0,0,.35)}
+main{display:grid;gap:1.25rem;width:min(100%,26rem);padding:2.25rem;border:1px solid var(--border);border-radius:1.5rem;background:var(--card);box-shadow:inset 0 1px 0 rgba(255,255,255,.04),0 24px 64px rgba(0,0,0,.35)}
 .icon{display:grid;width:3rem;height:3rem;place-items:center;border:1px solid var(--strong);border-radius:.9rem;background:var(--raised);color:var(--text);transition:color 180ms var(--ease),border-color 180ms var(--ease)}
 .icon svg{width:1.5rem;height:1.5rem}
 .icon .done,.icon .fail,[data-state=done] .icon .key,[data-state=fail] .icon .key{display:none}
@@ -11,13 +12,13 @@ main{display:grid;gap:1.25rem;width:min(100%,26rem);padding:2.25rem;border:1px s
 [data-state=done] .icon .done{display:block}
 [data-state=fail] .icon{border-color:rgba(255,122,137,.35);color:var(--err)}
 [data-state=fail] .icon .fail{display:block}
-.eyebrow{margin:0 0 .5rem;color:var(--muted);font:500 11px ui-monospace,monospace;letter-spacing:.1em;text-transform:uppercase}
+.eyebrow{margin:0 0 .5rem;color:var(--muted);font:500 11px ui-monospace,monospace;letter-spacing:.08em;text-transform:uppercase}
 h1{margin:0;font-size:1.6rem;line-height:1.2;letter-spacing:-.03em}
 p{margin:0}
 #status{color:var(--muted)}
 .actions{display:grid;gap:.5rem}
 [data-state=done] .actions,[data-state=fail] .actions{display:none}
-button{min-height:2.75rem;padding:.65rem 1rem;border:1px solid var(--border);border-radius:.75rem;background:transparent;color:var(--muted);font:500 14px system-ui,-apple-system,"Segoe UI",sans-serif;cursor:pointer;transition:transform 120ms var(--ease),background-color 180ms var(--ease),color 180ms var(--ease)}
+button{min-height:2.75rem;padding:.65rem 1rem;border:1px solid var(--strong);border-radius:1rem;background:rgba(255,255,255,.02);color:var(--muted);font:500 14px system-ui,-apple-system,"Segoe UI",sans-serif;cursor:pointer;transition:transform 120ms var(--ease),background-color 180ms var(--ease),color 180ms var(--ease)}
 button:hover:not(:disabled){background:var(--raised);color:var(--text)}
 button:active:not(:disabled){transform:scale(.97)}
 button:focus-visible{outline:2px solid var(--focus);outline-offset:2px}

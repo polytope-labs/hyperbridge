@@ -141,9 +141,9 @@
 		color: var(--text);
 	}
 
-	.wizard-brand img.hyperfx-logo,
-	.operator-brand img.hyperfx-logo {
-		width: 6.25rem;
+	.wizard-brand .hyperfx-logo,
+	.operator-brand .hyperfx-logo {
+		height: 1.25rem;
 	}
 
 	.wizard-sidebar {

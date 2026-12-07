@@ -1,11 +1,4 @@
 /* Mirrors the HyperFX app's pair page (hyperbridge-fe `components/order-book`), token for token. */
-@font-face {
-	font-family: "Novatica";
-	font-style: normal;
-	font-weight: 500;
-	font-display: swap;
-	src: url("../assets/fonts/Novatica-Medium.ttf") format("truetype");
-}
 
 .orderbook-view,
 .orderbook-skeleton {

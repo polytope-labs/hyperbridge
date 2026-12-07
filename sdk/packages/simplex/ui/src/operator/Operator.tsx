@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState, type ComponentType, type SVGProps } f
 import { api } from "../api"
 import { UpdateButton } from "../app/DesktopUpdate"
 import { type OperatorTab, useTabRoute } from "../lib/route"
-import hyperfxLogo from "../assets/hyperfx-logo.webp"
+import { HyperfxLogo } from "../components/HyperfxLogo"
 import { CopyHash } from "../components/CopyHash"
 import {
 	ActivityIcon,
@@ -175,7 +175,7 @@ export function Operator(props: { status: StatusOperator; refresh: () => void })
 		<div className="operator-shell">
 			<header className="operator-brandbar">
 				<div className="operator-brand">
-					<img className="hyperfx-logo" src={hyperfxLogo} alt="HyperFX" />
+					<HyperfxLogo className="hyperfx-logo" />
 					<span>Simplex</span>
 				</div>
 				<button type="button" className="operator-environment-trigger" onClick={() => setShowEnvironment(true)}>

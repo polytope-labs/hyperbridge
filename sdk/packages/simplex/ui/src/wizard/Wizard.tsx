@@ -15,7 +15,7 @@ import {
 import { SIGNER_STATUS_ID, StepSigner } from "./steps/Signer"
 import { StepChains } from "./steps/Chains"
 import { LaunchProgress, useLaunch } from "./launch"
-import hyperfxLogo from "../assets/hyperfx-logo.webp"
+import { HyperfxLogo } from "../components/HyperfxLogo"
 import { InstallAppButton } from "../components/InstallAppButton"
 
 export interface StepProps {
@@ -148,7 +148,7 @@ export function Wizard(props: { defaults: SetupDefaults }) {
 		<div className="wizard-shell">
 			<header className="wizard-brandbar">
 				<div className="wizard-brand">
-					<img className="hyperfx-logo" src={hyperfxLogo} alt="HyperFX" />
+					<HyperfxLogo className="hyperfx-logo" />
 					<span className="wizard-product-name">Simplex</span>
 				</div>
 				<div className="wizard-brand-actions">
@@ -164,7 +164,9 @@ export function Wizard(props: { defaults: SetupDefaults }) {
 				<aside className="wizard-sidebar">
 					<div className="wizard-intro">
 						<span className="eyebrow">Solver onboarding</span>
-						<h1>Configure Simplex</h1>
+						<h1>
+							Configure <span className="text-gradient-brand">Simplex</span>
+						</h1>
 						<p>Set up execution, liquidity, and risk controls for your Hyperbridge solver.</p>
 					</div>
 

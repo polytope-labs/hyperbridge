@@ -841,15 +841,35 @@ where
 					_ => {},
 				}
 			}
-			let is_consensus_message = matches!(&msg, Message::Consensus(_));
+		}
+
+		// Consensus messages share one call. Chained updates (e.g. a BSC validator-set sync
+		// followed by its enactment) are only valid when applied in order. The pallet executes
+		// a call's messages in sequence and pool validation runs the same execution, while
+		// separate extrinsics would each be validated against state without the earlier ones.
+		let consensus_messages = messages
+			.iter()
+			.filter(|msg| matches!(msg, Message::Consensus(_)))
+			.cloned()
+			.collect::<Vec<_>>();
+		if !consensus_messages.is_empty() {
+			let extrinsic = subxt::dynamic::tx(
+				"Ismp",
+				"handle_unsigned",
+				vec![messages_to_value(consensus_messages)],
+			);
+			// We don't compress consensus messages
+			futs.push(send_unsigned_extrinsic(&self.client, extrinsic, false));
+		}
+
+		for msg in messages.iter().filter(|msg| !matches!(msg, Message::Consensus(_))) {
 			let extrinsic = subxt::dynamic::tx(
 				"Ismp",
 				"handle_unsigned",
 				vec![messages_to_value(vec![msg.clone()])],
 			);
-			// We don't compress consensus messages
 			// We only consider compression for hyperbridge
-			if is_consensus_message || !is_hyperbridge {
+			if !is_hyperbridge {
 				futs.push(send_unsigned_extrinsic(&self.client, extrinsic, false));
 				continue;
 			}

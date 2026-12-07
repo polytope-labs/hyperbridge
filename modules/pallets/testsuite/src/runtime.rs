@@ -616,7 +616,7 @@ impl ConsensusClient for MockConsensusClient {
 		&self,
 		_host: &dyn IsmpHost,
 		_cs_id: ismp::consensus::ConsensusStateId,
-		_trusted_consensus_state: Vec<u8>,
+		trusted_consensus_state: Vec<u8>,
 		proof: Vec<u8>,
 	) -> Result<(Vec<u8>, VerifiedCommitments), IsmpError> {
 		// Allows tests to exercise consensus updates that advance no state machine
@@ -624,6 +624,18 @@ impl ConsensusClient for MockConsensusClient {
 		// commitment map for proofs carrying this sentinel prefix.
 		if proof.starts_with(b"__no_state_update__") {
 			return Ok((vec![], Default::default()));
+		}
+		// Allows tests to exercise chained consensus updates: the rest of the proof is a
+		// SCALE-encoded `(required trusted state, next state)`, and the update only applies on
+		// top of the required state.
+		if let Some(chained_proof) = proof.strip_prefix(b"__chained__") {
+			let (required_state, next_state): (Vec<u8>, Vec<u8>) =
+				codec::Decode::decode(&mut &*chained_proof)
+					.map_err(|_| IsmpError::Custom("Malformed chained proof".into()))?;
+			if trusted_consensus_state != required_state {
+				return Err(IsmpError::Custom("Unexpected trusted consensus state".into()));
+			}
+			return Ok((next_state, Default::default()));
 		}
 		let verified_commitments: BTreeMap<StateMachineId, Vec<StateCommitmentHeight>> =
 			mock_state_commitments();

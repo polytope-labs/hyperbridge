@@ -63,11 +63,12 @@ fn replay_from(latest: u64, finalized: u64) -> u64 {
 	latest.max(finalized.saturating_sub(MAX_CURSOR_LAG))
 }
 
-/// Proofs at or below the checkpoint were relayed already. The exception is a rotation at the
-/// checkpoint height, because the pallet accepts rotations that don't advance the parachain
-/// height so they keep flowing while the parachain is stalled.
+/// Messaging proofs at or below the checkpoint were relayed already. Rotations are always relayed:
+/// the pallet accepts rotations that don't advance the parachain height while it is stalled, and
+/// one accepted just after a first start attests a height below the head the checkpoint starts
+/// at. A rotation a destination already has is skipped by [`rotation_landed`].
 fn needs_relaying(proof: &ProofAccepted, latest: u64) -> bool {
-	proof.height > latest || (proof.height == latest && proof.new_set_id.is_some())
+	proof.height > latest || proof.new_set_id.is_some()
 }
 
 fn dest_checkpoint(dest: StateMachine) -> String {
@@ -263,12 +264,20 @@ pub async fn run(
 		let is_mandatory = accepted.new_set_id.is_some();
 		let new_set_id = accepted.new_set_id;
 
+		// A rotation below the checkpoint is relayed on its own. Its proof can't carry messages
+		// above its height, and the checkpoint and cursors don't move back.
+		let rotation_only = new_height < latest;
 		let synth = StateMachineUpdated {
 			state_machine_id: hb_state_machine_id,
 			latest_height: new_height,
 		};
 
-		let events = match hyperbridge.query_ismp_events(latest, synth).await {
+		let events = if rotation_only {
+			Ok(Vec::new())
+		} else {
+			hyperbridge.query_ismp_events(latest, synth).await
+		};
+		let events = match events {
 			Ok(events) => events,
 			Err(err) => {
 				tracing::error!(
@@ -371,7 +380,7 @@ pub async fn run(
 			};
 			// A destination behind the others reads its own earlier range here, so it doesn't hold
 			// up their batches.
-			let backlog = (cursor < latest).then_some(StateMachineUpdated {
+			let backlog = (!rotation_only && cursor < latest).then_some(StateMachineUpdated {
 				state_machine_id: hb_state_machine_id,
 				latest_height: latest,
 			});
@@ -393,7 +402,9 @@ pub async fn run(
 		}
 		while let Some((dest_state_machine, dest_name, res)) = tasks.next().await {
 			let Err(err) = res else {
-				cursors.insert(dest_state_machine, new_height);
+				if !rotation_only {
+					cursors.insert(dest_state_machine, new_height);
+				}
 				continue;
 			};
 			tracing::error!(
@@ -411,11 +422,14 @@ pub async fn run(
 					to = new_height,
 					"keeping this destination's cursor so its events are read again with the next proof",
 				);
-			} else {
+			} else if !rotation_only {
 				cursors.insert(dest_state_machine, new_height);
 			}
 		}
 
+		if rotation_only {
+			continue;
+		}
 		latest = new_height;
 		if let Some(tx_payment) = claim_tx_payment.as_ref() {
 			crate::save_height(tx_payment, &source, OUTBOUND_CHECKPOINT_DEST, latest).await;
@@ -1322,7 +1336,7 @@ mod tests {
 		assert!(needs_relaying(&messaging(CHECKPOINT + 1), CHECKPOINT));
 		assert!(!needs_relaying(&messaging(CHECKPOINT), CHECKPOINT));
 		assert!(needs_relaying(&rotation(CHECKPOINT), CHECKPOINT));
-		assert!(!needs_relaying(&rotation(CHECKPOINT - 1), CHECKPOINT));
+		assert!(needs_relaying(&rotation(CHECKPOINT - 1), CHECKPOINT));
 	}
 
 	// ---- HYPERBR-2512: canonicalisation of archived BEEFY proofs ----

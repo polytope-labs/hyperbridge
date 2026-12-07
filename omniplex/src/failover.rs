@@ -250,6 +250,14 @@ pub mod tests {
 			block: &'static str,
 			nulls: Arc<AtomicUsize>,
 		},
+		/** A chain at block `head` with a block every `block_ms`: `eth_getBlockByNumber`
+		 * answers the block asked for, or the head for `latest`, timestamped at
+		 * `number × block_ms`. `reads` counts those requests. */
+		Chain {
+			head: u64,
+			block_ms: u64,
+			reads: Arc<AtomicUsize>,
+		},
 	}
 
 	/** An RPC on a local port, answering as its `reply` says at the time. */
@@ -383,6 +391,26 @@ pub mod tests {
 					_ => result(serde_json::json!("0x1")),
 				};
 				(200, answer)
+			},
+			Reply::Chain { head, block_ms, reads } => {
+				let result = match request["method"].as_str() {
+					Some("eth_getBlockByNumber") => {
+						reads.fetch_add(1, Ordering::SeqCst);
+						let number = match request["params"][0].as_str() {
+							Some("latest") | None => head,
+							Some(hex) =>
+								u64::from_str_radix(hex.trim_start_matches("0x"), 16).unwrap(),
+						};
+						let timestamp = number * block_ms / 1000;
+						serde_json::to_value(crate::head_poll::tests::block(number, timestamp))
+							.unwrap()
+					},
+					_ => serde_json::json!("0x1"),
+				};
+				(
+					200,
+					serde_json::json!({ "jsonrpc": "2.0", "id": request["id"], "result": result }),
+				)
 			},
 			Reply::Block { block, nulls } => {
 				let result = match request["method"].as_str() {

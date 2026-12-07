@@ -20,9 +20,14 @@ use rindexer::{
 	notifications::ChainStateNotification,
 	provider::{ChainProvider, JsonRpcCachedProvider, ProviderError},
 };
-use tokio::sync::broadcast::Sender;
+use tokio::sync::{broadcast::Sender, Mutex};
 
-use crate::{errors::is_answer, failover::Failover, metrics::RpcLabels};
+use crate::{
+	errors::is_answer,
+	failover::Failover,
+	head_poll::{self, HeadCache, HeadPoll},
+	metrics::RpcLabels,
+};
 
 /** Public RPCs cap the addresses in one `eth_getLogs` (publicnode allows 10), so larger address
  * sets are split into concurrent requests, as rindexer's own fetcher does. */
@@ -95,6 +100,8 @@ pub struct AllTopicsProvider {
 	labels: RpcLabels,
 	/** Whether the hint to configure the chain's `max_block_range` was logged. */
 	range_limit_hinted: std::sync::atomic::AtomicBool,
+	/** The head, read again once the chain's head-poll interval has passed. */
+	head: Mutex<HeadCache>,
 }
 
 impl AllTopicsProvider {
@@ -114,7 +121,14 @@ impl AllTopicsProvider {
 			tip_seen: AtomicU64::new(0),
 			labels: Default::default(),
 			range_limit_hinted: Default::default(),
+			head: Mutex::new(HeadCache::new(HeadPoll::Fixed(Duration::ZERO))),
 		}
+	}
+
+	/** Reads the head at most once per interval of `poll`. Without this, every call reads it. */
+	pub fn with_head_poll(mut self, poll: HeadPoll) -> Self {
+		self.head = Mutex::new(HeadCache::new(poll));
+		self
 	}
 
 	/** Counts each request in the RPC metrics under `labels`, by the position of the client's
@@ -367,9 +381,9 @@ impl AllTopicsProvider {
 	}
 
 	/**
-	 * Block `to`, for the tip check. rindexer has just read it as the head, and its client
-	 * keeps the head for 50 ms, so the head is usually it. When the head has moved on, or came
-	 * from a node behind it, the block is read by its number.
+	 * Block `to`, for the tip check. rindexer has just read it as the head, which is kept for
+	 * the chain's head-poll interval, so the head is usually it. When the head has moved on, or
+	 * came from a node behind it, the block is read by its number.
 	 *
 	 * Without the block there is no check, and a node behind the tip could answer the range
 	 * empty. So a short range waits for the block, as it waits out a failed `eth_getLogs`, and
@@ -394,6 +408,33 @@ impl AllTopicsProvider {
 			let delay = retry_delay(misses);
 			tracing::warn!(to, "no RPC has the tip block, reading it again in {delay:?}");
 			tokio::time::sleep(delay).await;
+		}
+	}
+
+	/**
+	 * The chain's average block time over the [`head_poll::SAMPLE_BLOCKS`] blocks up to `head`,
+	 * from their timestamps. `None` when the earlier block can't be read.
+	 */
+	async fn measure_block_time(&self, head: &AnyRpcBlock) -> Option<Duration> {
+		let number = head.header.number.saturating_sub(head_poll::SAMPLE_BLOCKS);
+		let sample = self
+			.first_answer("eth_getBlockByNumber", |client| async move {
+				Ok(client.get_inner_provider().get_block_by_number(number.into()).await?)
+			})
+			.await;
+		match sample {
+			Ok(Some(sample)) => head_poll::block_time(head, &sample),
+			Ok(None) => {
+				tracing::warn!(number, "no RPC has the block to measure the block time with");
+				None
+			},
+			Err(err) => {
+				tracing::warn!(
+					number,
+					"reading the block to measure the block time with failed: {err}"
+				);
+				None
+			},
 		}
 	}
 
@@ -513,12 +554,41 @@ impl ChainProvider for AllTopicsProvider {
 		self.clients[0].1.chain_state_notification()
 	}
 
+	/**
+	 * The head, read from an RPC once the chain's head-poll interval has passed since the last
+	 * read. Calls in between, rindexer's live loop every 200 ms and the tip check, get the head
+	 * last read, and send no request. Concurrent calls wait for the one read.
+	 */
 	async fn get_latest_block(&self) -> Result<Option<Arc<AnyRpcBlock>>, ProviderError> {
+		let mut head = self.head.lock().await;
+		if let Some(block) = head.fresh() {
+			return Ok(Some(block));
+		}
 		let block = self
 			.first_answer("eth_getBlockByNumber", |client| client.get_latest_block())
 			.await?;
 		if let Some(block) = &block {
 			self.tip_seen.fetch_max(block.header.number, Ordering::Relaxed);
+			if head.measure_due() {
+				let block_time = self.measure_block_time(block).await;
+				head.measured(block_time);
+				let chain = self.labels.chain();
+				let interval = head.interval();
+				match block_time {
+					Some(block_time) => tracing::info!(
+						chain,
+						?block_time,
+						?interval,
+						"reading the head once per interval"
+					),
+					None => tracing::warn!(
+						chain,
+						?interval,
+						"couldn't measure the block time, reading the head once per interval"
+					),
+				}
+			}
+			head.store(block.clone());
 		}
 		Ok(block)
 	}
@@ -873,6 +943,45 @@ mod tests {
 		let refused = (-32602, "blockHash filter not supported");
 		assert_eq!(tip_check(5, Some(refused), false).await, (0, 2));
 		assert_eq!(tip_check(5, Some((-32000, "unknown block")), false).await, (0, 2));
+	}
+
+	/**
+	 * With no interval configured, the head is read once per six measured blocks: the first
+	 * read also reads a block 100 back to measure the block time, and reads within the interval
+	 * send nothing.
+	 */
+	#[tokio::test]
+	async fn the_head_is_read_once_per_measured_interval() {
+		let reads = Arc::new(AtomicUsize::new(0));
+		let reply = Reply::Chain { head: 1_000, block_ms: 250, reads: reads.clone() };
+		let rpc = MockRpc::start(reply).await;
+		let provider = AllTopicsProvider::new(vec![client(&rpc.url).await], vec![], 0)
+			.with_head_poll(HeadPoll::Measured);
+		for _ in 0..5 {
+			let head = provider.get_latest_block().await.unwrap().unwrap();
+			assert_eq!(head.header.number, 1_000);
+		}
+		assert_eq!(reads.load(Ordering::SeqCst), 2, "the head and the block measured against");
+		assert_eq!(provider.head.lock().await.interval(), Duration::from_millis(1_500));
+		tokio::time::sleep(Duration::from_millis(1_600)).await;
+		provider.get_latest_block().await.unwrap();
+		assert_eq!(reads.load(Ordering::SeqCst), 3, "read again after the interval");
+	}
+
+	/** A configured interval is used as it is, with nothing measured. */
+	#[tokio::test]
+	async fn a_configured_interval_is_not_measured() {
+		let reads = Arc::new(AtomicUsize::new(0));
+		let reply = Reply::Chain { head: 1_000, block_ms: 250, reads: reads.clone() };
+		let rpc = MockRpc::start(reply).await;
+		let poll = HeadPoll::from_config(Some(60_000));
+		let provider =
+			AllTopicsProvider::new(vec![client(&rpc.url).await], vec![], 0).with_head_poll(poll);
+		for _ in 0..3 {
+			provider.get_latest_block().await.unwrap();
+		}
+		assert_eq!(reads.load(Ordering::SeqCst), 1);
+		assert_eq!(provider.head.lock().await.interval(), Duration::from_secs(60));
 	}
 
 	/** A node behind the tip answers without the block, so it's read again, up to twice. */

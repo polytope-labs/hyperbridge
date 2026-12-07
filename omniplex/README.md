@@ -39,6 +39,11 @@ How far a chain is indexed: `omniplex_last_synced_block`, the `_metadatas` node'
 `rindexer_internal.omniplex_chain__<chain>_all_events`. `indexer.cursors` follows the same block
 within 15 s.
 
+Each chain's head is read at most once per head-poll interval: `head_poll_interval_ms` in the
+chain's config, or else min(6 × the chain's block time, 2 s), measured from its block timestamps
+at start and every 10 minutes. Indexing trails the head by up to one interval on top of
+`reorg_safe_distance`.
+
 `INDEXER_LOG_FORMAT=json` writes one JSON object a line. Text lines are coloured only on a
 terminal without `NO_COLOR`. `RINDEXER_LOG`, else `RUST_LOG`, sets the levels.
 

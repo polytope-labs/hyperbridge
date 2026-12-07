@@ -71,6 +71,12 @@ pub struct ChainConfig {
 	/** Largest `eth_getLogs` span the RPC accepts. */
 	#[serde(default)]
 	pub max_block_range: Option<u64>,
+	/** How often the chain's head is read, in milliseconds. Unset, it is min(6 × the chain's
+	 * block time, 2 s), with the block time measured from the chain's block timestamps at
+	 * start and every 10 minutes after: see `head_poll`. Indexing trails the head by up to
+	 * this, on top of `reorg_safe_distance`. */
+	#[serde(default)]
+	pub head_poll_interval_ms: Option<u64>,
 	/** An OP-stack chain, whose receipts carry an `l1Fee` paid on top of gas. */
 	#[serde(default)]
 	pub op_stack: bool,

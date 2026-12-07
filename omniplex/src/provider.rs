@@ -20,9 +20,14 @@ use rindexer::{
 	notifications::ChainStateNotification,
 	provider::{ChainProvider, JsonRpcCachedProvider, ProviderError},
 };
-use tokio::sync::broadcast::Sender;
+use tokio::sync::{broadcast::Sender, Mutex};
 
-use crate::{errors::is_answer, failover::Failover, metrics::RpcLabels};
+use crate::{
+	errors::is_answer,
+	failover::Failover,
+	head_poll::{self, HeadCache, HeadPoll},
+	metrics::RpcLabels,
+};
 
 /** Public RPCs cap the addresses in one `eth_getLogs` (publicnode allows 10), so larger address
  * sets are split into concurrent requests, as rindexer's own fetcher does. */
@@ -36,6 +41,14 @@ const MAX_ADDRESSES_PER_REQUEST: usize = 10;
  */
 const TIP_RETRIES: u32 = 2;
 const TIP_RETRY_DELAY: Duration = Duration::from_millis(250);
+
+/**
+ * The blocks at the end of a window that reaches the tip which are checked one by one. With the
+ * head read once per interval, a live window covers the blocks since the last read, about six
+ * on a chain with sub-second blocks, and a wait for an RPC makes it longer. Windows up to this
+ * long are also treated as short.
+ */
+const LIVE_WINDOW_BLOCKS: u64 = 32;
 
 /**
  * How long one RPC gets to answer a call before the next is tried. rindexer's client retries a
@@ -95,6 +108,8 @@ pub struct AllTopicsProvider {
 	labels: RpcLabels,
 	/** Whether the hint to configure the chain's `max_block_range` was logged. */
 	range_limit_hinted: std::sync::atomic::AtomicBool,
+	/** The head, read again once the chain's head-poll interval has passed. */
+	head: Mutex<HeadCache>,
 }
 
 impl AllTopicsProvider {
@@ -114,7 +129,54 @@ impl AllTopicsProvider {
 			tip_seen: AtomicU64::new(0),
 			labels: Default::default(),
 			range_limit_hinted: Default::default(),
+			head: Mutex::new(HeadCache::new(HeadPoll::Fixed(Duration::ZERO))),
 		}
+	}
+
+	/** Reads the head at most once per interval of `poll`. Without this, every call reads it. */
+	pub fn with_head_poll(mut self, poll: HeadPoll) -> Self {
+		self.head = Mutex::new(HeadCache::new(poll));
+		self
+	}
+
+	/**
+	 * Measures the chain's block time now and then for a measured head-poll interval: at once,
+	 * every [`head_poll::REMEASURE_EVERY`] after, and [`head_poll::RETRY_MEASURE_AFTER`] after
+	 * a failure. It runs on a task of its own, so no head read waits on it.
+	 */
+	pub fn spawn_block_time_measurement(self: &Arc<Self>) {
+		let provider = self.clone();
+		tokio::spawn(async move {
+			loop {
+				let next = provider.measure().await;
+				tokio::time::sleep(next).await;
+			}
+		});
+	}
+
+	/** Measures the block time once, sets the interval from it, and says when to measure again. */
+	async fn measure(&self) -> Duration {
+		let block_time = match self.get_latest_block().await {
+			Ok(Some(head)) => self.measure_block_time(&head).await,
+			Ok(None) => None,
+			Err(err) => {
+				tracing::warn!("reading the head to measure the block time failed: {err}");
+				None
+			},
+		};
+		let mut head = self.head.lock().await;
+		let next = head.measured(block_time);
+		let (chain, interval) = (self.labels.chain(), head.interval());
+		match block_time {
+			Some(block_time) =>
+				tracing::info!(chain, ?block_time, ?interval, "reading the head once per interval"),
+			None => tracing::warn!(
+				chain,
+				?interval,
+				"couldn't measure the block time, reading the head once per interval"
+			),
+		}
+		next
 	}
 
 	/** Counts each request in the RPC metrics under `labels`, by the position of the client's
@@ -171,12 +233,28 @@ impl AllTopicsProvider {
 		F: Fn(&'a JsonRpcCachedProvider) -> Fut,
 		Fut: Future<Output = Result<T, ProviderError>>,
 	{
+		self.first_answer_calls(method, 1, call).await
+	}
+
+	/** [`Self::first_answer`] for a batch of `calls` calls, each counted as a request. */
+	async fn first_answer_calls<'a, T, F, Fut>(
+		&'a self,
+		method: &str,
+		calls: usize,
+		call: F,
+	) -> Result<T, ProviderError>
+	where
+		F: Fn(&'a JsonRpcCachedProvider) -> Fut,
+		Fut: Future<Output = Result<T, ProviderError>>,
+	{
 		let several = self.clients.len() > 1;
 		let mut failure: Option<ProviderError> = None;
 		let order: Vec<usize> = self.failover.order(self.clients.len()).collect();
 		for (attempt, &index) in order.iter().enumerate() {
 			let (position, client) = &self.clients[index];
-			self.labels.request(*position, method);
+			for _ in 0..calls.max(1) {
+				self.labels.request(*position, method);
+			}
 			let result = match several {
 				false => call(client).await,
 				true => tokio::time::timeout(self.attempt_timeout, call(client))
@@ -221,12 +299,12 @@ impl AllTopicsProvider {
 		from: u64,
 		to: u64,
 		short: bool,
-		tip: Option<&AnyRpcBlock>,
+		window: &[Arc<AnyRpcBlock>],
 	) -> Result<Vec<Log>, ProviderError> {
 		let mut ranges = vec![(from, to)];
 		let mut logs = vec![];
 		while let Some((from, to)) = ranges.pop() {
-			match self.request_logs(addresses, from, to, short, tip).await {
+			match self.request_logs(addresses, from, to, short, window).await {
 				Ok(found) => logs.extend(found),
 				Err(err) if short && from < to && limits_the_range(&err) => {
 					self.hint_range_limit(from, to, &err);
@@ -251,6 +329,12 @@ impl AllTopicsProvider {
 	 * 1 s, doubling up to 16 s, except a range limit that halving can still meet. An RPC that
 	 * hasn't reached the range's last block is waited for the same way on any range: handed
 	 * back, rindexer would shrink a range that was never too long.
+	 *
+	 * Each block of `window` in the range whose bloom says it can have our logs, and that the
+	 * answer has none in, is suspect: a node behind it answered. Asked by their hashes, the
+	 * suspect blocks settle it. Without logs there, the blooms matched other logs and the
+	 * answer stands. With logs, the range is asked again, as another answer can come from a
+	 * node that has them, and after [`TIP_RETRIES`] the hashes' answers supply them.
 	 */
 	async fn request_logs(
 		&self,
@@ -258,14 +342,18 @@ impl AllTopicsProvider {
 		from: u64,
 		to: u64,
 		short: bool,
-		tip: Option<&AnyRpcBlock>,
+		window: &[Arc<AnyRpcBlock>],
 	) -> Result<Vec<Log>, ProviderError> {
 		let request = Filter::new()
 			.address(addresses.to_vec())
 			.event_signature(self.topics.clone())
 			.from_block(from)
 			.to_block(to);
-		let tip = tip.filter(|tip| tip.header.number == to);
+		let checked: Vec<&AnyRpcBlock> = window
+			.iter()
+			.map(|block| &**block)
+			.filter(|block| (from..=to).contains(&block.header.number))
+			.collect();
 		let (mut errors, mut tip_checks, mut behind) = (0u32, 0u32, 0u32);
 		loop {
 			let answer = self
@@ -275,42 +363,64 @@ impl AllTopicsProvider {
 				})
 				.await;
 			match answer {
-				Ok(logs) => {
-					let Some(tip) = tip.filter(|tip| {
-						let (bloom, number) = (&tip.header.logs_bloom, tip.header.number);
-						lacks_tip_logs(bloom, number, addresses, &self.topics, &logs)
-					}) else {
+				Ok(mut logs) => {
+					let suspects: Vec<&AnyRpcBlock> = checked
+						.iter()
+						.copied()
+						.filter(|block| {
+							let (bloom, number) = (&block.header.logs_bloom, block.header.number);
+							lacks_block_logs(bloom, number, addresses, &self.topics, &logs)
+						})
+						.collect();
+					if suspects.is_empty() {
 						return Ok(logs);
-					};
-					tip_checks += 1;
-					let retry = tip_checks <= TIP_RETRIES;
-					match self.tip_logs(addresses, tip).await {
-						// The bloom matched other logs, so the tip has none of ours.
-						Ok(Some(tip_logs)) if tip_logs.is_empty() => return Ok(logs),
-						// A node behind the tip answered the range. Another answer can come from
-						// a node with the tip, and so with the whole range.
-						Ok(Some(_)) if retry =>
-							tracing::warn!(to, "eth_getLogs missed the tip's logs; asking again"),
-						// The range kept missing the tip's logs, so the hash's answer supplies
-						// them, unless the tip has been replaced since it was read.
-						Ok(Some(tip_logs)) => {
-							let replaced = self
-								.block_at(to)
-								.await
-								.is_some_and(|block| block.header.hash != tip.header.hash);
-							if replaced {
-								return Ok(logs);
-							}
-							return Ok(logs.into_iter().chain(tip_logs).collect());
-						},
-						Err(err) if retry =>
-							tracing::warn!(to, "the tip's logs by hash failed; asking again: {err}"),
-						Ok(None) if retry => {},
-						// Nothing settled the tip, so the answer stands, as rindexer took it.
-						Ok(None) | Err(_) => return Ok(logs),
 					}
-					self.retry_current("eth_getLogs");
-					tokio::time::sleep(TIP_RETRY_DELAY * tip_checks).await;
+					tip_checks += 1;
+					let by_hash = futures::future::join_all(
+						suspects.iter().map(|block| self.tip_logs(addresses, block)),
+					)
+					.await;
+					// The blooms matched other logs, so the blocks have none of ours.
+					let none_of_ours = |answer: &Result<Option<Vec<Log>>, ProviderError>| matches!(answer, Ok(Some(found)) if found.is_empty());
+					if by_hash.iter().all(none_of_ours) {
+						return Ok(logs);
+					}
+					if tip_checks <= TIP_RETRIES {
+						// A node behind the tip answered the range. Another answer can come from
+						// a node with the blocks, and so with the whole range.
+						match by_hash.iter().find_map(|answer| answer.as_ref().err()) {
+							Some(err) => tracing::warn!(
+								to,
+								"a block's logs by hash failed; asking again: {err}"
+							),
+							None if by_hash.iter().any(|answer| matches!(answer, Ok(Some(_)))) =>
+								tracing::warn!(
+									to,
+									"eth_getLogs missed logs in the window; asking again"
+								),
+							None => {},
+						}
+						self.retry_current("eth_getLogs");
+						tokio::time::sleep(TIP_RETRY_DELAY * tip_checks).await;
+						continue;
+					}
+					// The range kept missing them, so the hashes' answers supply the logs of each
+					// block not replaced since it was read. Nothing else settled, so the rest of
+					// the answer stands, as rindexer took it.
+					for (block, answer) in suspects.iter().zip(by_hash) {
+						let Ok(Some(found)) = answer else { continue };
+						if found.is_empty() {
+							continue;
+						}
+						let replaced = self
+							.block_at(block.header.number)
+							.await
+							.is_some_and(|now| now.header.hash != block.header.hash);
+						if !replaced {
+							logs.extend(found);
+						}
+					}
+					return Ok(logs);
 				},
 				Err(err) if is_behind_range(&err) => {
 					self.retry_all("eth_getLogs");
@@ -340,19 +450,19 @@ impl AllTopicsProvider {
 	}
 
 	/**
-	 * The tip block's logs, asked by its hash. A node without the block fails such a request
+	 * A block's logs, asked by its hash. A node without the block fails such a request
 	 * (EIP-234) instead of answering empty, so an answer is definitive. `None` when the RPC
 	 * takes no hash filter, as substrate-eth-rpc, which refuses a range past its head instead.
 	 */
 	async fn tip_logs(
 		&self,
 		addresses: &[Address],
-		tip: &AnyRpcBlock,
+		block: &AnyRpcBlock,
 	) -> Result<Option<Vec<Log>>, ProviderError> {
 		let request = Filter::new()
 			.address(addresses.to_vec())
 			.event_signature(self.topics.clone())
-			.at_block_hash(tip.header.hash);
+			.at_block_hash(block.header.hash);
 		let answer = self
 			.first_answer("eth_getLogs", |client| {
 				let request = &request;
@@ -367,13 +477,13 @@ impl AllTopicsProvider {
 	}
 
 	/**
-	 * Block `to`, for the tip check. rindexer has just read it as the head, and its client
-	 * keeps the head for 50 ms, so the head is usually it. When the head has moved on, or came
-	 * from a node behind it, the block is read by its number.
+	 * Block `to`, for the tip check. rindexer has just read it as the head, which is kept for
+	 * the chain's head-poll interval, so the head is usually it. When the head has moved on, or
+	 * came from a node behind it, the block is read by its number.
 	 *
 	 * Without the block there is no check, and a node behind the tip could answer the range
-	 * empty. So a short range waits for the block, as it waits out a failed `eth_getLogs`, and
-	 * a longer one fails.
+	 * empty. So a short range, live windows included, waits for the block, as it waits out a
+	 * failed `eth_getLogs`, and a longer one fails.
 	 */
 	async fn tip_block(&self, to: u64, short: bool) -> Result<Arc<AnyRpcBlock>, ProviderError> {
 		if let Ok(Some(head)) = self.get_latest_block().await {
@@ -394,6 +504,92 @@ impl AllTopicsProvider {
 			let delay = retry_delay(misses);
 			tracing::warn!(to, "no RPC has the tip block, reading it again in {delay:?}");
 			tokio::time::sleep(delay).await;
+		}
+	}
+
+	/**
+	 * Blocks `from` to `to`, for the check of a window's last blocks. They are read in one
+	 * batch, and a node behind them answers without some, so the batch is asked again up to
+	 * [`TIP_RETRIES`] times, 250 ms longer each wait. Blocks still missing, or every block when
+	 * the RPC fails the batch, as one that takes no batches does, are then read one by one. A
+	 * block no RPC has goes unchecked, as every block before the tip was before live windows
+	 * were checked block by block, so the live loop never waits on it for long.
+	 */
+	async fn window_blocks(&self, from: u64, to: u64) -> Vec<Arc<AnyRpcBlock>> {
+		let mut blocks = std::collections::BTreeMap::<u64, Arc<AnyRpcBlock>>::new();
+		let missing = |blocks: &std::collections::BTreeMap<u64, Arc<AnyRpcBlock>>| {
+			(from..=to).filter(|number| !blocks.contains_key(number)).collect::<Vec<_>>()
+		};
+		for attempt in 1..=TIP_RETRIES + 1 {
+			let numbers: Vec<U64> = missing(&blocks).into_iter().map(U64::from).collect();
+			let answer = self
+				.first_answer_calls("eth_getBlockByNumber", numbers.len(), |client| {
+					client.get_block_by_number_batch(&numbers, false)
+				})
+				.await;
+			match answer {
+				Ok(found) => blocks.extend(
+					found
+						.into_iter()
+						.filter(|block| (from..=to).contains(&block.header.number))
+						.map(|block| (block.header.number, Arc::new(block))),
+				),
+				Err(err) => {
+					tracing::warn!(
+						from,
+						to,
+						"reading the window's blocks in a batch failed: {err}"
+					);
+					break;
+				},
+			}
+			if missing(&blocks).is_empty() {
+				return blocks.into_values().collect();
+			}
+			if attempt <= TIP_RETRIES {
+				self.retry_all("eth_getBlockByNumber");
+				tokio::time::sleep(TIP_RETRY_DELAY * attempt).await;
+			}
+		}
+		let missing = missing(&blocks);
+		let read = futures::future::join_all(missing.iter().map(|number| self.block_at(*number)));
+		blocks.extend(read.await.into_iter().flatten().map(|block| (block.header.number, block)));
+		let unchecked = (to - from + 1) as usize - blocks.len();
+		if unchecked > 0 {
+			tracing::warn!(
+				from,
+				to,
+				unchecked,
+				"no RPC has some of the window's blocks, so their logs go unchecked"
+			);
+		}
+		blocks.into_values().collect()
+	}
+
+	/**
+	 * The chain's average block time over the [`head_poll::SAMPLE_BLOCKS`] blocks up to `head`,
+	 * from their timestamps. `None` when the earlier block can't be read.
+	 */
+	async fn measure_block_time(&self, head: &AnyRpcBlock) -> Option<Duration> {
+		let number = head.header.number.saturating_sub(head_poll::SAMPLE_BLOCKS);
+		let sample = self
+			.first_answer("eth_getBlockByNumber", |client| async move {
+				Ok(client.get_inner_provider().get_block_by_number(number.into()).await?)
+			})
+			.await;
+		match sample {
+			Ok(Some(sample)) => head_poll::block_time(head, &sample),
+			Ok(None) => {
+				tracing::warn!(number, "no RPC has the block to measure the block time with");
+				None
+			},
+			Err(err) => {
+				tracing::warn!(
+					number,
+					"reading the block to measure the block time with failed: {err}"
+				);
+				None
+			},
 		}
 	}
 
@@ -447,8 +643,10 @@ fn refuses_hash_filters(err: &ProviderError) -> bool {
  * fetches below that cap less the reorg-safe distance, so after an error on a range about as
  * short as twice that distance it never fetches again. With no distance, a one-block range's
  * cap passes the head, and an empty answer then skips the blocks up to it. This covers every
- * distance under 76; the configs use at most 24. Live ranges are this short. History ranges
- * are longer, and their errors go back to rindexer, which shrinks the range.
+ * distance under 76; the configs use at most 24. Live windows can be longer, since the head is
+ * read once per interval, and `get_logs` treats every one up to [`LIVE_WINDOW_BLOCKS`] as short
+ * too. History ranges are longer, and their errors go back to rindexer, which shrinks the
+ * range.
  */
 fn is_short(from: u64, to: u64, reorg_safe_distance: u64) -> bool {
 	to.saturating_sub(from) < 2 * (reorg_safe_distance + 2)
@@ -482,13 +680,13 @@ fn error_text(err: &ProviderError) -> String {
 }
 
 /**
- * Whether `logs` has none in the tip block although its bloom says `addresses` can have logs
+ * Whether `logs` has none in block `number` although its bloom says `addresses` can have logs
  * with `topics` there. A bloom has no false negatives, so the likely reason is an RPC that
  * hasn't caught up, such as one backend of a load balancer.
  */
-fn lacks_tip_logs(
+fn lacks_block_logs(
 	bloom: &Bloom,
-	tip: u64,
+	number: u64,
 	addresses: &[Address],
 	topics: &[B256],
 	logs: &[Log],
@@ -496,7 +694,7 @@ fn lacks_tip_logs(
 	let has = |bytes: &[u8]| bloom.contains_input(BloomInput::Raw(bytes));
 	let may_have_logs = addresses.iter().any(|address| has(address.as_slice())) &&
 		topics.iter().any(|topic| has(topic.as_slice()));
-	may_have_logs && !logs.iter().any(|log| log.block_number == Some(tip))
+	may_have_logs && !logs.iter().any(|log| log.block_number == Some(number))
 }
 
 #[async_trait]
@@ -513,12 +711,25 @@ impl ChainProvider for AllTopicsProvider {
 		self.clients[0].1.chain_state_notification()
 	}
 
+	/**
+	 * The head, read from an RPC once the chain's head-poll interval has passed since the last
+	 * read. Calls in between, rindexer's live loop every 200 ms and the tip check, get the head
+	 * last read, and send no request. Concurrent calls wait for the one read. A head below the
+	 * highest read, from a node behind it, is read again on the next call (see
+	 * [`HeadCache::store`]). A measured interval is set by
+	 * [`Self::spawn_block_time_measurement`].
+	 */
 	async fn get_latest_block(&self) -> Result<Option<Arc<AnyRpcBlock>>, ProviderError> {
+		let mut head = self.head.lock().await;
+		if let Some(block) = head.fresh() {
+			return Ok(Some(block));
+		}
 		let block = self
 			.first_answer("eth_getBlockByNumber", |client| client.get_latest_block())
 			.await?;
 		if let Some(block) = &block {
 			self.tip_seen.fetch_max(block.header.number, Ordering::Relaxed);
+			head.store(block.clone());
 		}
 		Ok(block)
 	}
@@ -538,14 +749,24 @@ impl ChainProvider for AllTopicsProvider {
 		};
 		addresses.sort();
 		let (from, to) = (filter.from_block().to::<u64>(), filter.to_block().to::<u64>());
-		let short = is_short(from, to, self.reorg_safe_distance);
-		// A window that reaches the tip, which an RPC behind it answers empty, at any length.
-		// History windows end below the tip seen, and skip the lookup.
+		// A window that reaches the tip, which an RPC behind it answers without its last blocks,
+		// at any length. History windows end below the tip seen, and skip the lookup. The last
+		// `LIVE_WINDOW_BLOCKS` blocks of a window that reaches the tip are checked one by one, and
+		// a live window's errors are retried here, as a short range's.
 		let reaches_tip = to >= self.tip_seen.load(Ordering::Relaxed);
-		let tip = if reaches_tip { Some(self.tip_block(to, short).await?) } else { None };
+		let live = reaches_tip && to - from < LIVE_WINDOW_BLOCKS;
+		let short = live || is_short(from, to, self.reorg_safe_distance);
+		let mut window = vec![];
+		if reaches_tip {
+			let first = from.max((to + 1).saturating_sub(LIVE_WINDOW_BLOCKS));
+			if first < to {
+				window = self.window_blocks(first, to - 1).await;
+			}
+			window.push(self.tip_block(to, short).await?);
+		}
 		let requests = addresses
 			.chunks(MAX_ADDRESSES_PER_REQUEST)
-			.map(|chunk| self.range_logs(chunk, from, to, short, tip.as_deref()));
+			.map(|chunk| self.range_logs(chunk, from, to, short, &window));
 		let mut logs: Vec<Log> = futures::future::try_join_all(requests).await?.concat();
 		logs.sort_by_key(|log| (log.block_number, log.log_index));
 		Ok(logs)
@@ -556,7 +777,7 @@ impl ChainProvider for AllTopicsProvider {
 		block_numbers: &[U64],
 		include_txs: bool,
 	) -> Result<Vec<AnyRpcBlock>, ProviderError> {
-		self.first_answer("eth_getBlockByNumber", |client| {
+		self.first_answer_calls("eth_getBlockByNumber", block_numbers.len(), |client| {
 			client.get_block_by_number_batch(block_numbers, include_txs)
 		})
 		.await
@@ -568,7 +789,7 @@ impl ChainProvider for AllTopicsProvider {
 		include_txs: bool,
 		rpc_batch_size: Option<usize>,
 	) -> Result<Vec<AnyRpcBlock>, ProviderError> {
-		self.first_answer("eth_getBlockByNumber", |client| {
+		self.first_answer_calls("eth_getBlockByNumber", block_numbers.len(), |client| {
 			client.get_block_by_number_batch_with_size(block_numbers, include_txs, rpc_batch_size)
 		})
 		.await
@@ -578,7 +799,7 @@ impl ChainProvider for AllTopicsProvider {
 		&self,
 		hashes: &[TxHash],
 	) -> Result<Vec<AnyTransactionReceipt>, ProviderError> {
-		self.first_answer("eth_getTransactionReceipt", |client| {
+		self.first_answer_calls("eth_getTransactionReceipt", hashes.len(), |client| {
 			client.get_tx_receipts_batch(hashes)
 		})
 		.await
@@ -738,13 +959,13 @@ mod tests {
 		assert!(is_short(100, 109, 4));
 		let logs = tokio::time::timeout(
 			Duration::from_secs(10),
-			provider.range_logs(&address, 100, 109, true, None),
+			provider.range_logs(&address, 100, 109, true, &[]),
 		)
 		.await
 		.expect("halving meets the limit");
 		assert!(logs.unwrap().is_empty());
 		// A history range goes back to rindexer, which shrinks it itself.
-		assert!(provider.range_logs(&address, 0, 5_000, false, None).await.is_err());
+		assert!(provider.range_logs(&address, 0, 5_000, false, &[]).await.is_err());
 	}
 
 	/**
@@ -762,7 +983,7 @@ mod tests {
 			rpc.set(Reply::Error(code, message));
 			let address = [Address::repeat_byte(0x11)];
 			assert!(!is_short(0, 5_000, 0));
-			let fetch = provider.range_logs(&address, 0, 5_000, false, None);
+			let fetch = provider.range_logs(&address, 0, 5_000, false, &[]);
 			let catch_up = async {
 				tokio::time::sleep(Duration::from_millis(1_500)).await;
 				rpc.set(Reply::Body(r#"{"result":[]}"#));
@@ -837,7 +1058,7 @@ mod tests {
 		let provider = AllTopicsProvider::new(vec![client(&rpc.url).await], vec![topic], 0);
 		let logs = tokio::time::timeout(
 			Duration::from_secs(20),
-			provider.range_logs(&[address], 9, 10, true, Some(&tip)),
+			provider.range_logs(&[address], 9, 10, true, &[Arc::new(tip.clone())]),
 		)
 		.await
 		.expect("the tip check ends")
@@ -875,6 +1096,46 @@ mod tests {
 		assert_eq!(tip_check(5, Some((-32000, "unknown block")), false).await, (0, 2));
 	}
 
+	/**
+	 * With no interval configured, the head is read once per six measured blocks. The
+	 * measurement reads a block 100 back, and reads within the interval send nothing.
+	 */
+	#[tokio::test]
+	async fn the_head_is_read_once_per_measured_interval() {
+		let reads = Arc::new(AtomicUsize::new(0));
+		let reply = Reply::Chain { head: 1_000, block_ms: 250, reads: reads.clone() };
+		let rpc = MockRpc::start(reply).await;
+		let provider = AllTopicsProvider::new(vec![client(&rpc.url).await], vec![], 0)
+			.with_head_poll(HeadPoll::Measured);
+		assert_eq!(provider.measure().await, head_poll::REMEASURE_EVERY);
+		assert_eq!(reads.load(Ordering::SeqCst), 2, "the head and the block measured against");
+		assert_eq!(provider.head.lock().await.interval(), Duration::from_millis(1_500));
+		for _ in 0..5 {
+			let head = provider.get_latest_block().await.unwrap().unwrap();
+			assert_eq!(head.header.number, 1_000);
+		}
+		assert_eq!(reads.load(Ordering::SeqCst), 2, "reads within the interval send nothing");
+		tokio::time::sleep(Duration::from_millis(1_600)).await;
+		provider.get_latest_block().await.unwrap();
+		assert_eq!(reads.load(Ordering::SeqCst), 3, "read again after the interval");
+	}
+
+	/** A configured interval is used as it is, with nothing measured. */
+	#[tokio::test]
+	async fn a_configured_interval_is_not_measured() {
+		let reads = Arc::new(AtomicUsize::new(0));
+		let reply = Reply::Chain { head: 1_000, block_ms: 250, reads: reads.clone() };
+		let rpc = MockRpc::start(reply).await;
+		let poll = HeadPoll::from_config(Some(60_000));
+		let provider =
+			AllTopicsProvider::new(vec![client(&rpc.url).await], vec![], 0).with_head_poll(poll);
+		for _ in 0..3 {
+			provider.get_latest_block().await.unwrap();
+		}
+		assert_eq!(reads.load(Ordering::SeqCst), 1);
+		assert_eq!(provider.head.lock().await.interval(), Duration::from_secs(60));
+	}
+
 	/** A node behind the tip answers without the block, so it's read again, up to twice. */
 	#[tokio::test]
 	async fn the_tip_block_is_read_again_until_a_node_has_it() {
@@ -888,26 +1149,73 @@ mod tests {
 		}
 	}
 
-	/** With no node having the tip block, a long range fails and a short one waits for it. */
+	/**
+	 * With no node having the tip block, a window that reaches the tip fails when it is long,
+	 * and waits for the block when it is short, as a live window is.
+	 */
 	#[tokio::test]
 	async fn a_range_is_not_fetched_without_its_tip_block() {
 		let (address, topic) = (Address::repeat_byte(0x11), B256::repeat_byte(0x22));
-		let block = leak_json(&tip_block(10, address, topic));
-		let details =
-			AddressDetails { address: ValueOrArray::Value(address), indexed_filters: None };
-		let range_from = |from: u64| {
-			let (from, to) = (U64::from(from), U64::from(10));
-			RindexerEventFilter::new_address_filter(&topic, "Event", &details, from, to).unwrap()
-		};
+		let block = leak_json(&tip_block(100, address, topic));
 		// Each call reads the head once, then the block three times.
 		let rpc = MockRpc::start(Reply::Block { block, nulls: Arc::new(8.into()) }).await;
 		let provider = AllTopicsProvider::new(vec![client(&rpc.url).await], vec![topic], 0);
-		let err = provider.get_logs(&range_from(1)).await.unwrap_err();
-		assert!(err.to_string().ends_with("no RPC has the tip block 10"), "{err}");
-		let logs = tokio::time::timeout(Duration::from_secs(20), provider.get_logs(&range_from(9)))
+		let err = provider.tip_block(100, false).await.unwrap_err();
+		assert!(err.to_string().ends_with("no RPC has the tip block 100"), "{err}");
+		let tip = tokio::time::timeout(Duration::from_secs(20), provider.tip_block(100, true))
 			.await
 			.expect("the node catches up");
-		assert!(logs.unwrap().is_empty());
+		assert_eq!(tip.unwrap().header.number, 100);
+	}
+
+	/**
+	 * The logs of block 1,004 in a window ending at 1,005, the tip, whose bloom doesn't have
+	 * them. A node behind the window's end answers the range without them once.
+	 */
+	async fn window_check(from: u64, batches: bool) -> (Vec<Option<u64>>, usize) {
+		let (address, topic) = (Address::repeat_byte(0x11), B256::repeat_byte(0x22));
+		let with_logs = block_with_hash(1_004, B256::repeat_byte(0x44), address, topic);
+		let log = tip_log(&with_logs, address, topic);
+		let blocks: std::collections::BTreeMap<u64, &'static str> = (from..=1_005)
+			.map(|number| match number {
+				1_004 => (number, leak_json(&with_logs)),
+				_ => (number, leak_json(&crate::head_poll::tests::block(number, 0))),
+			})
+			.collect();
+		let misses = Arc::new(AtomicUsize::new(1));
+		let reply =
+			Reply::Window { blocks: Arc::new(blocks), log, misses: misses.clone(), batches };
+		let rpc = MockRpc::start(reply).await;
+		let provider = AllTopicsProvider::new(vec![client(&rpc.url).await], vec![topic], 0);
+		assert_eq!(provider.get_latest_block().await.unwrap().unwrap().header.number, 1_005);
+		let details =
+			AddressDetails { address: ValueOrArray::Value(address), indexed_filters: None };
+		let range = (U64::from(from), U64::from(1_005));
+		let window =
+			RindexerEventFilter::new_address_filter(&topic, "Event", &details, range.0, range.1)
+				.unwrap();
+		let logs = tokio::time::timeout(Duration::from_secs(20), provider.get_logs(&window))
+			.await
+			.expect("the window check ends")
+			.unwrap();
+		(logs.iter().map(|log| log.block_number).collect(), misses.load(Ordering::SeqCst))
+	}
+
+	/**
+	 * A window covers every block since the last head read. Its last blocks are checked one by
+	 * one, so the range is asked again and the logs are found, in a window of a few blocks and
+	 * in one longer than [`LIVE_WINDOW_BLOCKS`], as after a wait for an RPC.
+	 */
+	#[tokio::test]
+	async fn a_window_at_the_tip_is_checked_block_by_block() {
+		assert_eq!(window_check(1_000, true).await, (vec![Some(1_004)], 0));
+		assert_eq!(window_check(940, true).await, (vec![Some(1_004)], 0));
+	}
+
+	/** An RPC that takes no batches gets the window's blocks read one by one. */
+	#[tokio::test]
+	async fn the_window_is_read_block_by_block_without_batches() {
+		assert_eq!(window_check(1_000, false).await, (vec![Some(1_004)], 0));
 	}
 
 	#[test]
@@ -936,11 +1244,11 @@ mod tests {
 		bloom.accrue(BloomInput::Raw(topic.as_slice()));
 		let at = |block: u64| Log { block_number: Some(block), ..Default::default() };
 
-		assert!(lacks_tip_logs(&bloom, 10, &[host], &[topic], &[]));
-		assert!(lacks_tip_logs(&bloom, 10, &[host], &[topic], &[at(9)]));
-		assert!(!lacks_tip_logs(&bloom, 10, &[host], &[topic], &[at(10)]));
+		assert!(lacks_block_logs(&bloom, 10, &[host], &[topic], &[]));
+		assert!(lacks_block_logs(&bloom, 10, &[host], &[topic], &[at(9)]));
+		assert!(!lacks_block_logs(&bloom, 10, &[host], &[topic], &[at(10)]));
 		// The bloom rules the block out for this request's addresses or topics.
-		assert!(!lacks_tip_logs(&bloom, 10, &[other], &[topic], &[]));
-		assert!(!lacks_tip_logs(&bloom, 10, &[host], &[B256::repeat_byte(0x44)], &[]));
+		assert!(!lacks_block_logs(&bloom, 10, &[other], &[topic], &[]));
+		assert!(!lacks_block_logs(&bloom, 10, &[host], &[B256::repeat_byte(0x44)], &[]));
 	}
 }

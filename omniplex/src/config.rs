@@ -71,6 +71,12 @@ pub struct ChainConfig {
 	/** Largest `eth_getLogs` span the RPC accepts. */
 	#[serde(default)]
 	pub max_block_range: Option<u64>,
+	/** How often the chain's head is read, in milliseconds, above 0. Unset, it is min(6 × the
+	 * chain's block time, 2 s), with the block time measured from the chain's block
+	 * timestamps at start and every 10 minutes after: see `head_poll`. Indexing trails the
+	 * head by up to this, on top of `reorg_safe_distance`. */
+	#[serde(default)]
+	pub head_poll_interval_ms: Option<u64>,
 	/** An OP-stack chain, whose receipts carry an `l1Fee` paid on top of gas. */
 	#[serde(default)]
 	pub op_stack: bool,
@@ -128,6 +134,11 @@ impl Config {
 			}
 			if chain.handlers == ChainHandlers::Governance && chain.kind == ChainKind::Evm {
 				bail!("chain {name}: governance handlers run on Substrate chains only");
+			}
+			// rindexer reads `0` as no client cache at all, and the head would be read on every
+			// pass of the live loop.
+			if chain.head_poll_interval_ms == Some(0) {
+				bail!("chain {name}: head_poll_interval_ms must be above 0");
 			}
 			if config.explorer && chain.handlers != ChainHandlers::Indexer {
 				bail!("chain {name}: an explorer config runs the explorer's handlers only");
@@ -219,6 +230,21 @@ mod tests {
 			format!("{err:#}"),
 			"chain polkadex-testnet: POLKADEX_TESTNET_SUBSTRATE is not set"
 		);
+	}
+
+	#[test]
+	fn a_zero_head_poll_interval_is_refused() {
+		let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+		let text = std::fs::read_to_string(root.join("config/testnet.toml")).unwrap();
+		let text =
+			text.replacen("[chains.sepolia]\n", "[chains.sepolia]\nhead_poll_interval_ms = 0\n", 1);
+		assert!(text.contains("head_poll_interval_ms = 0"));
+		let path =
+			std::env::temp_dir().join(format!("omniplex-zero-poll-{}.toml", std::process::id()));
+		std::fs::write(&path, text).unwrap();
+		let err = Config::load(&path).unwrap_err();
+		let _ = std::fs::remove_file(&path);
+		assert_eq!(err.to_string(), "chain sepolia: head_poll_interval_ms must be above 0");
 	}
 
 	#[test]

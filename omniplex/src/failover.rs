@@ -250,6 +250,25 @@ pub mod tests {
 			block: &'static str,
 			nulls: Arc<AtomicUsize>,
 		},
+		/** A chain at block `head` with a block every `block_ms`: `eth_getBlockByNumber`
+		 * answers the block asked for, or the head for `latest`, timestamped at
+		 * `number × block_ms`. `reads` counts those requests. */
+		Chain {
+			head: u64,
+			block_ms: u64,
+			reads: Arc<AtomicUsize>,
+		},
+		/** For `eth_getBlockByNumber`, the block of that number from `blocks`, or the highest
+		 * for `latest`, as JSON. For `eth_getLogs` by block hash, `log`. By range, no
+		 * logs while `misses` lasts, as from a node behind the window's end, then
+		 * `log`. Without `batches`, a batch request gets an error, as from an RPC that takes
+		 * none. */
+		Window {
+			blocks: Arc<std::collections::BTreeMap<u64, &'static str>>,
+			log: &'static str,
+			misses: Arc<AtomicUsize>,
+			batches: bool,
+		},
 	}
 
 	/** An RPC on a local port, answering as its `reply` says at the time. */
@@ -305,7 +324,35 @@ pub mod tests {
 			}
 		};
 		let request: serde_json::Value = serde_json::from_str(&body).unwrap();
-		let (status, answer) = match reply {
+		// A batch gets each call's answer, in one response.
+		let (status, answer) = match &request {
+			serde_json::Value::Array(_)
+				if matches!(reply, Reply::Window { batches: false, .. }) =>
+				(
+					200,
+					serde_json::json!({
+						"jsonrpc": "2.0",
+						"id": null,
+						"error": { "code": -32600, "message": "batch requests are not supported" },
+					}),
+				),
+			serde_json::Value::Array(calls) => {
+				let answers = calls.iter().map(|call| respond(call, reply.clone()).1).collect();
+				(200, serde_json::Value::Array(answers))
+			},
+			call => respond(call, reply),
+		};
+		let answer = answer.to_string();
+		let response = format!(
+			"HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}",
+			answer.len()
+		);
+		let _ = socket.write_all(response.as_bytes()).await;
+	}
+
+	/** One call's answer, with the HTTP status it is sent with. */
+	fn respond(request: &serde_json::Value, reply: Reply) -> (u16, serde_json::Value) {
+		match reply {
 			Reply::Result(result) => (
 				200,
 				serde_json::json!({ "jsonrpc": "2.0", "id": request["id"], "result": result }),
@@ -384,6 +431,26 @@ pub mod tests {
 				};
 				(200, answer)
 			},
+			Reply::Chain { head, block_ms, reads } => {
+				let result = match request["method"].as_str() {
+					Some("eth_getBlockByNumber") => {
+						reads.fetch_add(1, Ordering::SeqCst);
+						let number = match request["params"][0].as_str() {
+							Some("latest") | None => head,
+							Some(hex) =>
+								u64::from_str_radix(hex.trim_start_matches("0x"), 16).unwrap(),
+						};
+						let timestamp = number * block_ms / 1000;
+						serde_json::to_value(crate::head_poll::tests::block(number, timestamp))
+							.unwrap()
+					},
+					_ => serde_json::json!("0x1"),
+				};
+				(
+					200,
+					serde_json::json!({ "jsonrpc": "2.0", "id": request["id"], "result": result }),
+				)
+			},
 			Reply::Block { block, nulls } => {
 				let result = match request["method"].as_str() {
 					Some("eth_getBlockByNumber") => {
@@ -402,13 +469,38 @@ pub mod tests {
 					serde_json::json!({ "jsonrpc": "2.0", "id": request["id"], "result": result }),
 				)
 			},
-		};
-		let answer = answer.to_string();
-		let response = format!(
-			"HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}",
-			answer.len()
-		);
-		let _ = socket.write_all(response.as_bytes()).await;
+			Reply::Window { blocks, log, misses, .. } => {
+				let result = |result| serde_json::json!({ "jsonrpc": "2.0", "id": request["id"], "result": result });
+				let answer = match request["method"].as_str() {
+					Some("eth_getBlockByNumber") => {
+						let number = match request["params"][0].as_str() {
+							Some("latest") | None => *blocks.keys().last().unwrap(),
+							Some(hex) =>
+								u64::from_str_radix(hex.trim_start_matches("0x"), 16).unwrap(),
+						};
+						let block =
+							blocks.get(&number).map(|block| serde_json::from_str(block).unwrap());
+						result(block.unwrap_or(serde_json::Value::Null))
+					},
+					Some("eth_getLogs") if request["params"][0].get("blockHash").is_some() =>
+						result(serde_json::json!([
+							serde_json::from_str::<serde_json::Value>(log).unwrap()
+						])),
+					Some("eth_getLogs") => {
+						let missed = misses
+							.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+						let log = serde_json::from_str::<serde_json::Value>(log).unwrap();
+						result(if missed.is_ok() {
+							serde_json::json!([])
+						} else {
+							serde_json::json!([log])
+						})
+					},
+					_ => result(serde_json::json!("0x1")),
+				};
+				(200, answer)
+			},
+		}
 	}
 
 	/** geth's answer for a method it doesn't serve. */

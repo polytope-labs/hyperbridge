@@ -1,6 +1,6 @@
 [package]
 name = "omniplex"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 publish = false
 description = "Omniplex: the Hyperbridge indexer, rindexer handlers writing the tables omnihedron serves"

@@ -77,6 +77,11 @@ pub fn build(
 			if let Some(range) = chain.max_block_range {
 				network["max_block_range"] = json!(range);
 			}
+			// rindexer's client then keeps the head as long. A measured interval changes while
+			// running, so it is kept by `AllTopicsProvider` alone, in front of rindexer's client.
+			if let Some(interval) = chain.head_poll_interval_ms {
+				network["block_poll_frequency"] = json!(interval.to_string());
+			}
 			network
 		})
 		.collect();
@@ -230,6 +235,26 @@ mod tests {
 		};
 		assert_eq!(names(&bsc), ["bsc-mainnet"]);
 		assert_eq!(names(&others), ["base-mainnet", "ethereum-mainnet"]);
+	}
+
+	/** A configured head-poll interval reaches rindexer's client. A measured one stays with
+	 * omniplex, which changes it while running. */
+	#[test]
+	fn a_configured_head_poll_interval_reaches_rindexer() {
+		use rindexer::manifest::network::BlockPollFrequency;
+		let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+		let mut config = Config::load(&root.join("config/mainnet.toml")).unwrap();
+		config.chains.get_mut("bsc-mainnet").unwrap().head_poll_interval_ms = Some(1_500);
+		let dir =
+			std::env::temp_dir().join(format!("indexer-manifest-poll-{}", std::process::id()));
+		let written = write_for(&config, &dir, &["bsc-mainnet", "base-mainnet"]);
+		let _ = std::fs::remove_dir_all(&dir);
+		let (_, manifest) = written.unwrap();
+		let poll = |name: &str| {
+			manifest.networks.iter().find(|n| n.name == name).unwrap().block_poll_frequency
+		};
+		assert_eq!(poll("bsc-mainnet"), Some(BlockPollFrequency::PollRateMs { millis: 1_500 }));
+		assert_eq!(poll("base-mainnet"), None);
 	}
 
 	/** A chain with an end block stops there, and one without goes live. */

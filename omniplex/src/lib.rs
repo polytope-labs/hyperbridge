@@ -5,6 +5,7 @@ pub mod errors;
 pub mod explorer_api;
 pub mod failover;
 pub mod handlers;
+pub mod head_poll;
 pub mod logging;
 pub mod manifest;
 pub mod metadata;
@@ -33,6 +34,7 @@ use rindexer::{
 use crate::{
 	chains::Chain,
 	config::{env_key, ChainHandlers, ChainKind, Config},
+	head_poll::HeadPoll,
 	substrate::SubstrateRpc,
 };
 
@@ -240,9 +242,15 @@ pub async fn run(
 		let topics = routes[&network.name].topics().into_iter().collect();
 		let distance = chain.config.reorg_safe_distance;
 		let labels = metrics::RpcLabels::new(&network.name, &chain.rpc_urls);
-		let provider =
-			provider::AllTopicsProvider::new(clients, topics, distance).with_labels(labels);
-		providers.insert(network.name.clone(), Arc::new(provider));
+		let head_poll = HeadPoll::from_config(chain.config.head_poll_interval_ms);
+		let provider = provider::AllTopicsProvider::new(clients, topics, distance)
+			.with_labels(labels)
+			.with_head_poll(head_poll);
+		let provider = Arc::new(provider);
+		if head_poll == HeadPoll::Measured {
+			provider.spawn_block_time_measurement();
+		}
+		providers.insert(network.name.clone(), provider);
 	}
 
 	let indexer = Arc::new(Indexer {

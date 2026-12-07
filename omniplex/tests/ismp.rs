@@ -52,6 +52,7 @@ fn chain_config(kind: ChainKind, state_machine_id: &str, host: Option<&str>) -> 
 		start_block: 0,
 		reorg_safe_distance: 0,
 		max_block_range: None,
+		head_poll_interval_ms: None,
 		op_stack: false,
 		contracts: Contracts { ethereum_host: host.map(address), ..Default::default() },
 		end_block: None,

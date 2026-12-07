@@ -203,6 +203,7 @@ async fn indexer(url: &str, node: &Node) -> Indexer {
 		start_block: 0,
 		reorg_safe_distance: 0,
 		max_block_range: None,
+		head_poll_interval_ms: None,
 		op_stack: false,
 		contracts: Contracts::default(),
 		end_block: None,

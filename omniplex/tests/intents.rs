@@ -924,6 +924,7 @@ async fn bids_indexer(base: &Asserter, extrinsics: &[Vec<u8>]) -> Indexer {
 		start_block: 0,
 		reorg_safe_distance: 0,
 		max_block_range: None,
+		head_poll_interval_ms: None,
 		op_stack: false,
 		contracts: Contracts { intent_gateway_v3: Some(BID_GATEWAY), ..Default::default() },
 		end_block: None,

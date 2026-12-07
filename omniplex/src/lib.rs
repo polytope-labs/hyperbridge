@@ -246,7 +246,11 @@ pub async fn run(
 		let provider = provider::AllTopicsProvider::new(clients, topics, distance)
 			.with_labels(labels)
 			.with_head_poll(head_poll);
-		providers.insert(network.name.clone(), Arc::new(provider));
+		let provider = Arc::new(provider);
+		if head_poll == HeadPoll::Measured {
+			provider.spawn_block_time_measurement();
+		}
+		providers.insert(network.name.clone(), provider);
 	}
 
 	let indexer = Arc::new(Indexer {

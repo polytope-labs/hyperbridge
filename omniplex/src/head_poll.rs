@@ -40,12 +40,10 @@ impl HeadPoll {
  */
 #[derive(Debug)]
 pub struct HeadCache {
-	poll: HeadPoll,
 	interval: Duration,
 	head: Option<(Instant, Arc<AnyRpcBlock>)>,
-	/** When the block time is next measured, for a measured interval. `None` until the first
-	 * head is read. */
-	measure_at: Option<Instant>,
+	/** The highest head read. */
+	highest: u64,
 }
 
 impl HeadCache {
@@ -54,7 +52,7 @@ impl HeadCache {
 			HeadPoll::Fixed(interval) => interval,
 			HeadPoll::Measured => MAX_INTERVAL,
 		};
-		Self { poll, interval, head: None, measure_at: None }
+		Self { interval, head: None, highest: 0 }
 	}
 
 	pub fn interval(&self) -> Duration {
@@ -68,46 +66,31 @@ impl HeadCache {
 	}
 
 	/**
-	 * Keeps `head` for the interval. A head below the one last read comes from a node behind
-	 * it, so it is kept without restarting the interval, and the next call reads the head again
+	 * Keeps `head` for the interval. A head below the highest read comes from a node behind it,
+	 * so it is kept without restarting the interval, and the next call reads the head again
 	 * instead of holding indexing back for a whole interval.
 	 */
 	pub fn store(&mut self, head: Arc<AnyRpcBlock>) {
 		let read_at = match &self.head {
-			Some((read_at, last)) if head.header.number < last.header.number => *read_at,
+			Some((read_at, _)) if head.header.number < self.highest => *read_at,
 			_ => Instant::now(),
 		};
+		self.highest = self.highest.max(head.header.number);
 		self.head = Some((read_at, head));
 	}
 
-	/** Whether the block time is due to be measured. */
-	pub fn measure_due(&self) -> bool {
-		self.poll == HeadPoll::Measured && self.measure_at.is_none_or(|at| Instant::now() >= at)
-	}
-
 	/**
-	 * Whether to measure the block time now. Calls meanwhile are told not to, and a measurement
-	 * that never reports back with [`HeadCache::measured`] is tried again after
-	 * [`RETRY_MEASURE_AFTER`].
+	 * Takes a measured block time, or `None` when measuring failed, and says how long until the
+	 * next measurement.
 	 */
-	pub fn begin_measure(&mut self) -> bool {
-		let due = self.measure_due();
-		if due {
-			self.measure_at = Some(Instant::now() + RETRY_MEASURE_AFTER);
-		}
-		due
-	}
-
-	/** Takes a measured block time, or `None` when measuring failed. */
-	pub fn measured(&mut self, block_time: Option<Duration>) {
-		let next = match block_time {
+	pub fn measured(&mut self, block_time: Option<Duration>) -> Duration {
+		match block_time {
 			Some(block_time) => {
 				self.interval = interval_for(block_time);
 				REMEASURE_EVERY
 			},
 			None => RETRY_MEASURE_AFTER,
-		};
-		self.measure_at = Some(Instant::now() + next);
+		}
 	}
 }
 
@@ -183,11 +166,12 @@ pub(crate) mod tests {
 		assert!(cache.fresh().is_some());
 		tokio::time::advance(Duration::from_millis(1)).await;
 		assert!(cache.fresh().is_none());
-		// A fixed interval is never measured.
-		assert!(!cache.measure_due());
 	}
 
-	/** A head below the last one, from a node behind it, doesn't restart the interval. */
+	/**
+	 * A head below the highest read, from a node behind it, doesn't restart the interval, also
+	 * when the same node answers it again.
+	 */
 	#[tokio::test(start_paused = true)]
 	async fn a_lower_head_is_read_again_on_the_next_call() {
 		let mut cache = HeadCache::new(HeadPoll::Fixed(Duration::from_secs(1)));
@@ -195,35 +179,21 @@ pub(crate) mod tests {
 		tokio::time::advance(Duration::from_millis(1_000)).await;
 		cache.store(Arc::new(block(9, 0)));
 		assert!(cache.fresh().is_none(), "the interval since 10 was read has passed");
+		tokio::time::advance(Duration::from_millis(200)).await;
+		cache.store(Arc::new(block(9, 0)));
+		assert!(cache.fresh().is_none(), "9 is still below 10");
 		cache.store(Arc::new(block(11, 0)));
 		assert_eq!(cache.fresh().map(|b| b.header.number), Some(11));
 	}
 
-	/** Only one call measures at a time, and one that never reports back is retried. */
-	#[tokio::test(start_paused = true)]
-	async fn one_measurement_runs_at_a_time() {
-		let mut cache = HeadCache::new(HeadPoll::Measured);
-		assert!(cache.begin_measure());
-		assert!(!cache.begin_measure());
-		tokio::time::advance(RETRY_MEASURE_AFTER).await;
-		assert!(cache.begin_measure());
-		assert!(!HeadCache::new(HeadPoll::Fixed(Duration::ZERO)).begin_measure());
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn a_measured_interval_is_measured_again() {
+	#[test]
+	fn a_measured_interval_is_measured_again() {
 		let mut cache = HeadCache::new(HeadPoll::Measured);
 		assert_eq!(cache.interval(), MAX_INTERVAL);
-		assert!(cache.measure_due());
-		cache.measured(Some(Duration::from_millis(250)));
+		assert_eq!(cache.measured(Some(Duration::from_millis(250))), REMEASURE_EVERY);
 		assert_eq!(cache.interval(), Duration::from_millis(1_500));
-		assert!(!cache.measure_due());
-		tokio::time::advance(REMEASURE_EVERY).await;
-		assert!(cache.measure_due());
 		// A failed measurement keeps the interval and is tried again sooner.
-		cache.measured(None);
+		assert_eq!(cache.measured(None), RETRY_MEASURE_AFTER);
 		assert_eq!(cache.interval(), Duration::from_millis(1_500));
-		tokio::time::advance(RETRY_MEASURE_AFTER).await;
-		assert!(cache.measure_due());
 	}
 }

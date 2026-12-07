@@ -261,11 +261,13 @@ pub mod tests {
 		/** For `eth_getBlockByNumber`, the block of that number from `blocks`, or the highest
 		 * for `latest`, as JSON. For `eth_getLogs` by block hash, `log`. By range, no
 		 * logs while `misses` lasts, as from a node behind the window's end, then
-		 * `log`. */
+		 * `log`. Without `batches`, a batch request gets an error, as from an RPC that takes
+		 * none. */
 		Window {
 			blocks: Arc<std::collections::BTreeMap<u64, &'static str>>,
 			log: &'static str,
 			misses: Arc<AtomicUsize>,
+			batches: bool,
 		},
 	}
 
@@ -324,6 +326,16 @@ pub mod tests {
 		let request: serde_json::Value = serde_json::from_str(&body).unwrap();
 		// A batch gets each call's answer, in one response.
 		let (status, answer) = match &request {
+			serde_json::Value::Array(_)
+				if matches!(reply, Reply::Window { batches: false, .. }) =>
+				(
+					200,
+					serde_json::json!({
+						"jsonrpc": "2.0",
+						"id": null,
+						"error": { "code": -32600, "message": "batch requests are not supported" },
+					}),
+				),
 			serde_json::Value::Array(calls) => {
 				let answers = calls.iter().map(|call| respond(call, reply.clone()).1).collect();
 				(200, serde_json::Value::Array(answers))
@@ -457,7 +469,7 @@ pub mod tests {
 					serde_json::json!({ "jsonrpc": "2.0", "id": request["id"], "result": result }),
 				)
 			},
-			Reply::Window { blocks, log, misses } => {
+			Reply::Window { blocks, log, misses, .. } => {
 				let result = |result| serde_json::json!({ "jsonrpc": "2.0", "id": request["id"], "result": result });
 				let answer = match request["method"].as_str() {
 					Some("eth_getBlockByNumber") => {

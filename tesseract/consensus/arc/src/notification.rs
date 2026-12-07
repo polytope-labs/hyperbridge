@@ -15,7 +15,7 @@
 
 use crate::ArcHost;
 use arc_primitives::{VerifierState, VerifierStateUpdate};
-use arc_prover::{header_hash, Keccak256Hasher};
+use arc_prover::{header_hash, Keccak256Hasher, ProverError};
 use arc_verifier::{verify_arc_update, verify_certificate};
 use codec::Decode;
 use ismp_arc::ConsensusState;
@@ -25,6 +25,30 @@ use tesseract_primitives::IsmpProvider;
 /// How many heights to walk back looking for a certificate that the on-chain
 /// validator set still signs, before giving up until the next tick.
 const MAX_WALK_BACK: u64 = 512;
+
+/// Blocks behind the observed tip at which to capture updates when the node
+/// serves historical proofs, keeping the target within every load-balanced
+/// backend's view of the chain while staying cheap to prove.
+const TIP_BUFFER: u64 = 4;
+
+/// Capture the newest finalized update: deterministically at a height just
+/// behind the tip, or — only when the node reports it can't serve historical
+/// proofs — via the `"latest"`-anchored capture.
+async fn fetch_newest_update(
+	client: &ArcHost,
+	tip: u64,
+) -> Result<VerifierStateUpdate, ProverError> {
+	match client.prover.fetch_update(tip.saturating_sub(TIP_BUFFER)).await {
+		Err(ProverError::HistoricalProofsUnavailable { message, .. }) => {
+			log::debug!(
+				target: crate::LOG_TARGET,
+				"Node doesn't serve historical proofs ({message}), using latest-anchored capture"
+			);
+			client.prover.fetch_latest_update().await
+		},
+		other => other,
+	}
+}
 
 /// Notification logic for the Arc relayer.
 ///
@@ -50,10 +74,9 @@ pub async fn consensus_notification(
 		return Ok(None);
 	}
 
-	// Primary path: a tip-anchored update, which works against RPC nodes with
-	// reth's default zero `eth_getProof` window. Fails verification only when
-	// the validator set rotated past the client's trusted set.
-	match client.prover.fetch_latest_update().await {
+	// Primary path: capture the newest finalized update. Fails verification
+	// only when the validator set rotated past the client's trusted set.
+	match fetch_newest_update(client, latest_height).await {
 		Ok(update) if update.certificate.height > trusted.finalized_height =>
 			match verify_arc_update::<Keccak256Hasher>(trusted.clone(), update.clone()) {
 				Ok(_) => return Ok(Some(update)),
@@ -66,7 +89,7 @@ pub async fn consensus_notification(
 		Ok(_) => return Ok(None),
 		Err(e) => log::debug!(
 			target: crate::LOG_TARGET,
-			"Failed to capture a tip-anchored update ({e}), walking back"
+			"Failed to capture an update at the tip ({e}), walking back"
 		),
 	}
 

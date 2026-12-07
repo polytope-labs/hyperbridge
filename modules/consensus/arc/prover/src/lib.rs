@@ -19,15 +19,16 @@
 //! EIP-1186 proofs of the ValidatorRegistry's active validator set, and
 //! assembles them into [`VerifierStateUpdate`]s for the on-chain client.
 //!
-//! Proofs are captured at explicit historical heights by default: the
-//! `fetch_latest_*` methods anchor a few blocks behind the observed tip and
-//! prove at that exact height, which is deterministic and race-free. Some
-//! public RPCs run reth with the default zero proof window (`eth_getProof`
-//! only at the node's current tip — which with sub-second block times is
-//! stale by the time a client observes it); when an endpoint reports this,
-//! the prover falls back to requesting proofs at `"latest"` and discovering
-//! the anchor block afterwards, by checking the account proof against
-//! candidate headers' state roots.
+//! There are two capture modes, chosen explicitly by the caller:
+//!
+//! - The height-parameterised methods ([`ArcProver::fetch_update`],
+//!   [`ArcProver::fetch_verifier_state`]) prove at an exact height — deterministic and race-free,
+//!   but they require the node to serve `eth_getProof` there. A node that can't reports
+//!   [`ProverError::HistoricalProofsUnavailable`].
+//! - The `fetch_latest_*` methods work against nodes running reth's default zero proof window
+//!   (`eth_getProof` only at the node's current tip — which with sub-second block times is stale by
+//!   the time a client observes it): they request proofs at `"latest"` and discover the anchor
+//!   block afterwards, by checking the account proof against candidate headers' state roots.
 
 pub mod error;
 pub mod rpc;
@@ -47,14 +48,7 @@ use geth_primitives::{CodecHeader, Header};
 use ismp::messaging::Keccak256;
 use primitive_types::{H256, U256};
 use rpc::{hex_to_bytes, ArcRpcClient, RpcAccountProof};
-use std::{
-	collections::BTreeSet,
-	sync::{
-		atomic::{AtomicU8, Ordering},
-		Arc,
-	},
-	time::Duration,
-};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 /// Keccak256 hasher for the prover.
 pub struct Keccak256Hasher;
@@ -81,37 +75,17 @@ const ANCHOR_SCAN_MARGIN: u64 = 8;
 /// Attempts at fetching the commit certificate for a freshly anchored block.
 const CERTIFICATE_ATTEMPTS: usize = 5;
 
-/// Blocks behind the observed tip at which historical captures anchor,
-/// keeping the target within every load-balanced backend's view of the chain
-/// while staying cheap to prove (reth proof cost grows with distance from
-/// the tip).
-const HISTORICAL_TIP_BUFFER: u64 = 4;
-
-/// Whether the endpoint serves `eth_getProof` at historical heights.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HistoricalSupport {
-	Unknown,
-	Supported,
-	Unsupported,
-}
-
 /// Arc prover for constructing light client updates.
 #[derive(Clone)]
 pub struct ArcProver {
 	/// The underlying RPC client
 	pub rpc: Arc<ArcRpcClient>,
-	/// Whether the endpoint serves historical proofs, learned from its
-	/// responses. Shared across clones so the discovery is made once.
-	historical_support: Arc<AtomicU8>,
 }
 
 impl ArcProver {
 	/// Create a new prover for the given RPC endpoint.
 	pub fn new(endpoint: impl Into<String>) -> Result<Self, ProverError> {
-		Ok(Self {
-			rpc: Arc::new(ArcRpcClient::new(endpoint)?),
-			historical_support: Arc::new(AtomicU8::new(HistoricalSupport::Unknown as u8)),
-		})
+		Ok(Self { rpc: Arc::new(ArcRpcClient::new(endpoint)?) })
 	}
 
 	/// Create a new prover that sources commit certificates from a separate
@@ -122,20 +96,7 @@ impl ArcProver {
 	) -> Result<Self, ProverError> {
 		Ok(Self {
 			rpc: Arc::new(ArcRpcClient::with_certificate_endpoint(endpoint, certificate_endpoint)?),
-			historical_support: Arc::new(AtomicU8::new(HistoricalSupport::Unknown as u8)),
 		})
-	}
-
-	fn historical_support(&self) -> HistoricalSupport {
-		match self.historical_support.load(Ordering::Relaxed) {
-			x if x == HistoricalSupport::Supported as u8 => HistoricalSupport::Supported,
-			x if x == HistoricalSupport::Unsupported as u8 => HistoricalSupport::Unsupported,
-			_ => HistoricalSupport::Unknown,
-		}
-	}
-
-	fn set_historical_support(&self, support: HistoricalSupport) {
-		self.historical_support.store(support as u8, Ordering::Relaxed);
 	}
 
 	/// Fetch the latest block number from the node.
@@ -158,19 +119,10 @@ impl ArcProver {
 		Ok(certificate)
 	}
 
-	/// Fetch a complete light client update anchored at the node's tip.
-	///
-	/// Captures deterministically at a height just behind the tip by default;
-	/// the racy `"latest"`-anchored capture is used only for endpoints that
-	/// report they can't serve historical proofs (remembered per instance).
+	/// Fetch a complete light client update anchored at the node's tip, via
+	/// the `"latest"`-anchored capture. Use [`Self::fetch_update`] instead
+	/// when the node serves historical proofs.
 	pub async fn fetch_latest_update(&self) -> Result<VerifierStateUpdate, ProverError> {
-		if let Some(update) = self
-			.try_historical(|height| async move { self.fetch_update(height).await })
-			.await?
-		{
-			return Ok(update);
-		}
-
 		let (header, validator_set_proof, _) = self.fetch_latest_anchored().await?;
 		let certificate = self
 			.fetch_certificate_with_retry(header.number.low_u64(), CERTIFICATE_ATTEMPTS)
@@ -184,53 +136,12 @@ impl ArcProver {
 	/// code the on-chain verifier runs, so the bootstrapped state is exactly
 	/// what verification of subsequent updates expects.
 	pub async fn fetch_latest_verifier_state(&self) -> Result<VerifierState, ProverError> {
-		if let Some(state) = self
-			.try_historical(|height| async move { self.fetch_verifier_state(height).await })
-			.await?
-		{
-			return Ok(state);
-		}
-
 		let (header, _, current_validators) = self.fetch_latest_anchored().await?;
 		Ok(VerifierState {
 			current_validators,
 			finalized_height: header.number.low_u64(),
 			finalized_hash: header_hash(&header),
 		})
-	}
-
-	/// Run `fetch` at a height just behind the tip. This is the default
-	/// capture mode; `Ok(None)` — the endpoint definitively reporting that it
-	/// can't serve historical proofs — is the only outcome that sends the
-	/// caller to the `"latest"`-anchored fallback. Transient errors surface
-	/// to the caller unchanged.
-	async fn try_historical<T, F, Fut>(&self, fetch: F) -> Result<Option<T>, ProverError>
-	where
-		F: FnOnce(u64) -> Fut,
-		Fut: core::future::Future<Output = Result<T, ProverError>>,
-	{
-		if self.historical_support() == HistoricalSupport::Unsupported {
-			return Ok(None);
-		}
-
-		let tip = self.latest_height().await?;
-		let target = tip.saturating_sub(HISTORICAL_TIP_BUFFER);
-		match fetch(target).await {
-			Ok(value) => {
-				self.set_historical_support(HistoricalSupport::Supported);
-				Ok(Some(value))
-			},
-			Err(ProverError::HistoricalProofsUnavailable { message, .. }) => {
-				log::info!(
-					target: "arc-prover",
-					"endpoint doesn't serve historical proofs ({message}), \
-					 using latest-anchored capture"
-				);
-				self.set_historical_support(HistoricalSupport::Unsupported);
-				Ok(None)
-			},
-			Err(e) => Err(e),
-		}
 	}
 
 	/// Capture a `"latest"`-anchored validator set proof, returning the anchor

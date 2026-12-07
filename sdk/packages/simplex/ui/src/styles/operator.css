@@ -28,10 +28,16 @@
 	font-weight: 500;
 }
 
-.operator-brand img.hyperfx-logo {
-	width: 7rem;
-	height: auto;
-	object-fit: contain;
+.operator-brand .hyperfx-logo {
+	display: block;
+	width: auto;
+	height: 1.5rem;
+	color: #ffffff;
+}
+
+.operator-brand > span {
+	font-family: var(--font-display);
+	letter-spacing: -0.02em;
 }
 
 .operator-environment-trigger {
@@ -210,10 +216,11 @@ button.operator-update-nav:hover:not(:disabled) {
 
 .operator-page-header h1 {
 	margin: 0.55rem 0 0.45rem;
+	font-family: var(--font-display);
 	font-size: clamp(2.2rem, 5vw, 3.3rem);
 	font-weight: 500;
-	letter-spacing: -0.055em;
-	line-height: 1;
+	letter-spacing: -0.035em;
+	line-height: 0.98;
 }
 
 .operator-page-header p {
@@ -260,9 +267,10 @@ button.operator-update-nav:hover:not(:disabled) {
 
 .operator-metrics strong {
 	overflow: hidden;
+	font-family: var(--font-display);
 	font-size: clamp(1.25rem, 2.2vw, 1.65rem);
 	font-weight: 500;
-	letter-spacing: -0.035em;
+	letter-spacing: -0.02em;
 	text-overflow: ellipsis;
 }
 
@@ -313,8 +321,10 @@ button.operator-update-nav:hover:not(:disabled) {
 
 .operator-section-heading h2 {
 	margin: 0.35rem 0 0;
-	font-size: 1.15rem;
+	font-family: var(--font-display);
+	font-size: 1.25rem;
 	font-weight: 500;
+	letter-spacing: -0.02em;
 }
 
 .operator-section-heading small {

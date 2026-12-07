@@ -68,6 +68,14 @@
 	font-display: swap;
 	src: url("../assets/fonts/AeonikMono-Medium.woff2") format("woff2");
 }
+/* Display face for headings and headline figures, as on the HyperFX website. */
+@font-face {
+	font-family: "Novatica";
+	font-style: normal;
+	font-weight: 500;
+	font-display: swap;
+	src: url("../assets/fonts/Novatica-Medium.ttf") format("truetype");
+}
 
 :root {
 	color-scheme: dark;
@@ -88,6 +96,12 @@
 	--err: #ff7a89;
 	--font-sans: "Aeonik", system-ui, sans-serif;
 	--font-mono: "Aeonik Mono", ui-monospace, monospace;
+	--font-display: "Novatica", "Aeonik", system-ui, sans-serif;
+	--brand-gradient: linear-gradient(90deg, #ffffff 0%, #ffffff 10%, #4adeff 29.71%, #ff35eb 78.68%, #ffed4a 100%);
+	/* The website's card: a faint top-lit wash over the charcoal surface. */
+	--surface:
+		linear-gradient(180deg, rgba(255, 255, 255, 0.04) 0%, rgba(255, 255, 255, 0.01) 100%),
+		oklch(0.2212 0.0108 260.68);
 	--ease-out: cubic-bezier(0.23, 1, 0.32, 1);
 	font-family: var(--font-sans);
 	font-synthesis: none;
@@ -118,6 +132,46 @@ body {
 	font-family: var(--font-sans);
 	-webkit-font-smoothing: antialiased;
 	-moz-osx-font-smoothing: grayscale;
+}
+
+/* The Hyperbridge header's animated brand line, across the top of every screen. */
+body::before {
+	position: fixed;
+	z-index: 100;
+	top: 0;
+	right: 0;
+	left: 0;
+	height: 3px;
+	background: var(--brand-gradient);
+	background-size: 200% 100%;
+	content: "";
+	pointer-events: none;
+	animation: brand-gradient-flow 4s ease-in-out infinite;
+}
+
+@keyframes brand-gradient-flow {
+	0%,
+	100% {
+		background-position: 0% 50%;
+	}
+	50% {
+		background-position: 100% 50%;
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	body::before {
+		animation: none;
+	}
+}
+
+/* Brand-gradient ink for a word or two, never a whole sentence. */
+.text-gradient-brand {
+	background-image: linear-gradient(90deg, #ffffff 0%, #4adeff 30%, #ff35eb 72%, #ffed4a 100%);
+	-webkit-background-clip: text;
+	background-clip: text;
+	color: transparent;
+	-webkit-text-fill-color: transparent;
 }
 
 .simplex-toaster {
@@ -235,7 +289,8 @@ input:focus-visible {
 	margin: 0.6rem 0 0;
 	font-size: clamp(1.8rem, 5vw, 2.8rem);
 	font-weight: 500;
-	letter-spacing: -0.045em;
+	font-family: var(--font-display);
+	letter-spacing: -0.035em;
 }
 
 .screen-error p,
@@ -250,9 +305,14 @@ input:focus-visible {
 	min-height: calc(100dvh - 5rem);
 	border: 1px solid var(--border);
 	border-radius: 1.5rem;
-	background: rgba(19, 20, 23, 0.82);
+	background: linear-gradient(180deg, rgba(255, 255, 255, 0.025) 0%, transparent 12rem), rgba(19, 20, 23, 0.82);
 	box-shadow: 0 1.5rem 5rem rgba(3, 5, 12, 0.24);
 	backdrop-filter: blur(1rem);
+}
+
+/* Dialog and access-screen titles share the display face with the page headings. */
+:is(.desktop-unlock h1, .market-dialog-header h2, .install-dialog-header h2, .install-success h2, .sheet-header h2) {
+	font-family: var(--font-display);
 }
 
 .wizard-brandbar {
@@ -271,10 +331,11 @@ input:focus-visible {
 	gap: 0.75rem;
 }
 
-.wizard-brand img.hyperfx-logo {
-	width: 7rem;
-	height: auto;
-	object-fit: contain;
+.wizard-brand .hyperfx-logo {
+	display: block;
+	width: auto;
+	height: 1.5rem;
+	color: #ffffff;
 }
 
 .wizard-brand > div {
@@ -284,9 +345,10 @@ input:focus-visible {
 }
 
 .wizard-product-name {
+	font-family: var(--font-display);
 	font-size: 1.2rem;
-	letter-spacing: -0.01em;
-	font-weight: 600;
+	letter-spacing: -0.02em;
+	font-weight: 500;
 	padding-left: 0.55rem;
 	border-left: 1px solid var(--border-strong);
 	color: white;
@@ -332,15 +394,16 @@ input:focus-visible {
 	font-family: var(--font-mono);
 	font-size: 0.6875rem;
 	font-weight: 500;
-	letter-spacing: 0.1em;
+	letter-spacing: 0.08em;
 	text-transform: uppercase;
 }
 
 .wizard-intro h1 {
 	margin: 0.8rem 0 0.65rem;
+	font-family: var(--font-display);
 	font-size: clamp(1.75rem, 3vw, 2.25rem);
 	font-weight: 500;
-	letter-spacing: -0.045em;
+	letter-spacing: -0.035em;
 	line-height: 1.05;
 	text-wrap: balance;
 }
@@ -444,8 +507,8 @@ input:focus-visible {
 	margin-top: auto;
 	padding: 1rem;
 	border: 1px solid var(--border);
-	border-radius: 1rem;
-	background: rgba(255, 255, 255, 0.018);
+	border-radius: 1.5rem;
+	background: var(--surface);
 }
 
 .wizard-security-icon {
@@ -511,21 +574,22 @@ input:focus-visible {
 
 .wizard-progress-track::-webkit-progress-value {
 	border-radius: 999px;
-	background: linear-gradient(90deg, #4adeff, #ffffff 48%, #ffed4a);
+	background: linear-gradient(90deg, #4adeff, #ff35eb 55%, #ffed4a);
 	transition: width 240ms var(--ease-out);
 }
 
 .wizard-progress-track::-moz-progress-bar {
 	border-radius: 999px;
-	background: linear-gradient(90deg, #4adeff, #ffffff 48%, #ffed4a);
+	background: linear-gradient(90deg, #4adeff, #ff35eb 55%, #ffed4a);
 }
 
 .wizard-step-header h2 {
 	margin: 0;
+	font-family: var(--font-display);
 	font-size: clamp(2rem, 5vw, 3rem);
 	font-weight: 500;
-	letter-spacing: -0.05em;
-	line-height: 1.05;
+	letter-spacing: -0.035em;
+	line-height: 1;
 	text-wrap: balance;
 }
 
@@ -565,9 +629,9 @@ p.hint {
 	margin-bottom: 1rem;
 	padding: 1.35rem 1.5rem 1.5rem;
 	border: 1px solid var(--border);
-	border-radius: 1rem;
-	background: var(--card);
-	box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.018);
+	border-radius: 1.5rem;
+	background: var(--surface);
+	box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
 }
 
 .wizard-sections {

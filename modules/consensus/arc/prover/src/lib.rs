@@ -78,9 +78,9 @@ const ANCHOR_SCAN_MARGIN: u64 = 8;
 /// Attempts at fetching the commit certificate for a freshly anchored block.
 const CERTIFICATE_ATTEMPTS: usize = 5;
 
-/// Attempts at fetching the child of a freshly anchored block, which may not
-/// have been produced, or reached every load-balanced backend, yet.
-const CHILD_HEADER_ATTEMPTS: usize = 10;
+/// Attempts at fetching a header that may not have been produced, or reached
+/// every load-balanced backend, yet.
+const HEADER_ATTEMPTS: usize = 10;
 
 /// Arc prover for constructing light client updates.
 #[derive(Clone)]
@@ -133,7 +133,7 @@ impl ArcProver {
 	pub async fn fetch_latest_update(&self) -> Result<VerifierStateUpdate, ProverError> {
 		let (parent_header, validator_set_proof, _) = self.fetch_latest_anchored().await?;
 		let block_number = parent_header.number.low_u64() + 1;
-		let header = self.fetch_header_with_retry(block_number, CHILD_HEADER_ATTEMPTS).await?;
+		let header = self.fetch_header(block_number).await?;
 		let certificate =
 			self.fetch_certificate_with_retry(block_number, CERTIFICATE_ATTEMPTS).await?;
 		Ok(VerifierStateUpdate { header, parent_header, certificate, validator_set_proof })
@@ -268,13 +268,16 @@ impl ArcProver {
 		Err(last_error)
 	}
 
-	async fn fetch_header_with_retry(
-		&self,
-		block_number: u64,
-		attempts: usize,
-	) -> Result<CodecHeader, ProverError> {
+	/// Fetch the chain id the node reports.
+	pub async fn chain_id(&self) -> Result<u64, ProverError> {
+		self.rpc.get_chain_id().await
+	}
+
+	/// Fetch a block header, waiting briefly for a block the node has not
+	/// imported yet.
+	pub async fn fetch_header(&self, block_number: u64) -> Result<CodecHeader, ProverError> {
 		let mut last_error = ProverError::BlockNotFound(block_number);
-		for attempt in 0..attempts {
+		for attempt in 0..HEADER_ATTEMPTS {
 			if attempt > 0 {
 				tokio::time::sleep(Duration::from_millis(300)).await;
 			}
@@ -295,11 +298,25 @@ impl ArcProver {
 		&self,
 		block_number: u64,
 	) -> Result<VerifierStateUpdate, ProverError> {
+		let certificate =
+			self.fetch_certificate_with_retry(block_number, CERTIFICATE_ATTEMPTS).await?;
+		self.fetch_update_for(certificate).await
+	}
+
+	/// Assemble the light client update that finalizes `certificate`'s block
+	/// with exactly that certificate. A node can serve a different set of
+	/// signatures for the same block each time it is asked.
+	///
+	/// Requires an RPC node whose `eth_getProof` window covers the block's
+	/// parent.
+	pub async fn fetch_update_for(
+		&self,
+		certificate: CommitCertificate,
+	) -> Result<VerifierStateUpdate, ProverError> {
+		let block_number = certificate.height;
 		let parent_number = block_number.saturating_sub(1);
 		let header = self.rpc.get_block_by_number(block_number).await?;
 		let parent_header = self.rpc.get_block_by_number(parent_number).await?;
-		let certificate =
-			self.fetch_certificate_with_retry(block_number, CERTIFICATE_ATTEMPTS).await?;
 		let validator_set_proof = self.fetch_validator_set_proof(parent_number).await?;
 
 		Ok(VerifierStateUpdate { header, parent_header, certificate, validator_set_proof })

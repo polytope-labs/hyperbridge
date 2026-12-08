@@ -209,10 +209,7 @@ impl ArcRpcClient {
 	) -> Result<R, ProverError> {
 		let request = JsonRpcRequest { jsonrpc: "2.0", method, params, id: self.next_id() };
 
-		log::trace!(
-			target: "arc-prover",
-			"JSON-RPC request: method={method} endpoint={endpoint}",
-		);
+		log::trace!(target: "arc-prover", "JSON-RPC request: method={method}");
 
 		let response = self.client.post(endpoint).json(&request).send().await?;
 		let rpc_response: JsonRpcResponse<R> = response.json().await?;
@@ -222,6 +219,11 @@ impl ArcRpcClient {
 		}
 
 		rpc_response.result.ok_or(ProverError::MissingRpcResult)
+	}
+
+	/// Fetch the chain id the node reports.
+	pub async fn get_chain_id(&self) -> Result<u64, ProverError> {
+		bounded("eth_chainId", self.provider.get_chain_id()).await
 	}
 
 	/// Fetch the latest block number.
@@ -358,14 +360,21 @@ impl ArcRpcClient {
 	}
 }
 
-/// Providers word their refusal to serve state at an explicit height
-/// differently (reth: "distance to target block exceeds maximum proof window",
-/// drpc: "Unknown state"), so any error object answering such a query is taken
-/// as that refusal and callers can fall back to the `"latest"`-anchored
-/// capture. Transport failures are passed through.
+/// Error code drpc answers with when it has no state at the requested block.
+const DRPC_UNKNOWN_STATE: i64 = 27;
+
+/// A node that cannot serve state at an explicit height says so in its own
+/// words: reth with "distance to target block exceeds maximum proof window",
+/// drpc with error 27, "Unknown state". Those are reported as
+/// [`ProverError::HistoricalProofsUnavailable`] so callers can fall back to
+/// the `"latest"`-anchored capture. Every other error is passed through: a
+/// rate limit or a lagging backend is not a node without history.
 fn historical_state_unavailable(height: u64) -> impl Fn(ProverError) -> ProverError {
 	move |error| match error {
-		ProverError::RpcError { message, .. } =>
+		ProverError::RpcError { code, message }
+			if code == DRPC_UNKNOWN_STATE ||
+				message.contains("proof window") ||
+				message.contains("Unknown state") =>
 			ProverError::HistoricalProofsUnavailable { height, message },
 		other => other,
 	}

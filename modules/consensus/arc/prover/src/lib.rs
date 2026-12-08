@@ -17,7 +17,9 @@
 //!
 //! Fetches commit certificates (`arc_getCertificate`), execution headers and
 //! EIP-1186 proofs of the ValidatorRegistry's active validator set, and
-//! assembles them into [`VerifierStateUpdate`]s for the on-chain client.
+//! assembles them into [`VerifierStateUpdate`]s for the on-chain client. A
+//! block's validators are the active set in its parent's state, so an update
+//! for a block pairs its certificate with a proof taken at its parent.
 //!
 //! There are two capture modes, chosen explicitly by the caller:
 //!
@@ -28,7 +30,8 @@
 //! - The `fetch_latest_*` methods work against nodes running reth's default zero proof window
 //!   (`eth_getProof` only at the node's current tip — which with sub-second block times is stale by
 //!   the time a client observes it): they request proofs at `"latest"` and discover the anchor
-//!   block afterwards, by checking the account proof against candidate headers' state roots.
+//!   block afterwards, by checking the account proof against candidate headers' state roots. The
+//!   update they produce finalizes the anchor's child.
 
 pub mod error;
 pub mod rpc;
@@ -75,6 +78,10 @@ const ANCHOR_SCAN_MARGIN: u64 = 8;
 /// Attempts at fetching the commit certificate for a freshly anchored block.
 const CERTIFICATE_ATTEMPTS: usize = 5;
 
+/// Attempts at fetching the child of a freshly anchored block, which may not
+/// have been produced, or reached every load-balanced backend, yet.
+const CHILD_HEADER_ATTEMPTS: usize = 10;
+
 /// Arc prover for constructing light client updates.
 #[derive(Clone)]
 pub struct ArcProver {
@@ -119,15 +126,17 @@ impl ArcProver {
 		Ok(certificate)
 	}
 
-	/// Fetch a complete light client update anchored at the node's tip, via
-	/// the `"latest"`-anchored capture. Use [`Self::fetch_update`] instead
-	/// when the node serves historical proofs.
+	/// Fetch a complete light client update at the node's tip, via the
+	/// `"latest"`-anchored capture: the anchor block's state proves the
+	/// validators of its child, which is the block the update finalizes. Use
+	/// [`Self::fetch_update`] instead when the node serves historical proofs.
 	pub async fn fetch_latest_update(&self) -> Result<VerifierStateUpdate, ProverError> {
-		let (header, validator_set_proof, _) = self.fetch_latest_anchored().await?;
-		let certificate = self
-			.fetch_certificate_with_retry(header.number.low_u64(), CERTIFICATE_ATTEMPTS)
-			.await?;
-		Ok(VerifierStateUpdate { header, certificate, validator_set_proof })
+		let (parent_header, validator_set_proof, _) = self.fetch_latest_anchored().await?;
+		let block_number = parent_header.number.low_u64() + 1;
+		let header = self.fetch_header_with_retry(block_number, CHILD_HEADER_ATTEMPTS).await?;
+		let certificate =
+			self.fetch_certificate_with_retry(block_number, CERTIFICATE_ATTEMPTS).await?;
+		Ok(VerifierStateUpdate { header, parent_header, certificate, validator_set_proof })
 	}
 
 	/// Construct a trusted [`VerifierState`] anchored at the node's tip.
@@ -259,20 +268,41 @@ impl ArcProver {
 		Err(last_error)
 	}
 
+	async fn fetch_header_with_retry(
+		&self,
+		block_number: u64,
+		attempts: usize,
+	) -> Result<CodecHeader, ProverError> {
+		let mut last_error = ProverError::BlockNotFound(block_number);
+		for attempt in 0..attempts {
+			if attempt > 0 {
+				tokio::time::sleep(Duration::from_millis(300)).await;
+			}
+			match self.rpc.get_block_by_number(block_number).await {
+				Err(e @ ProverError::BlockNotFound(_)) => last_error = e,
+				other => return other,
+			}
+		}
+		Err(last_error)
+	}
+
 	/// Fetch a complete light client update for `block_number`.
 	///
-	/// Requires an RPC node whose `eth_getProof` window covers the block; use
-	/// [`Self::fetch_latest_update`] against default-configured nodes.
+	/// Requires an RPC node whose `eth_getProof` window covers the block's
+	/// parent; use [`Self::fetch_latest_update`] against default-configured
+	/// nodes.
 	pub async fn fetch_update(
 		&self,
 		block_number: u64,
 	) -> Result<VerifierStateUpdate, ProverError> {
+		let parent_number = block_number.saturating_sub(1);
 		let header = self.rpc.get_block_by_number(block_number).await?;
+		let parent_header = self.rpc.get_block_by_number(parent_number).await?;
 		let certificate =
 			self.fetch_certificate_with_retry(block_number, CERTIFICATE_ATTEMPTS).await?;
-		let validator_set_proof = self.fetch_validator_set_proof(block_number).await?;
+		let validator_set_proof = self.fetch_validator_set_proof(parent_number).await?;
 
-		Ok(VerifierStateUpdate { header, certificate, validator_set_proof })
+		Ok(VerifierStateUpdate { header, parent_header, certificate, validator_set_proof })
 	}
 
 	/// Fetch an EIP-1186 proof of the ValidatorRegistry's active validator set

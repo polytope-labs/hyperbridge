@@ -82,6 +82,7 @@ fn empty_header(number: u64) -> CodecHeader {
 fn update(height: u64, block_hash: H256) -> VerifierStateUpdate {
 	VerifierStateUpdate {
 		header: empty_header(height),
+		parent_header: empty_header(height.saturating_sub(1)),
 		certificate: CommitCertificate {
 			height,
 			round: 0,

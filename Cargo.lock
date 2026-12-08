@@ -12534,7 +12534,6 @@ dependencies = [
  "arc-primitives",
  "arc-verifier",
  "evm-state-machine",
- "geth-primitives",
  "ismp",
  "log",
  "pallet-ismp",

@@ -140,7 +140,9 @@ pub struct ValidatorSetProof {
 /// The trusted state maintained by the Arc consensus client.
 #[derive(Debug, Clone, Encode, Decode)]
 pub struct VerifierState {
-	/// The active validator set as of `finalized_height`
+	/// The most recently proven active validator set. It vouches for updates
+	/// that skip ahead of `finalized_height`; it is not assumed to be the set
+	/// that signs any later block.
 	pub current_validators: ValidatorSet,
 	/// The latest finalized block number
 	pub finalized_height: u64,
@@ -150,16 +152,19 @@ pub struct VerifierState {
 
 /// Data required to advance the verifier state.
 ///
-/// The certificate is verified against the *trusted* validator set, then the
-/// active set is read from the newly finalized header's state root via
-/// `validator_set_proof` and adopted as the new trusted set. Because the set
-/// can change at any block (there are no epochs), every update re-proves it.
+/// Arc's validators for a block are the registry's active set in the state
+/// its parent committed, and that set can change at any block (there are no
+/// epochs). So every update carries the parent header and proves the signing
+/// set against the parent's state root; the certificate must carry a quorum
+/// of that set.
 #[derive(Debug, Clone, Encode, Decode)]
 pub struct VerifierStateUpdate {
 	/// The execution header being finalized
 	pub header: CodecHeader,
+	/// The parent of `header`
+	pub parent_header: CodecHeader,
 	/// The commit certificate for `header`'s block hash
 	pub certificate: CommitCertificate,
-	/// Proof of the active validator set against `header.state_root`
+	/// Proof of the active validator set against `parent_header.state_root`
 	pub validator_set_proof: ValidatorSetProof,
 }

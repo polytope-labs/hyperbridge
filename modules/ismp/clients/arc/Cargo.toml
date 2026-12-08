@@ -15,7 +15,6 @@ scale-info = { version = "2.1.1", default-features = false, features = ["derive"
 ismp = { workspace = true }
 arc-verifier = { workspace = true }
 arc-primitives = { workspace = true }
-geth-primitives = { workspace = true }
 evm-state-machine = { workspace = true }
 pallet-ismp-host-executive = { workspace = true }
 pallet-ismp = { workspace = true }
@@ -35,7 +34,6 @@ std = [
     "arc-verifier/std",
     "arc-primitives/std",
     "ismp/std",
-    "geth-primitives/std",
     "evm-state-machine/std",
     "pallet-ismp-host-executive/std",
     "pallet-ismp/std",

@@ -26,7 +26,9 @@
 //!   `test_arc_historical_consensus_client` skips itself when this is unset or empty.
 
 use crate::{header_hash, ArcProver, Keccak256Hasher};
-use arc_verifier::verify_arc_update;
+use arc_primitives::{Validator, ValidatorSet};
+use arc_verifier::{error::Error as VerifierError, verify_arc_update};
+use primitive_types::H256;
 use std::time::Duration;
 
 /// Public Arc testnet JSON-RPC endpoint serving both `eth_getProof` (at
@@ -124,7 +126,8 @@ async fn test_arc_consensus_client() -> Result<(), anyhow::Error> {
 /// Follows finality through exact historical heights against an endpoint with
 /// a real `eth_getProof` window (e.g. Dwellir's Arc mainnet). Exercises the
 /// deterministic height-parameterised prover path: a historical bootstrap,
-/// then 10-block jumps forward through already-finalized history.
+/// the two ways a block's parent is authenticated, then 10-block jumps
+/// forward through already-finalized history.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires ARC_HISTORICAL_RPC_URL, an Arc endpoint serving historical eth_getProof (public testnet RPCs do not); run with --ignored"]
 async fn test_arc_historical_consensus_client() -> Result<(), anyhow::Error> {
@@ -147,6 +150,25 @@ async fn test_arc_historical_consensus_client() -> Result<(), anyhow::Error> {
 		trusted.finalized_height,
 		trusted.current_validators.len(),
 		trusted.current_validators.total_voting_power,
+	);
+
+	// The child of the trusted block takes its validators from the trusted
+	// block's own state, so it verifies even when the trusted validator set
+	// has nothing in common with the chain's...
+	let mut unanchored = trusted.clone();
+	unanchored.current_validators =
+		ValidatorSet::new([Validator::new::<Keccak256Hasher>(H256::repeat_byte(7), 1)])
+			.expect("one validator is a valid set");
+	let child = prover.fetch_update(start + 1).await?;
+	let child_state = verify_arc_update::<Keccak256Hasher>(unanchored.clone(), child)?;
+	assert_eq!(child_state.current_validators, trusted.current_validators);
+
+	// ...while a block further ahead has nothing vouching for it.
+	let skipped = prover.fetch_update(start + 10).await?;
+	let result = verify_arc_update::<Keccak256Hasher>(unanchored, skipped);
+	assert!(
+		matches!(result, Err(VerifierError::InsufficientTrustedPower { .. })),
+		"a skipping update must be vouched for by the trusted set, got {result:?}"
 	);
 
 	for step in 1..=UPDATES_TO_FOLLOW {
@@ -181,30 +203,24 @@ async fn test_arc_rejects_tampered_certificate() -> Result<(), anyhow::Error> {
 
 	let trusted = prover.fetch_latest_verifier_state().await?;
 
-	// Grab an update at least two blocks past the trusted height so the
-	// tampered certificate (re-pointed at the update's parent) still advances
-	// the trusted state.
-	let update = loop {
+	let mut update = loop {
 		let update = prover.fetch_latest_update().await?;
-		if update.certificate.height > trusted.finalized_height + 1 {
+		if update.certificate.height > trusted.finalized_height {
 			break update;
 		}
 		tokio::time::sleep(Duration::from_secs(1)).await;
 	};
-	let target = update.certificate.height;
 
-	// Re-point the certificate at the parent block, leaving the signatures
-	// over the original block hash. The height and header-binding checks all
-	// pass, so verification must fail on the signatures themselves.
-	let mut update = update;
-	let parent = prover.rpc.get_block_by_number(target - 1).await?;
-	update.certificate.height = target - 1;
-	update.certificate.block_hash = header_hash(&parent);
-	update.header = parent;
+	// Graft on the signatures from the parent block's certificate: genuine,
+	// but over a different block. The header bindings and the validator set
+	// proof all still hold, so verification must fail on the signatures
+	// themselves.
+	let parent_certificate = prover.fetch_certificate(update.certificate.height - 1).await?;
+	update.certificate.commit_signatures = parent_certificate.commit_signatures;
 
 	let result = verify_arc_update::<Keccak256Hasher>(trusted, update);
 	assert!(
-		matches!(result, Err(arc_verifier::error::Error::InvalidSignature { .. })),
+		matches!(result, Err(VerifierError::InvalidSignature { .. })),
 		"tampered certificate must fail signature verification, got {result:?}"
 	);
 

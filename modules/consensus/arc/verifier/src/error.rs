@@ -49,17 +49,19 @@ pub enum Error {
 		computed: H256,
 	},
 
+	/// The supplied parent header is not the parent the header commits to
+	#[error("Header parent hash {header} does not match computed parent header hash {computed}")]
+	ParentHashMismatch {
+		/// Parent hash committed to by the header
+		header: H256,
+		/// keccak256 of the RLP-encoded parent header
+		computed: H256,
+	},
+
 	/// A validator signed the certificate more than once
 	#[error("Duplicate commit signature from {address}")]
 	DuplicateVote {
 		/// The offending validator address
-		address: H160,
-	},
-
-	/// A commit signature is from an address outside the trusted validator set
-	#[error("Commit signature from unknown validator {address}")]
-	UnknownValidator {
-		/// The unknown signer address
 		address: H160,
 	},
 
@@ -70,10 +72,22 @@ pub enum Error {
 		address: H160,
 	},
 
-	/// The signatures do not amount to more than 2/3 of the voting power
+	/// The signatures do not amount to more than 2/3 of the voting power of
+	/// the set that signs the block, so the block is not final
 	#[error("Insufficient voting power: signed {signed}, total {total}")]
 	InsufficientVotingPower {
 		/// Voting power that validly signed
+		signed: u64,
+		/// Total voting power of the signing set
+		total: u64,
+	},
+
+	/// The block skips ahead of the trusted height and the trusted validator
+	/// set's signatures on it do not amount to more than 2/3 of its voting
+	/// power, so nothing the client trusts vouches for it
+	#[error("Insufficient trusted voting power: signed {signed}, total {total}")]
+	InsufficientTrustedPower {
+		/// Trusted voting power that validly signed
 		signed: u64,
 		/// Total voting power of the trusted set
 		total: u64,

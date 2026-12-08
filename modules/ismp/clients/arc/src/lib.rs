@@ -23,11 +23,10 @@ use alloc::{boxed::Box, collections::BTreeMap, format, string::ToString, vec, ve
 use arc_primitives::{
 	ValidatorSet, VerifierState, VerifierStateUpdate, ARC_MAINNET_CHAIN_ID, ARC_TESTNET_CHAIN_ID,
 };
-use arc_verifier::{verify_arc_update, verify_certificate};
+use arc_verifier::{verify_arc_update, verify_finality};
 use codec::{Decode, Encode};
 use core::marker::PhantomData;
 use evm_state_machine::EvmStateMachine;
-use geth_primitives::Header;
 use ismp::{
 	consensus::{
 		ConsensusClient, ConsensusClientId, ConsensusStateId, StateCommitment, StateMachineClient,
@@ -46,7 +45,8 @@ pub const ARC_CONSENSUS_CLIENT_ID: ConsensusClientId = arc_primitives::ARC_CONSE
 /// Consensus state for the Arc light client.
 #[derive(codec::Encode, codec::Decode, Debug, Default, PartialEq, Eq, Clone)]
 pub struct ConsensusState {
-	/// The active validator set as of `finalized_height`
+	/// The most recently proven active validator set, which vouches for
+	/// updates that skip ahead of `finalized_height`
 	pub current_validators: ValidatorSet,
 	/// The latest finalized block number
 	pub finalized_height: u64,
@@ -165,18 +165,13 @@ impl<H: IsmpHost + Send + Sync + Default + 'static, T: pallet_ismp_host_executiv
 				)
 			})?;
 
-		// Two conflicting certificates for the same height, each signed by a
-		// quorum of the trusted validator set, prove equivocation. The headers
-		// bind each certificate's block hash to real header contents.
+		// Each block must be final by the same rule an update is held to: a
+		// quorum of the set that signs its height. Precommits from a round
+		// that never decided fall short of that, so two blocks passing at one
+		// height can only come from validators signing both.
+		let trusted_state: VerifierState = consensus_state.into();
 		for update in [&update_1, &update_2] {
-			let computed_hash = Header::from(&update.header).hash::<H>();
-			if computed_hash != update.certificate.block_hash {
-				return Err(Error::Custom(format!(
-					"Invalid fraud proof: header hash {computed_hash} does not match certificate {}",
-					update.certificate.block_hash
-				)));
-			}
-			verify_certificate(&consensus_state.current_validators, &update.certificate)
+			verify_finality::<H>(&trusted_state, update)
 				.map_err(|e| Error::AnyHow(anyhow::Error::from(e).into()))?;
 		}
 

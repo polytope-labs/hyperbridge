@@ -15,13 +15,26 @@
 
 //! Arc consensus verifier.
 //!
-//! Verifies Malachite commit certificates: per-validator ed25519 signatures
-//! over SSZ-encoded precommits for the execution block hash, requiring more
-//! than 2/3 of the trusted validator set's voting power. After a certificate
-//! is accepted, the active validator set is read from the finalized header's
-//! state root (an EIP-1186 proof of the ValidatorRegistry contract) and
-//! adopted as the new trusted set — so adopting a new set always requires the
-//! existing set's signatures on the block that installs it.
+//! A block is final on Arc once validators holding more than 2/3 of the voting
+//! power have precommitted its hash: per-validator ed25519 signatures over
+//! SSZ-encoded precommits, collected in a Malachite commit certificate. The
+//! validators that sign a block are the ValidatorRegistry's active set in the
+//! state its parent committed, so an update proves that set against the parent
+//! header's state root (an EIP-1186 proof) and the certificate must carry a
+//! quorum of it.
+//!
+//! That only proves finality if the parent is itself a block of the chain.
+//! Either it is the block the client last finalized, or the update skips ahead
+//! and the client's trusted validator set has to vouch for the block with a
+//! quorum of its own signatures in the same certificate.
+//!
+//! Two properties of Arc that this verifier depends on and cannot check:
+//!
+//! - Precommit sign-bytes carry no chain id. A validator key used on two Arc networks signs
+//!   interchangeably for both, so the networks' validator keys must stay disjoint.
+//! - A block hash is `keccak256` of the standard Ethereum header encoding. A hardfork that changes
+//!   the header layout has to be mirrored here before it activates, or every update fails the hash
+//!   check.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
@@ -45,13 +58,6 @@ use polkadot_sdk::{sp_core::ed25519, sp_io};
 use primitive_types::{H256, U256};
 
 /// Verifies an Arc block update and returns the new trusted state.
-///
-/// The commit certificate is checked against the *trusted* validator set;
-/// the update then re-proves the active set at the new height, which becomes
-/// the trusted set for subsequent updates. Since Arc rotates its set through
-/// ordinary contract state changes (no epochs), a certificate signed by a set
-/// the client never adopted will fail — updates must be submitted at or
-/// before each rotation boundary.
 pub fn verify_arc_update<H: Keccak256 + Send + Sync>(
 	trusted_state: VerifierState,
 	update: VerifierStateUpdate,
@@ -64,36 +70,89 @@ pub fn verify_arc_update<H: Keccak256 + Send + Sync>(
 		});
 	}
 
-	let header_number = update.header.number.low_u64();
-	if update_height != header_number {
-		return Err(Error::HeightMismatch { certificate: update_height, header: header_number });
-	}
+	verify_finality::<H>(&trusted_state, &update)
+}
 
-	let computed_hash = Header::from(&update.header).hash::<H>();
-	if computed_hash != update.certificate.block_hash {
-		return Err(Error::BlockHashMismatch {
-			certificate: update.certificate.block_hash,
-			computed: computed_hash,
+/// Verifies that the block in `update` is final, whatever its height relative
+/// to the trusted state, and returns the state the client would hold after
+/// adopting it.
+pub fn verify_finality<H: Keccak256 + Send + Sync>(
+	trusted_state: &VerifierState,
+	update: &VerifierStateUpdate,
+) -> Result<VerifierState, Error> {
+	let certificate = &update.certificate;
+
+	if update.header.number != U256::from(certificate.height) {
+		return Err(Error::HeightMismatch {
+			certificate: certificate.height,
+			header: update.header.number.low_u64(),
 		});
 	}
 
-	verify_certificate(&trusted_state.current_validators, &update.certificate)?;
+	let block_hash = Header::from(&update.header).hash::<H>();
+	if block_hash != certificate.block_hash {
+		return Err(Error::BlockHashMismatch {
+			certificate: certificate.block_hash,
+			computed: block_hash,
+		});
+	}
 
-	let current_validators =
-		extract_validator_set::<H>(update.header.state_root, &update.validator_set_proof)?;
+	let parent_hash = Header::from(&update.parent_header).hash::<H>();
+	if parent_hash != update.header.parent_hash {
+		return Err(Error::ParentHashMismatch {
+			header: update.header.parent_hash,
+			computed: parent_hash,
+		});
+	}
+
+	let signing_validators =
+		extract_validator_set::<H>(update.parent_header.state_root, &update.validator_set_proof)?;
+
+	verify_signers(trusted_state, &signing_validators, parent_hash, certificate)?;
 
 	Ok(VerifierState {
-		current_validators,
-		finalized_height: update_height,
-		finalized_hash: computed_hash,
+		current_validators: signing_validators,
+		finalized_height: certificate.height,
+		finalized_hash: block_hash,
 	})
 }
 
-/// Verify a commit certificate against a trusted validator set, mirroring
-/// Malachite's `verify_commit_certificate`: every signature must be from a
-/// distinct, known validator and valid over the reconstructed precommit
-/// sign-bytes, and the signers must hold strictly more than 2/3 of the total
-/// voting power.
+/// Checks what a certificate has to establish for a block whose signing set
+/// was proven from its parent: that the block is final, and that the parent
+/// the set was read from is a block of the chain.
+fn verify_signers(
+	trusted_state: &VerifierState,
+	signing_validators: &ValidatorSet,
+	parent_hash: H256,
+	certificate: &CommitCertificate,
+) -> Result<(), Error> {
+	verify_certificate(signing_validators, certificate)?;
+
+	// The parent is on the chain when it is the block the client last
+	// finalized. Otherwise the trusted set has to vouch for the block, which
+	// the quorum above already did if the two sets are the same.
+	let adjacent = parent_hash == trusted_state.finalized_hash;
+	if !adjacent && trusted_state.current_validators != *signing_validators {
+		verify_certificate(&trusted_state.current_validators, certificate).map_err(
+			|e| match e {
+				Error::InsufficientVotingPower { signed, total } =>
+					Error::InsufficientTrustedPower { signed, total },
+				other => other,
+			},
+		)?;
+	}
+
+	Ok(())
+}
+
+/// Verify that a commit certificate carries a quorum of `validators`: valid
+/// signatures over the reconstructed precommit sign-bytes from validators
+/// holding strictly more than 2/3 of the set's voting power.
+///
+/// Signatures from addresses outside `validators` carry no weight. They are
+/// expected whenever the certificate was signed by a different set than the
+/// one being checked, and a relayer could always strip them, so rejecting the
+/// certificate over them would add nothing.
 pub fn verify_certificate(
 	validators: &ValidatorSet,
 	certificate: &CommitCertificate,
@@ -106,7 +165,7 @@ pub fn verify_certificate(
 		if !seen.insert(address) {
 			return Err(Error::DuplicateVote { address });
 		}
-		let validator = validators.get(&address).ok_or(Error::UnknownValidator { address })?;
+		let Some(validator) = validators.get(&address) else { continue };
 
 		let message = precommit_sign_bytes(
 			certificate.height,
@@ -352,15 +411,23 @@ mod tests {
 	}
 
 	#[test]
-	fn rejects_unknown_validators() {
+	fn ignores_signers_outside_the_set() {
 		let (pairs, validators): (Vec<_>, Vec<_>) =
-			(1..=3u8).map(|seed| validator(seed, 1)).unzip();
+			(1..=4u8).map(|seed| validator(seed, 1)).unzip();
 		let set = ValidatorSet::new(validators.into_iter().skip(1).collect::<Vec<_>>()).unwrap();
 
 		let mut cert = certificate();
+		cert.commit_signatures = pairs.iter().map(|pair| sign(pair, &cert)).collect();
+
+		// 3 of the set's 3 signed; the outsider's signature isn't counted
+		assert!(verify_certificate(&set, &cert).is_ok());
+
 		cert.commit_signatures = alloc::vec![sign(&pairs[0], &cert)];
 
-		assert!(matches!(verify_certificate(&set, &cert), Err(Error::UnknownValidator { .. })));
+		assert!(matches!(
+			verify_certificate(&set, &cert),
+			Err(Error::InsufficientVotingPower { signed: 0, total: 3 })
+		));
 	}
 
 	#[test]
@@ -388,5 +455,77 @@ mod tests {
 
 		// 10 of 12: 30 > 24
 		assert!(verify_certificate(&set, &cert).is_ok());
+	}
+
+	const FINALIZED_HASH: H256 = H256::repeat_byte(0x11);
+	const OTHER_PARENT_HASH: H256 = H256::repeat_byte(0x22);
+
+	fn trusted_state(validators: &[Validator]) -> VerifierState {
+		VerifierState {
+			current_validators: ValidatorSet::new(validators.to_vec()).unwrap(),
+			finalized_height: 30,
+			finalized_hash: FINALIZED_HASH,
+		}
+	}
+
+	#[test]
+	fn a_quorum_of_a_stale_trusted_set_is_not_finality() {
+		let (pairs, validators): (Vec<_>, Vec<_>) =
+			(1..=10u8).map(|seed| validator(seed, 1)).unzip();
+		// The client trusts three validators; the block is signed by a set of
+		// ten in which those three hold under 1/3.
+		let trusted = trusted_state(&validators[..3]);
+		let signing = ValidatorSet::new(validators).unwrap();
+
+		let mut cert = certificate();
+		cert.commit_signatures = pairs.iter().take(3).map(|pair| sign(pair, &cert)).collect();
+
+		assert!(matches!(
+			verify_signers(&trusted, &signing, OTHER_PARENT_HASH, &cert),
+			Err(Error::InsufficientVotingPower { signed: 3, total: 10 })
+		));
+	}
+
+	#[test]
+	fn skipping_ahead_needs_the_trusted_set_to_vouch() {
+		let (pairs, validators): (Vec<_>, Vec<_>) =
+			(1..=6u8).map(|seed| validator(seed, 1)).unzip();
+		let trusted = trusted_state(&validators[..3]);
+		let signing = ValidatorSet::new(validators[3..].to_vec()).unwrap();
+
+		let mut cert = certificate();
+		cert.commit_signatures = pairs.iter().skip(3).map(|pair| sign(pair, &cert)).collect();
+
+		assert!(matches!(
+			verify_signers(&trusted, &signing, OTHER_PARENT_HASH, &cert),
+			Err(Error::InsufficientTrustedPower { signed: 0, total: 3 })
+		));
+	}
+
+	#[test]
+	fn the_child_of_the_finalized_block_needs_no_vouching() {
+		let (pairs, validators): (Vec<_>, Vec<_>) =
+			(1..=6u8).map(|seed| validator(seed, 1)).unzip();
+		let trusted = trusted_state(&validators[..3]);
+		let signing = ValidatorSet::new(validators[3..].to_vec()).unwrap();
+
+		let mut cert = certificate();
+		cert.commit_signatures = pairs.iter().skip(3).map(|pair| sign(pair, &cert)).collect();
+
+		assert!(verify_signers(&trusted, &signing, FINALIZED_HASH, &cert).is_ok());
+	}
+
+	#[test]
+	fn skips_ahead_across_a_validator_joining() {
+		let (pairs, validators): (Vec<_>, Vec<_>) =
+			(1..=4u8).map(|seed| validator(seed, 1)).unzip();
+		// The signing set gained a validator the trusted set has never seen.
+		let trusted = trusted_state(&validators[..3]);
+		let signing = ValidatorSet::new(validators).unwrap();
+
+		let mut cert = certificate();
+		cert.commit_signatures = pairs.iter().map(|pair| sign(pair, &cert)).collect();
+
+		assert!(verify_signers(&trusted, &signing, OTHER_PARENT_HASH, &cert).is_ok());
 	}
 }

@@ -57,6 +57,20 @@ const OUTBOUND_CHECKPOINT_DEST: &str = "outbound";
 /// config, doesn't make every proof read a huge range.
 const MAX_CURSOR_LAG: u64 = 1_000;
 
+/// Where the `ProofAccepted` stream starts at startup, so proofs accepted since the checkpoint are
+/// replayed, but never more than [`MAX_CURSOR_LAG`] blocks behind the finalized head.
+fn replay_from(latest: u64, finalized: u64) -> u64 {
+	latest.max(finalized.saturating_sub(MAX_CURSOR_LAG))
+}
+
+/// Messaging proofs at or below the checkpoint were relayed already. Rotations are always relayed:
+/// the pallet accepts rotations that don't advance the parachain height while it is stalled, and
+/// one accepted just after a first start attests a height below the head the checkpoint starts
+/// at. A rotation a destination already has is skipped by [`rotation_landed`].
+fn needs_relaying(proof: &ProofAccepted, latest: u64) -> bool {
+	proof.height > latest || proof.new_set_id.is_some()
+}
+
 fn dest_checkpoint(dest: StateMachine) -> String {
 	format!("{OUTBOUND_CHECKPOINT_DEST}-{dest}")
 }
@@ -134,7 +148,6 @@ pub async fn run(
 	let coprocessor = hb_state_machine_id.state_id;
 	let source_name = hyperbridge.name();
 	let source = hb_state_machine_id.state_id.to_string();
-	let mut stream = hyperbridge.proof_accepted_notification().await?;
 	let mut latest: u64 = match claim_tx_payment.as_ref() {
 		Some(tx_payment) =>
 			crate::resume_height(
@@ -157,6 +170,13 @@ pub async fn run(
 		};
 		cursors.insert(*dest, start);
 	}
+
+	// Proofs accepted since the checkpoint are replayed, so messages that already have a proof are
+	// relayed right away instead of waiting for the next one.
+	let finalized = hyperbridge.query_finalized_height().await?;
+	let mut stream = hyperbridge
+		.proof_accepted_notification(Some(replay_from(latest, finalized)))
+		.await?;
 
 	tracing::info!(target: LOG_TARGET, source = %source_name, ?cursors, "Subscribed to Beefy Proof Notifications");
 
@@ -237,16 +257,27 @@ pub async fn run(
 			},
 		};
 
+		if !needs_relaying(&accepted, latest) {
+			continue;
+		}
 		let new_height = accepted.height;
 		let is_mandatory = accepted.new_set_id.is_some();
 		let new_set_id = accepted.new_set_id;
 
+		// A rotation below the checkpoint is relayed on its own. Its proof can't carry messages
+		// above its height, and the checkpoint and cursors don't move back.
+		let rotation_only = new_height < latest;
 		let synth = StateMachineUpdated {
 			state_machine_id: hb_state_machine_id,
 			latest_height: new_height,
 		};
 
-		let events = match hyperbridge.query_ismp_events(latest, synth).await {
+		let events = if rotation_only {
+			Ok(Vec::new())
+		} else {
+			hyperbridge.query_ismp_events(latest, synth).await
+		};
+		let events = match events {
 			Ok(events) => events,
 			Err(err) => {
 				tracing::error!(
@@ -349,7 +380,7 @@ pub async fn run(
 			};
 			// A destination behind the others reads its own earlier range here, so it doesn't hold
 			// up their batches.
-			let backlog = (cursor < latest).then_some(StateMachineUpdated {
+			let backlog = (!rotation_only && cursor < latest).then_some(StateMachineUpdated {
 				state_machine_id: hb_state_machine_id,
 				latest_height: latest,
 			});
@@ -371,7 +402,9 @@ pub async fn run(
 		}
 		while let Some((dest_state_machine, dest_name, res)) = tasks.next().await {
 			let Err(err) = res else {
-				cursors.insert(dest_state_machine, new_height);
+				if !rotation_only {
+					cursors.insert(dest_state_machine, new_height);
+				}
 				continue;
 			};
 			tracing::error!(
@@ -389,11 +422,14 @@ pub async fn run(
 					to = new_height,
 					"keeping this destination's cursor so its events are read again with the next proof",
 				);
-			} else {
+			} else if !rotation_only {
 				cursors.insert(dest_state_machine, new_height);
 			}
 		}
 
+		if rotation_only {
+			continue;
+		}
 		latest = new_height;
 		if let Some(tx_payment) = claim_tx_payment.as_ref() {
 			crate::save_height(tx_payment, &source, OUTBOUND_CHECKPOINT_DEST, latest).await;
@@ -570,8 +606,9 @@ async fn submit_for_dest(
 
 	// If translate returned no deliverable messages we may be left with only
 	// the consensus entry — only worth sending on mandatory (rotation) proofs.
-	if batch.len() == 1 && !is_mandatory {
-		tracing::trace!(target: LOG_TARGET,dest = %dest_name, "skipping — consensus-only batch, not mandatory");
+	let rotation_landed = batch.len() == 1 && rotation_landed(&dest, new_set_id).await;
+	if batch.len() == 1 && (!is_mandatory || rotation_landed) {
+		tracing::trace!(target: LOG_TARGET, dest = %dest_name, "skipping consensus-only batch the destination doesn't need");
 		// As above: catch-up rotations already landed on the dest carry
 		// claim-eligible new_epochs; persist them before bailing out.
 		forward_consensus_delivery_claims(
@@ -927,6 +964,23 @@ fn decode_current_set_id_scale(encoded: &[u8]) -> Option<u64> {
 		.map(|s| s.current_authorities.id)
 }
 
+/// The BEEFY authority set the destination's light client is on, `None` when its consensus state
+/// can't be decoded.
+async fn dest_set_id(dest: &Arc<dyn IsmpProvider>) -> Result<Option<u64>, anyhow::Error> {
+	let encoded = dest
+		.query_consensus_state(None, BEEFY_CONSENSUS_STATE_ID)
+		.await
+		.map_err(|err| anyhow::anyhow!("query dest consensus_state: {err:?}"))?;
+	Ok(decode_current_set_id_scale(&encoded))
+}
+
+/// Whether the destination is already on rotation `set_id` or a later one, so sending that
+/// rotation again, as a replay after a restart does, would only cost an empty transaction.
+async fn rotation_landed(dest: &Arc<dyn IsmpProvider>, set_id: Option<u64>) -> bool {
+	let Some(set_id) = set_id else { return false };
+	matches!(dest_set_id(dest).await, Ok(Some(current)) if current >= set_id)
+}
+
 /// If the destination's BEEFY `current_authorities.id` is behind HB's, fetch
 /// every intervening rotation proof and submit them before the current update
 /// lands. Rotations are submitted in chunks of
@@ -955,11 +1009,7 @@ async fn catch_up_rotations(
 	current_set_id: Option<u64>,
 ) -> Result<Vec<NewEpochEvent>, anyhow::Error> {
 	let dest_name = dest.name();
-	let dest_consensus = dest
-		.query_consensus_state(None, BEEFY_CONSENSUS_STATE_ID)
-		.await
-		.map_err(|err| anyhow::anyhow!("query dest consensus_state: {err:?}"))?;
-	let Some(dest_set_id) = decode_current_set_id_scale(&dest_consensus) else {
+	let Some(dest_set_id) = dest_set_id(dest).await? else {
 		tracing::debug!(
 			target: LOG_TARGET,
 			"dest consensus state undecodable; skipping rotation catch-up",
@@ -1271,6 +1321,23 @@ pub async fn initialize(
 
 #[cfg(test)]
 mod tests {
+	use super::{needs_relaying, replay_from, MAX_CURSOR_LAG};
+	use tesseract_primitives::ProofAccepted;
+
+	#[test]
+	fn a_restart_replays_proofs_accepted_since_the_checkpoint() {
+		const CHECKPOINT: u64 = 1_000_000;
+		assert_eq!(replay_from(CHECKPOINT, CHECKPOINT + 50), CHECKPOINT);
+		let finalized = CHECKPOINT + MAX_CURSOR_LAG + 50;
+		assert_eq!(replay_from(CHECKPOINT, finalized), CHECKPOINT + 50);
+
+		let messaging = |height| ProofAccepted { height, new_set_id: None };
+		let rotation = |height| ProofAccepted { height, new_set_id: Some(7) };
+		assert!(needs_relaying(&messaging(CHECKPOINT + 1), CHECKPOINT));
+		assert!(!needs_relaying(&messaging(CHECKPOINT), CHECKPOINT));
+		assert!(needs_relaying(&rotation(CHECKPOINT), CHECKPOINT));
+		assert!(needs_relaying(&rotation(CHECKPOINT - 1), CHECKPOINT));
+	}
 
 	// ---- HYPERBR-2512: canonicalisation of archived BEEFY proofs ----
 

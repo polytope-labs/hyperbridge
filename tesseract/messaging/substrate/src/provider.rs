@@ -15,7 +15,11 @@
 
 //! [`IsmpProvider`] implementation
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+	collections::{BTreeMap, HashMap},
+	sync::Arc,
+	time::Duration,
+};
 
 use anyhow::{anyhow, Error};
 use codec::{Decode, Encode};
@@ -131,23 +135,59 @@ where
 			.state_query_storage(vec![&events_key.0[..]], from_hash, Some(to_hash))
 			.await?;
 
-		let metadata = self.client.metadata();
+		let decode = |events: Vec<u8>, metadata: subxt::Metadata| -> Result<_, anyhow::Error> {
+			let mut proofs = Vec::new();
+			for ev in Events::<C>::decode_from(events, metadata).iter() {
+				let ev = ev?;
+				if ev.pallet_name() == "BeefyConsensusProofs" &&
+					ev.variant_name() == "ProofAccepted"
+				{
+					let fields = ProofAcceptedFields::decode(&mut ev.field_bytes())?;
+					proofs.push(ProofAccepted {
+						height: fields.height,
+						new_set_id: fields.new_set_id,
+					});
+				}
+			}
+			Ok(proofs)
+		};
+
+		// When the first and last blocks were both built by the runtime the cached metadata
+		// describes, so was every block between them. Otherwise each block is decoded with the
+		// metadata of the runtime that built it.
+		let cached_spec = self.client.runtime_version().spec_version;
+		let one_runtime = self.built_by(cursor + 1).await?.0 == cached_spec &&
+			self.built_by(tip).await?.0 == cached_spec;
+		let mut metadatas = BTreeMap::from([(cached_spec, self.client.metadata())]);
+
 		let mut mandatory: Vec<ProofAccepted> = Vec::new();
 		let mut latest_messaging: Option<ProofAccepted> = None;
 		for change in changes {
 			let Some(events_data) = change.changes.into_iter().find_map(|(_, data)| data) else {
 				continue;
 			};
-			let events = Events::<C>::decode_from(events_data.0, metadata.clone());
-			for ev in events.iter() {
-				let ev = ev?;
-				if ev.pallet_name() != "BeefyConsensusProofs" ||
-					ev.variant_name() != "ProofAccepted"
-				{
-					continue;
+			let metadata = if one_runtime {
+				metadatas[&cached_spec].clone()
+			} else {
+				let number: u64 = self
+					.rpc
+					.chain_get_header(Some(change.block))
+					.await?
+					.ok_or_else(|| anyhow!("header for {:?} not found", change.block))?
+					.number()
+					.into();
+				let (spec, parent) = self.built_by(number).await?;
+				match metadatas.get(&spec) {
+					Some(metadata) => metadata.clone(),
+					None => {
+						let raw = self.rpc.state_get_metadata(Some(parent)).await?.into_raw();
+						let metadata = subxt::Metadata::decode(&mut &*raw)?;
+						metadatas.insert(spec, metadata.clone());
+						metadata
+					},
 				}
-				let fields = ProofAcceptedFields::decode(&mut ev.field_bytes())?;
-				let out = ProofAccepted { height: fields.height, new_set_id: fields.new_set_id };
+			};
+			for out in decode(events_data.0, metadata)? {
 				if out.new_set_id.is_some() {
 					mandatory.push(out);
 				} else if latest_messaging.as_ref().map_or(true, |cur| out.height > cur.height) {
@@ -165,7 +205,29 @@ where
 		}
 		Ok(mandatory)
 	}
+
+	/// The spec version of the runtime that built block `number`, and the hash of its parent. A
+	/// node answers runtime queries from a block's post state, which for the block enacting an
+	/// upgrade is already the next runtime, so they are asked at the parent.
+	pub async fn built_by(&self, number: u64) -> Result<(u32, HashFor<C>), anyhow::Error> {
+		let parent_number = number.saturating_sub(1);
+		let parent = self
+			.rpc
+			.chain_get_block_hash(Some(parent_number.into()))
+			.await?
+			.ok_or_else(|| anyhow!("block {parent_number} not found"))?;
+		let spec = self.rpc.state_get_runtime_version(Some(parent)).await?.spec_version;
+		Ok((spec, parent))
+	}
 }
+
+/// Blocks read per `state_queryStorage` call while polling for `ProofAccepted`, so a long replay
+/// never needs one oversized response.
+const PROOF_POLL_CHUNK: u64 = 100;
+
+/// Consecutive failed polls after which the `ProofAccepted` stream ends, so the relayer restarts
+/// instead of retrying the same window in silence.
+const MAX_PROOF_POLL_FAILURES: u32 = 30;
 
 #[async_trait::async_trait]
 impl<C> IsmpProvider for SubstrateClient<C>
@@ -757,64 +819,61 @@ where
 		Ok(Box::pin(stream))
 	}
 
-	async fn proof_accepted_notification(&self) -> Result<BoxStream<ProofAccepted>, anyhow::Error> {
+	async fn proof_accepted_notification(
+		&self,
+		from: Option<u64>,
+	) -> Result<BoxStream<ProofAccepted>, anyhow::Error> {
 		use futures::StreamExt;
 
 		let client = self.clone();
 		let (tx, rx) = tokio::sync::mpsc::channel::<ProofAccepted>(512);
 
-		let initial_height = client.query_finalized_height().await?;
+		let finalized = client.query_finalized_height().await?;
+		let initial_height = from.map_or(finalized, |from| from.min(finalized));
 		let state_machine = client.state_machine;
 
 		tokio::task::spawn(async move {
 			let mut cursor = initial_height;
+			let mut failures = 0;
 			let poll_interval = client.config.poll_interval.unwrap_or(10);
 
 			loop {
 				tokio::time::sleep(Duration::from_secs(poll_interval)).await;
 
-				let tip = match client.query_finalized_height().await {
-					Ok(h) => h,
-					Err(err) => {
-						log::error!(target: crate::LOG_TARGET, "{state_machine:?} proof_accepted: query_finalized_height: {err:?}");
-						continue;
-					},
-				};
-				if tip <= cursor {
-					continue;
+				// The cursor moves past each chunk once its proofs are sent, so a failure only
+				// repeats the chunk it happened in. Waiting on a full channel loses nothing.
+				let polled: Result<(), anyhow::Error> = async {
+					let tip = client.query_finalized_height().await?;
+					while cursor < tip {
+						let to = tip.min(cursor + PROOF_POLL_CHUNK);
+						for proof in client.proof_accepted_in_range(cursor, to).await? {
+							tx.send(proof).await?;
+						}
+						cursor = to;
+					}
+					Ok(())
 				}
+				.await;
 
-				let proofs = match client.proof_accepted_in_range(cursor, tip).await {
-					Ok(p) => p,
+				match polled {
+					Ok(()) => failures = 0,
+					Err(_) if tx.is_closed() => return,
 					Err(err) => {
+						failures += 1;
 						log::error!(
 							target: crate::LOG_TARGET,
-							"{state_machine:?} proof_accepted_in_range({}, {tip}): {err:?}",
+							"{state_machine:?} ProofAccepted poll from {}: {err:?}",
 							cursor + 1,
 						);
-						continue;
-					},
-				};
-
-				// `try_send` so the poller never blocks on a slow
-				// consumer. On `Closed`, the receiver is gone — exit.
-				for proof in proofs {
-					match tx.try_send(proof) {
-						Ok(()) => {},
-						Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-							log::warn!(
+						if failures >= MAX_PROOF_POLL_FAILURES {
+							log::error!(
 								target: crate::LOG_TARGET,
-								"{state_machine:?} ProofAccepted channel full; pausing poll until consumer catches up",
+								"{state_machine:?} ProofAccepted poll failed {failures} times in a row; ending the stream",
 							);
-							break;
-						},
-						Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
 							return;
-						},
-					}
+						}
+					},
 				}
-
-				cursor = tip;
 			}
 		});
 
@@ -1153,6 +1212,53 @@ mod tests {
 				"messaging proof must be the last entry",
 			);
 		}
+	}
+
+	/// Spec 8900 was enacted in Nexus block 13019589, which spec 8800 built, and block 13021007
+	/// emits `Bandwidth.AvailableTiersSet`, a variant 8900 added. `built_by` must name 8800 for the
+	/// enacting block and 8900 for the one after it. A client still on the 8800 metadata and
+	/// runtime version must then decode the dispatch block with the 8900 metadata and find the
+	/// proof accepted for it.
+	///
+	/// Hits a remote RPC, gated with `#[ignore]` so CI skips it. Run with
+	/// `cargo test -p tesseract-substrate -- --ignored stale_metadata`.
+	#[tokio::test]
+	#[ignore]
+	async fn stale_metadata_still_finds_proofs_after_an_upgrade() {
+		const UPGRADE_BLOCK: u64 = 13019589;
+		const DISPATCH_BLOCK: u64 = 13021007;
+		const TIP: u64 = 13021225;
+
+		let config = SubstrateConfig {
+			state_machine: Some(StateMachine::Polkadot(3367)),
+			consensus_state_id: Some("DOT0".to_string()),
+			..gargantua_config("wss://nexus.rpc.polytope.technology")
+		};
+		let client = SubstrateClient::<Hyperbridge>::new(config).await.expect("connect to nexus");
+
+		let (old_spec, old_runtime) = client.built_by(UPGRADE_BLOCK).await.expect("8800 version");
+		let (new_spec, _) = client.built_by(UPGRADE_BLOCK + 1).await.expect("8900 version");
+		assert_eq!((old_spec, new_spec), (8800, 8900));
+
+		let raw = client.rpc.state_get_metadata(Some(old_runtime)).await.expect("8800 metadata");
+		let metadata: subxt::Metadata =
+			codec::Decode::decode(&mut &*raw.into_raw()).expect("decodable metadata");
+		let version =
+			client.rpc.state_get_runtime_version(Some(old_runtime)).await.expect("version");
+		client.client.set_metadata(metadata);
+		client.client.set_runtime_version(subxt::client::RuntimeVersion {
+			spec_version: version.spec_version,
+			transaction_version: version.transaction_version,
+		});
+
+		let proofs = client
+			.proof_accepted_in_range(DISPATCH_BLOCK - 1, TIP)
+			.await
+			.expect("the window decodes despite the stale metadata");
+		assert!(
+			proofs.iter().any(|p| p.height >= DISPATCH_BLOCK),
+			"expected a proof covering block {DISPATCH_BLOCK}, got: {proofs:?}",
+		);
 	}
 
 	// Compile-time nudge so we notice if ProofAccepted's shape drifts.

@@ -571,7 +571,13 @@ pub trait IsmpProvider: ByzantineHandler + Send + Sync {
 	/// Return a stream of [`ProofAccepted`] events emitted by
 	/// `pallet-beefy-consensus-proofs`. Only Hyperbridge runs this pallet — other
 	/// providers fall back to the default implementation which errors.
-	async fn proof_accepted_notification(&self) -> Result<BoxStream<ProofAccepted>, anyhow::Error> {
+	///
+	/// The stream reads blocks after `from`, or after the finalized head when it is `None`, so
+	/// proofs accepted while the relayer was down can be replayed.
+	async fn proof_accepted_notification(
+		&self,
+		_from: Option<u64>,
+	) -> Result<BoxStream<ProofAccepted>, anyhow::Error> {
 		Err(anyhow!(
 			"proof_accepted_notification is only supported on Hyperbridge substrate clients"
 		))

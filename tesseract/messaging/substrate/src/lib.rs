@@ -148,6 +148,38 @@ pub struct SubstrateClient<C: subxt::Config> {
 	>,
 	/// Substrate config
 	config: SubstrateConfig,
+	/// Keeps the metadata current until the last clone of the client is dropped.
+	runtime_updater: Arc<RuntimeUpdater>,
+}
+
+/// Follows runtime upgrades so the client's metadata and runtime version stay current. subxt
+/// already resubscribes when the socket drops, so the updater only starts again after an error,
+/// backing off up to [`RuntimeUpdater::MAX_BACKOFF`]. It stops when dropped.
+struct RuntimeUpdater(tokio::task::AbortHandle);
+
+impl RuntimeUpdater {
+	const MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(600);
+
+	fn spawn<C: subxt::Config>(client: &OnlineClient<C>) -> Self {
+		let updater = client.updater();
+		let task = tokio::spawn(async move {
+			let mut backoff = std::time::Duration::from_secs(5);
+			loop {
+				if let Err(err) = updater.perform_runtime_updates().await {
+					log::warn!(target: LOG_TARGET, "runtime update subscription failed: {err:?}");
+				}
+				tokio::time::sleep(backoff).await;
+				backoff = (backoff * 2).min(Self::MAX_BACKOFF);
+			}
+		});
+		Self(task.abort_handle())
+	}
+}
+
+impl Drop for RuntimeUpdater {
+	fn drop(&mut self) {
+		self.0.abort();
+	}
 }
 
 impl<C> SubstrateClient<C>
@@ -164,6 +196,7 @@ where
 		let (client, rpc_client) =
 			subxt_utils::client::ws_client::<C>(&config.rpc_ws, max_rpc_payload_size).await?;
 		let rpc = LegacyRpcMethods::<C>::new(rpc_client.clone());
+
 		// If latest height of the state machine on the counterparty is not provided in config
 		// Set it to the latest parachain height
 		let initial_height = if let Some(initial_height) = config.initial_height {
@@ -191,7 +224,10 @@ where
 		let mut consensus_state_id: ConsensusStateId = Default::default();
 		consensus_state_id.copy_from_slice(config.consensus_state_id.expect("Resolved").as_bytes());
 
+		let runtime_updater = Arc::new(RuntimeUpdater::spawn(&client));
+
 		Ok(Self {
+			runtime_updater,
 			client,
 			rpc,
 			rpc_client,
@@ -277,6 +313,7 @@ impl<C: subxt::Config> Clone for SubstrateClient<C> {
 			max_concurent_queries: self.max_concurent_queries,
 			state_machine_update_sender: self.state_machine_update_sender.clone(),
 			config: self.config.clone(),
+			runtime_updater: self.runtime_updater.clone(),
 		}
 	}
 }

@@ -108,6 +108,24 @@ impl ValidatorSet {
 	pub fn has_quorum(&self, signed_power: u64) -> bool {
 		(signed_power as u128) * 3 > (self.total_voting_power as u128) * 2
 	}
+
+	/// Whether `signed_power` is enough for the set to vouch for a block:
+	/// strictly more than 1/3 of the total voting power, so that with fewer
+	/// than 1/3 of the set malicious at least one signer is honest.
+	pub fn vouches(&self, signed_power: u64) -> bool {
+		(signed_power as u128) * 3 > self.total_voting_power as u128
+	}
+
+	/// Whether the set is what [`Self::new`] builds from its own validators:
+	/// each keyed by the address its public key derives, with the total their
+	/// summed power. A set decoded from storage is not otherwise checked.
+	pub fn is_well_formed<H: Keccak256>(&self) -> bool {
+		let rebuilt =
+			Self::new(self.validators.values().map(|validator| {
+				Validator::new::<H>(validator.public_key, validator.voting_power)
+			}));
+		rebuilt.as_ref() == Some(self)
+	}
 }
 
 /// A single validator's precommit signature within a commit certificate.

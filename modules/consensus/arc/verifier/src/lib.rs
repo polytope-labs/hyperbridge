@@ -25,16 +25,22 @@
 //!
 //! That only proves finality if the parent is itself a block of the chain.
 //! Either it is the block the client last finalized, or the update skips ahead
-//! and the client's trusted validator set has to vouch for the block with a
-//! quorum of its own signatures in the same certificate.
+//! and the client's trusted validator set has to vouch for the block:
+//! validators holding more than 1/3 of its voting power must have signed the
+//! same certificate. With fewer than 1/3 of that set malicious, one of those
+//! signers is honest, and an honest validator only signs a block built on the
+//! chain.
 //!
-//! Two properties of Arc that this verifier depends on and cannot check:
+//! Properties of Arc that this verifier depends on and cannot check:
 //!
 //! - Precommit sign-bytes carry no chain id. A validator key used on two Arc networks signs
 //!   interchangeably for both, so the networks' validator keys must stay disjoint.
-//! - A block hash is `keccak256` of the standard Ethereum header encoding. A hardfork that changes
-//!   the header layout has to be mirrored here before it activates, or every update fails the hash
-//!   check.
+//! - The sign-bytes are the SSZ encoding in [`arc_primitives::precommit_sign_bytes`], and a block
+//!   hash is `keccak256` of the standard Ethereum header encoding. A hardfork that changes either
+//!   has to be mirrored here before it activates, or every update is rejected.
+//! - The validator set is read from the ValidatorRegistry's storage at the slots in
+//!   [`arc_primitives::registry`]. The registry sits behind an upgradeable proxy, so an upgrade
+//!   that moves those slots has to be mirrored here as well.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
@@ -135,41 +141,76 @@ fn verify_signers(
 	certificate: &CommitCertificate,
 	signing_validators: impl FnOnce() -> Result<ValidatorSet, Error>,
 ) -> Result<ValidatorSet, Error> {
+	let trusted_validators = &trusted_state.current_validators;
+
 	// The parent is on the chain when it is the block the client last
 	// finalized. Otherwise the trusted set has to vouch for the block.
 	let adjacent = parent_hash == trusted_state.finalized_hash;
-	if !adjacent {
-		verify_certificate(&trusted_state.current_validators, certificate).map_err(
-			|e| match e {
-				Error::InsufficientVotingPower { signed, total } =>
-					Error::InsufficientTrustedPower { signed, total },
-				other => other,
-			},
-		)?;
-	}
+	let vouching_power =
+		if adjacent { None } else { Some(verify_vouching(trusted_validators, certificate)?) };
 
 	let signing_validators = signing_validators()?;
 
-	// A vouching quorum of an identical set is already the signing set's.
-	if adjacent || signing_validators != trusted_state.current_validators {
-		verify_certificate(&signing_validators, certificate)?;
+	// The power counted for vouching is the signing set's own when the two
+	// sets are the same.
+	let signed = match vouching_power {
+		Some(power) if signing_validators == *trusted_validators => power,
+		_ => signed_voting_power(&signing_validators, certificate)?,
+	};
+	if !signing_validators.has_quorum(signed) {
+		return Err(Error::InsufficientVotingPower {
+			signed,
+			total: signing_validators.total_voting_power,
+		});
 	}
 
 	Ok(signing_validators)
 }
 
 /// Verify that a commit certificate carries a quorum of `validators`: valid
-/// signatures over the reconstructed precommit sign-bytes from validators
-/// holding strictly more than 2/3 of the set's voting power.
+/// signatures from validators holding strictly more than 2/3 of the set's
+/// voting power.
+pub fn verify_certificate(
+	validators: &ValidatorSet,
+	certificate: &CommitCertificate,
+) -> Result<(), Error> {
+	let signed = signed_voting_power(validators, certificate)?;
+	if !validators.has_quorum(signed) {
+		return Err(Error::InsufficientVotingPower { signed, total: validators.total_voting_power });
+	}
+
+	Ok(())
+}
+
+/// Verify that `validators` vouch for the block a certificate commits to:
+/// valid signatures from validators holding strictly more than 1/3 of the
+/// set's voting power. Returns the voting power that signed.
+pub fn verify_vouching(
+	validators: &ValidatorSet,
+	certificate: &CommitCertificate,
+) -> Result<u64, Error> {
+	let signed = signed_voting_power(validators, certificate)?;
+	if !validators.vouches(signed) {
+		return Err(Error::InsufficientTrustedPower {
+			signed,
+			total: validators.total_voting_power,
+		});
+	}
+
+	Ok(signed)
+}
+
+/// The voting power of `validators` behind a certificate: the power of every
+/// member with a valid signature over the reconstructed precommit sign-bytes.
 ///
 /// Signatures from addresses outside `validators` carry no weight. They are
 /// expected whenever the certificate was signed by a different set than the
 /// one being checked, and a relayer could always strip them, so rejecting the
 /// certificate over them would add nothing.
-pub fn verify_certificate(
+pub fn signed_voting_power(
 	validators: &ValidatorSet,
 	certificate: &CommitCertificate,
-) -> Result<(), Error> {
+) -> Result<u64, Error> {
 	let mut seen = BTreeSet::new();
 	let mut signed_power = 0u64;
 
@@ -195,14 +236,7 @@ pub fn verify_certificate(
 		signed_power = signed_power.saturating_add(validator.voting_power);
 	}
 
-	if !validators.has_quorum(signed_power) {
-		return Err(Error::InsufficientVotingPower {
-			signed: signed_power,
-			total: validators.total_voting_power,
-		});
-	}
-
-	Ok(())
+	Ok(signed_power)
 }
 
 /// Verify the ValidatorRegistry account proof against `state_root` and return
@@ -538,6 +572,61 @@ mod tests {
 
 		let mut cert = certificate();
 		cert.commit_signatures = pairs.iter().map(|pair| sign(pair, &cert)).collect();
+
+		assert!(verify_signers(&trusted, OTHER_PARENT_HASH, &cert, || Ok(signing)).is_ok());
+	}
+
+	#[test]
+	fn vouching_takes_more_than_a_third_of_the_trusted_set() {
+		let (pairs, validators): (Vec<_>, Vec<_>) =
+			(1..=5u8).map(|seed| validator(seed, 1)).unzip();
+		let trusted = trusted_state(&validators[..3]);
+
+		// One trusted validator of three signs: exactly 1/3, not more.
+		let signing = ValidatorSet::new([
+			validators[0].clone(),
+			validators[3].clone(),
+			validators[4].clone(),
+		])
+		.unwrap();
+		let mut cert = certificate();
+		cert.commit_signatures =
+			[0, 3, 4].iter().map(|&i| sign(&pairs[i], &cert)).collect::<Vec<_>>();
+		assert!(matches!(
+			verify_signers(&trusted, OTHER_PARENT_HASH, &cert, || Ok(signing)),
+			Err(Error::InsufficientTrustedPower { signed: 1, total: 3 })
+		));
+
+		// Two of three do.
+		let signing = ValidatorSet::new([
+			validators[0].clone(),
+			validators[1].clone(),
+			validators[3].clone(),
+			validators[4].clone(),
+		])
+		.unwrap();
+		cert.commit_signatures =
+			[0, 1, 3, 4].iter().map(|&i| sign(&pairs[i], &cert)).collect::<Vec<_>>();
+		assert!(verify_signers(&trusted, OTHER_PARENT_HASH, &cert, || Ok(signing)).is_ok());
+	}
+
+	#[test]
+	fn a_bare_quorum_of_a_grown_set_still_vouches() {
+		// Twenty-four validators of power 1000, then one of power 1 joins.
+		let (pairs, validators): (Vec<_>, Vec<_>) = (1..=25u8)
+			.map(|seed| validator(seed, if seed == 25 { 1 } else { 1000 }))
+			.unzip();
+		let trusted = trusted_state(&validators[..24]);
+		let signing = ValidatorSet::new(validators).unwrap();
+
+		// 16001 of 24001 is a quorum of the new set, but only 16000 of the
+		// trusted 24000: exactly 2/3 of it.
+		let mut cert = certificate();
+		cert.commit_signatures = pairs[..16]
+			.iter()
+			.chain(&pairs[24..])
+			.map(|pair| sign(pair, &cert))
+			.collect::<Vec<_>>();
 
 		assert!(verify_signers(&trusted, OTHER_PARENT_HASH, &cert, || Ok(signing)).is_ok());
 	}

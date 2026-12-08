@@ -41,7 +41,9 @@ pub enum Error {
 	},
 
 	/// The certificate's block hash does not match the supplied header
-	#[error("Certificate block hash {certificate} does not match computed header hash {computed}")]
+	#[error(
+		"Certificate block hash {certificate:?} does not match computed header hash {computed:?}"
+	)]
 	BlockHashMismatch {
 		/// Block hash committed to by the certificate
 		certificate: H256,
@@ -50,7 +52,9 @@ pub enum Error {
 	},
 
 	/// The supplied parent header is not the parent the header commits to
-	#[error("Header parent hash {header} does not match computed parent header hash {computed}")]
+	#[error(
+		"Header parent hash {header:?} does not match computed parent header hash {computed:?}"
+	)]
 	ParentHashMismatch {
 		/// Parent hash committed to by the header
 		header: H256,
@@ -59,14 +63,14 @@ pub enum Error {
 	},
 
 	/// A validator signed the certificate more than once
-	#[error("Duplicate commit signature from {address}")]
+	#[error("Duplicate commit signature from {address:?}")]
 	DuplicateVote {
 		/// The offending validator address
 		address: H160,
 	},
 
 	/// A commit signature failed ed25519 verification
-	#[error("Invalid signature from validator {address}")]
+	#[error("Invalid signature from validator {address:?}")]
 	InvalidSignature {
 		/// The validator whose signature failed
 		address: H160,
@@ -83,7 +87,7 @@ pub enum Error {
 	},
 
 	/// The block skips ahead of the trusted height and the trusted validator
-	/// set's signatures on it do not amount to more than 2/3 of its voting
+	/// set's signatures on it do not amount to more than 1/3 of its voting
 	/// power, so nothing the client trusts vouches for it
 	#[error("Insufficient trusted voting power: signed {signed}, total {total}")]
 	InsufficientTrustedPower {

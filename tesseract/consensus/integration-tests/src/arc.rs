@@ -94,7 +94,7 @@ async fn arc_host() -> Result<ArcHost, anyhow::Error> {
 
 	let host_config = ArcHostConfig {
 		consensus_update_frequency: Some(10),
-		rpc_url,
+		rpc_url: Some(rpc_url),
 		certificate_rpc_url: Some(endpoint("ARC_CERT_RPC_URL", DEFAULT_ARC_TESTNET_RPC)),
 		unbonding_period_secs: None,
 	};
@@ -138,9 +138,12 @@ async fn arc_initial_consensus_state() -> Result<(), anyhow::Error> {
 	// The commitment must describe the header the consensus state trusts,
 	// otherwise the first update is verified against a state root nothing
 	// vouched for.
+	let header = host.prover.fetch_header(state.finalized_height).await?;
+	assert_eq!(arc_prover::header_hash(&header), state.finalized_hash);
+	assert_eq!(state.finalized_timestamp, header.timestamp);
 	assert_eq!(commitment.height, state.finalized_height);
-	assert_ne!(commitment.commitment.state_root, H256::zero());
-	assert!(commitment.commitment.timestamp > 0);
+	assert_eq!(commitment.commitment.state_root, header.state_root);
+	assert_eq!(commitment.commitment.timestamp, header.timestamp);
 
 	log::info!(
 		"initial consensus state at height {} with {} validators (total power {})",

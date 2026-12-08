@@ -20,4 +20,3 @@ tesseract-evm = { workspace = true }
 tesseract-primitives = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 geth-primitives = { workspace = true, default-features = true }
-primitive-types = { workspace = true, default-features = true }

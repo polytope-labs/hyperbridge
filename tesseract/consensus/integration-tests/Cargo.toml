@@ -58,6 +58,7 @@ ismp-pharos = { workspace = true }
 pharos-primitives = { workspace = true }
 ismp-arc = { workspace = true, default-features = true }
 arc-primitives = { workspace = true, default-features = true }
+arc-prover = { workspace = true, default-features = true }
 
 [dependencies.polkadot-sdk]
 workspace = true

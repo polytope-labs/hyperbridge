@@ -25,7 +25,7 @@ use arc_primitives::{
 };
 use arc_verifier::{verify_arc_update, verify_finality};
 use codec::{Decode, Encode};
-use core::marker::PhantomData;
+use core::{marker::PhantomData, time::Duration};
 use evm_state_machine::EvmStateMachine;
 use ismp::{
 	consensus::{
@@ -52,6 +52,8 @@ pub struct ConsensusState {
 	pub finalized_height: u64,
 	/// The hash of the latest finalized header
 	pub finalized_hash: H256,
+	/// The timestamp of the latest finalized header, in seconds
+	pub finalized_timestamp: u64,
 	/// The Arc EVM chain id
 	pub chain_id: u32,
 }
@@ -64,6 +66,23 @@ impl From<ConsensusState> for VerifierState {
 			finalized_hash: state.finalized_hash,
 		}
 	}
+}
+
+/// Decode the stored consensus state.
+///
+/// Its validator set is rebuilt and compared: a state created by governance
+/// never went through verification, and a set with a wrong total or wrong
+/// keys would skew every threshold counted against it.
+fn decode_trusted_state<H: IsmpHost>(encoded: &[u8]) -> Result<ConsensusState, Error> {
+	let consensus_state = ConsensusState::decode(&mut &encoded[..]).map_err(|e| {
+		Error::AnyHow(anyhow::anyhow!("Cannot decode trusted consensus state: {:?}", e).into())
+	})?;
+
+	if !consensus_state.current_validators.is_well_formed::<H>() {
+		return Err(Error::Custom("Trusted validator set is malformed".to_string()));
+	}
+
+	Ok(consensus_state)
 }
 
 /// The Arc consensus client.
@@ -86,7 +105,7 @@ impl<H: IsmpHost + Send + Sync + Default + 'static, T: pallet_ismp_host_executiv
 {
 	fn verify_consensus(
 		&self,
-		_host: &dyn IsmpHost,
+		host: &dyn IsmpHost,
 		consensus_state_id: ConsensusStateId,
 		trusted_consensus_state: Vec<u8>,
 		proof: Vec<u8>,
@@ -94,12 +113,26 @@ impl<H: IsmpHost + Send + Sync + Default + 'static, T: pallet_ismp_host_executiv
 		let update = VerifierStateUpdate::decode(&mut &proof[..])
 			.map_err(|e| Error::AnyHow(anyhow::anyhow!("{:?}", e).into()))?;
 
-		let consensus_state =
-			ConsensusState::decode(&mut &trusted_consensus_state[..]).map_err(|e| {
-				Error::AnyHow(
-					anyhow::anyhow!("Cannot decode trusted consensus state: {:?}", e).into(),
-				)
-			})?;
+		let consensus_state = decode_trusted_state::<H>(&trusted_consensus_state)?;
+
+		// The host expires a client by the time since its last update, which
+		// says nothing about how old the block being built on is: real blocks
+		// fed in slowly would keep a client alive while the validators it
+		// trusts recede into the past.
+		let unbonding_period = host
+			.unbonding_period(consensus_state_id)
+			.ok_or(Error::UnnbondingPeriodNotConfigured { consensus_state_id })?;
+		let trusted_age = host
+			.timestamp()
+			.saturating_sub(Duration::from_secs(consensus_state.finalized_timestamp));
+		if trusted_age >= unbonding_period {
+			return Err(Error::Custom(format!(
+				"Trusted block {} is {}s old, past the unbonding period of {}s",
+				consensus_state.finalized_height,
+				trusted_age.as_secs(),
+				unbonding_period.as_secs()
+			)));
+		}
 
 		let trusted_state: VerifierState = consensus_state.clone().into();
 
@@ -119,6 +152,7 @@ impl<H: IsmpHost + Send + Sync + Default + 'static, T: pallet_ismp_host_executiv
 			current_validators: new_state.current_validators,
 			finalized_height: new_state.finalized_height,
 			finalized_hash: new_state.finalized_hash,
+			finalized_timestamp: update.header.timestamp,
 			chain_id: consensus_state.chain_id,
 		};
 
@@ -158,12 +192,7 @@ impl<H: IsmpHost + Send + Sync + Default + 'static, T: pallet_ismp_host_executiv
 			return Err(Error::Custom("Invalid fraud proof: identical block hashes".to_string()));
 		}
 
-		let consensus_state =
-			ConsensusState::decode(&mut &trusted_consensus_state[..]).map_err(|e| {
-				Error::AnyHow(
-					anyhow::anyhow!("Cannot decode trusted consensus state: {:?}", e).into(),
-				)
-			})?;
+		let consensus_state = decode_trusted_state::<H>(&trusted_consensus_state)?;
 
 		// Each block must be final by the same rule an update is held to: a
 		// quorum of the set that signs its height. Precommits from a round

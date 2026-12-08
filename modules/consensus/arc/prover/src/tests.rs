@@ -21,6 +21,9 @@
 //!   like Alchemy don't proxy `arc_getCertificate`).
 //! - `ARC_CERT_RPC_URL`: endpoint serving `arc_getCertificate` (defaults to the same drpc endpoint,
 //!   which proxies the consensus node).
+//! - `ARC_HISTORICAL_RPC_URL`: endpoint with a historical `eth_getProof` window that also serves
+//!   `arc_getCertificate` (e.g. Dwellir's Arc mainnet). There is no public default, so
+//!   `test_arc_historical_consensus_client` skips itself when this is unset or empty.
 
 use crate::{header_hash, ArcProver, Keccak256Hasher};
 use arc_verifier::verify_arc_update;
@@ -33,14 +36,15 @@ const DEFAULT_ARC_TESTNET_RPC: &str = "https://arc-testnet.drpc.org";
 /// How many consecutive updates to follow.
 const UPDATES_TO_FOLLOW: u64 = 5;
 
-/// Read an endpoint override, treating an unset or empty variable as absent so
-/// that CI passing through an unconfigured secret still falls back to the
-/// public endpoint.
+/// Read an endpoint variable, treating an unset or empty one as absent so that
+/// CI passing through an unconfigured secret behaves like no override at all.
+fn env_endpoint(var: &str) -> Option<String> {
+	std::env::var(var).ok().filter(|url| !url.trim().is_empty())
+}
+
+/// Read an endpoint override, falling back to the public testnet endpoint.
 fn endpoint(var: &str) -> String {
-	std::env::var(var)
-		.ok()
-		.filter(|url| !url.trim().is_empty())
-		.unwrap_or_else(|| DEFAULT_ARC_TESTNET_RPC.to_string())
+	env_endpoint(var).unwrap_or_else(|| DEFAULT_ARC_TESTNET_RPC.to_string())
 }
 
 fn prover() -> Result<ArcProver, anyhow::Error> {
@@ -126,7 +130,7 @@ async fn test_arc_consensus_client() -> Result<(), anyhow::Error> {
 async fn test_arc_historical_consensus_client() -> Result<(), anyhow::Error> {
 	init_tracing();
 
-	let Ok(rpc_url) = std::env::var("ARC_HISTORICAL_RPC_URL") else {
+	let Some(rpc_url) = env_endpoint("ARC_HISTORICAL_RPC_URL") else {
 		eprintln!(
 			"skipping test_arc_historical_consensus_client: set ARC_HISTORICAL_RPC_URL to an \
 			 endpoint with a historical eth_getProof window"

@@ -23,6 +23,7 @@ pub(crate) const CLAIM_INTERVAL_SECS: u64 = 600;
 pub mod events;
 pub mod fees;
 mod get_requests;
+pub mod metrics;
 pub mod outbound;
 pub mod outbound_claim;
 pub mod outbound_request_claim;
@@ -513,6 +514,11 @@ async fn handle_update(
 		);
 
 		let res = chain_a.submit(messages.clone(), coprocessor).await;
+		metrics::submitted(
+			chain_b.state_machine_id().state_id,
+			chain_a.state_machine_id().state_id,
+			res.as_ref(),
+		);
 		match res {
 			Ok(TxResult { receipts, unsuccessful, new_epochs: _ }) => {
 				// Deliveries to hyperbridge itself are not accumulated, hyperbridge is

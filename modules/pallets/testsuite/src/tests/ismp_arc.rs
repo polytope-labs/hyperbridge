@@ -185,23 +185,24 @@ async fn test_ismp_arc_rejects_mismatched_header() {
 		.expect("Failed to bootstrap the trusted state");
 
 	let mut update = prover.fetch_latest_update().await.expect("Failed to fetch an update");
-	// Swap in the parent header while leaving the certificate untouched.
-	let parent = prover
-		.rpc
-		.get_block_by_number(update.certificate.height - 1)
-		.await
-		.expect("Failed to fetch the parent header");
-	assert_ne!(header_hash(&parent), update.certificate.block_hash);
-	update.header = parent;
+	// Alter a field the height check doesn't look at, leaving the certificate
+	// untouched.
+	update.header.extra_data.push(0);
+	assert_ne!(header_hash(&update.header), update.certificate.block_hash);
 
 	let host = Ismp::default();
-	let result = client().verify_consensus(
-		&host,
-		ARC_CONSENSUS_CLIENT_ID,
-		consensus_state(trusted.current_validators, trusted.finalized_height).encode(),
-		update.encode(),
+	let error = client()
+		.verify_consensus(
+			&host,
+			ARC_CONSENSUS_CLIENT_ID,
+			consensus_state(trusted.current_validators, trusted.finalized_height).encode(),
+			update.encode(),
+		)
+		.expect_err("an update whose header doesn't match the certificate must fail");
+	assert!(
+		format!("{error:?}").contains("does not match computed header hash"),
+		"expected a block hash mismatch, got {error:?}"
 	);
-	assert!(result.is_err(), "an update whose header doesn't match the certificate must fail");
 }
 
 /// Two certificates at different heights aren't equivocation.

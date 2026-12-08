@@ -1623,6 +1623,7 @@ dependencies = [
  "geth-primitives",
  "ismp",
  "log",
+ "parity-scale-codec",
  "polkadot-sdk",
  "primitive-types 0.13.1",
  "thiserror 2.0.18",

@@ -37,4 +37,5 @@ std = [
 ]
 
 [dev-dependencies]
+codec = { workspace = true }
 polkadot-sdk = { workspace = true, features = ["sp-io", "sp-core", "std"] }

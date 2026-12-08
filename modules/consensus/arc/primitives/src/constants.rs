@@ -40,5 +40,8 @@ pub const VALIDATOR_REGISTRY_STORAGE_SLOT: H256 =
 /// (`Unknown = 0, Registered = 1, Active = 2`).
 pub const VALIDATOR_STATUS_ACTIVE: u8 = 2;
 
+/// Arc mainnet EVM chain id.
+pub const ARC_MAINNET_CHAIN_ID: u32 = 5042;
+
 /// Arc testnet EVM chain id.
 pub const ARC_TESTNET_CHAIN_ID: u32 = 5042002;

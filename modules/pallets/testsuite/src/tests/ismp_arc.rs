@@ -17,7 +17,8 @@
 
 use crate::runtime::{Ismp, Test};
 use arc_primitives::{
-	CommitCertificate, ValidatorSet, ValidatorSetProof, VerifierStateUpdate, ARC_TESTNET_CHAIN_ID,
+	CommitCertificate, ValidatorSet, ValidatorSetProof, VerifierStateUpdate, ARC_MAINNET_CHAIN_ID,
+	ARC_TESTNET_CHAIN_ID,
 };
 use arc_prover::{header_hash, ArcProver};
 use codec::Encode;
@@ -233,6 +234,7 @@ fn test_arc_fraud_proof_rejects_identical_block_hashes() {
 #[test]
 fn test_arc_state_machine_dispatch() {
 	assert!(client().state_machine(StateMachine::Evm(ARC_TESTNET_CHAIN_ID)).is_ok());
+	assert!(client().state_machine(StateMachine::Evm(ARC_MAINNET_CHAIN_ID)).is_ok());
 	assert!(client().state_machine(StateMachine::Evm(1)).is_err());
 	assert!(client().state_machine(StateMachine::Polkadot(2000)).is_err());
 }

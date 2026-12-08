@@ -20,7 +20,9 @@
 extern crate alloc;
 
 use alloc::{boxed::Box, collections::BTreeMap, format, string::ToString, vec, vec::Vec};
-use arc_primitives::{ValidatorSet, VerifierState, VerifierStateUpdate, ARC_TESTNET_CHAIN_ID};
+use arc_primitives::{
+	ValidatorSet, VerifierState, VerifierStateUpdate, ARC_MAINNET_CHAIN_ID, ARC_TESTNET_CHAIN_ID,
+};
 use arc_verifier::{verify_arc_update, verify_certificate};
 use codec::{Decode, Encode};
 use core::marker::PhantomData;
@@ -187,7 +189,7 @@ impl<H: IsmpHost + Send + Sync + Default + 'static, T: pallet_ismp_host_executiv
 
 	fn state_machine(&self, id: StateMachine) -> Result<Box<dyn StateMachineClient>, Error> {
 		match id {
-			StateMachine::Evm(chain_id) if chain_id == ARC_TESTNET_CHAIN_ID =>
+			StateMachine::Evm(ARC_MAINNET_CHAIN_ID | ARC_TESTNET_CHAIN_ID) =>
 				Ok(Box::new(<EvmStateMachine<H, T>>::default())),
 			state_machine =>
 				Err(Error::Custom(format!("Unsupported state machine: {state_machine:?}"))),

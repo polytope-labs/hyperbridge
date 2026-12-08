@@ -91,8 +91,9 @@ pub enum ProverError {
 		upper: u64,
 	},
 
-	/// The node cannot serve `eth_getProof` at the requested historical height
-	/// (reth's proof window, or a provider without historical state)
+	/// The node cannot serve state (`eth_getProof`, `eth_getStorageAt`) at the
+	/// requested historical height (reth's proof window, or a provider without
+	/// historical state)
 	#[error("Historical proofs unavailable at height {height}: {message}")]
 	HistoricalProofsUnavailable {
 		/// The requested height

@@ -285,7 +285,9 @@ impl ArcRpcClient {
 		slot: H256,
 		block_number: u64,
 	) -> Result<H256, ProverError> {
-		self.get_storage_at_block(address, slot, format!("0x{block_number:x}")).await
+		self.get_storage_at_block(address, slot, format!("0x{block_number:x}"))
+			.await
+			.map_err(historical_state_unavailable(block_number))
 	}
 
 	/// Read a storage slot at the node's latest block.
@@ -328,16 +330,7 @@ impl ArcRpcClient {
 	) -> Result<RpcAccountProof, ProverError> {
 		self.get_proof_at_block(address, storage_keys, format!("0x{block_number:x}"))
 			.await
-			.map_err(|e| match e {
-				// reth: "distance to target block exceeds maximum proof
-				// window"; drpc: "Unknown state". Both mean the node can't
-				// prove at this height, so callers can fall back to
-				// `"latest"`-anchored capture.
-				ProverError::RpcError { message, .. }
-					if message.contains("proof window") || message.contains("Unknown state") =>
-					ProverError::HistoricalProofsUnavailable { height: block_number, message },
-				other => other,
-			})
+			.map_err(historical_state_unavailable(block_number))
 	}
 
 	/// Fetch account and storage proofs at the node's latest block.
@@ -362,6 +355,19 @@ impl ArcRpcClient {
 	) -> Result<RpcAccountProof, ProverError> {
 		let keys_hex: Vec<String> = storage_keys.iter().map(|k| format!("0x{k:x}")).collect();
 		self.call("eth_getProof", (format!("0x{address:x}"), keys_hex, block)).await
+	}
+}
+
+/// Providers word their refusal to serve state at an explicit height
+/// differently (reth: "distance to target block exceeds maximum proof window",
+/// drpc: "Unknown state"), so any error object answering such a query is taken
+/// as that refusal and callers can fall back to the `"latest"`-anchored
+/// capture. Transport failures are passed through.
+fn historical_state_unavailable(height: u64) -> impl Fn(ProverError) -> ProverError {
+	move |error| match error {
+		ProverError::RpcError { message, .. } =>
+			ProverError::HistoricalProofsUnavailable { height, message },
+		other => other,
 	}
 }
 

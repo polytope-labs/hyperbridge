@@ -45,6 +45,10 @@ pub enum ProverError {
 	#[error("Provider error: {0}")]
 	ProviderError(String),
 
+	/// The node did not answer within the request timeout
+	#[error("RPC request {0} timed out")]
+	Timeout(&'static str),
+
 	/// The requested block does not exist
 	#[error("Block {0} not found")]
 	BlockNotFound(u64),

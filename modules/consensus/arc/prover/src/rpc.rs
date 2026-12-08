@@ -29,7 +29,26 @@ use ethabi::ethereum_types::H64;
 use geth_primitives::CodecHeader;
 use primitive_types::{H160, H256, U256};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::{
+	future::IntoFuture,
+	sync::atomic::{AtomicU64, Ordering},
+	time::Duration,
+};
+
+/// Upper bound on a single RPC round trip. Without one, a connection that
+/// stalls would park the relayer's consensus task indefinitely.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Await an alloy provider call, bounded by [`REQUEST_TIMEOUT`].
+async fn bounded<T, E: ToString>(
+	method: &'static str,
+	request: impl IntoFuture<Output = Result<T, E>>,
+) -> Result<T, ProverError> {
+	tokio::time::timeout(REQUEST_TIMEOUT, request)
+		.await
+		.map_err(|_| ProverError::Timeout(method))?
+		.map_err(|e| ProverError::ProviderError(e.to_string()))
+}
 
 /// JSON-RPC request structure.
 #[derive(Debug, Serialize)]
@@ -163,7 +182,7 @@ impl ArcRpcClient {
 		Ok(Self {
 			endpoint,
 			certificate_endpoint: certificate_endpoint.into(),
-			client: reqwest::Client::new(),
+			client: reqwest::Client::builder().timeout(REQUEST_TIMEOUT).build()?,
 			provider,
 			request_id: AtomicU64::new(1),
 		})
@@ -207,20 +226,17 @@ impl ArcRpcClient {
 
 	/// Fetch the latest block number.
 	pub async fn get_block_number(&self) -> Result<u64, ProverError> {
-		self.provider
-			.get_block_number()
-			.await
-			.map_err(|e| ProverError::ProviderError(e.to_string()))
+		bounded("eth_blockNumber", self.provider.get_block_number()).await
 	}
 
 	/// Fetch a block header by number, converting the response to [`CodecHeader`].
 	pub async fn get_block_by_number(&self, block_number: u64) -> Result<CodecHeader, ProverError> {
-		let block = self
-			.provider
-			.get_block_by_number(BlockNumberOrTag::Number(block_number))
-			.await
-			.map_err(|e| ProverError::ProviderError(e.to_string()))?
-			.ok_or(ProverError::BlockNotFound(block_number))?;
+		let block = bounded(
+			"eth_getBlockByNumber",
+			self.provider.get_block_by_number(BlockNumberOrTag::Number(block_number)),
+		)
+		.await?
+		.ok_or(ProverError::BlockNotFound(block_number))?;
 
 		let h = &block.header.inner;
 

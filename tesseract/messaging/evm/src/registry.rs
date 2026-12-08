@@ -48,6 +48,7 @@ pub fn consensus_state_id_for_chain_id(chain_id: u64) -> Option<&'static str> {
 		100 => "GNO0",       // Gnosis
 		1868 => "ETH0",      // Soneium (L2 of Ethereum)
 		420420419 => "DOT0", // Polkadot Hub
+		5042 => "ARCC",      // Arc
 
 		_ => return None,
 	};

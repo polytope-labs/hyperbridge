@@ -34,6 +34,9 @@ use tesseract_primitives::{IsmpHost, IsmpProvider};
 
 mod notification;
 
+/// Default unbonding period, matching the Tendermint host's.
+const DEFAULT_UNBONDING_PERIOD: u64 = 82 * 3600;
+
 /// Host configuration for the Arc relayer
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArcHostConfig {
@@ -44,7 +47,10 @@ pub struct ArcHostConfig {
 	/// JSON-RPC URL serving `arc_getCertificate`, when `rpc_url` (e.g. a
 	/// third-party provider) doesn't proxy Arc's custom namespace
 	pub certificate_rpc_url: Option<String>,
-	/// Unbonding period in seconds for CreateConsensusState
+	/// Unbonding period in seconds for CreateConsensusState. Arc validators
+	/// post no bond, so this is purely how long the client may go without an
+	/// update before it expires: the window in which validators that have
+	/// since left the set could still sign for a client that hasn't caught up.
 	pub unbonding_period_secs: Option<u64>,
 }
 
@@ -179,7 +185,7 @@ impl IsmpHost for ArcHost {
 			consensus_state: initial_consensus_state.encode(),
 			consensus_client_id: ismp_arc::ARC_CONSENSUS_CLIENT_ID,
 			consensus_state_id: self.consensus_state_id,
-			unbonding_period: self.host.unbonding_period_secs.unwrap_or(14 * 24 * 3600),
+			unbonding_period: self.host.unbonding_period_secs.unwrap_or(DEFAULT_UNBONDING_PERIOD),
 			challenge_periods: vec![(self.state_machine, 2 * 60)].into_iter().collect(),
 			state_machine_commitments: vec![(
 				ismp::consensus::StateMachineId {

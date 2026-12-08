@@ -37,6 +37,16 @@ const HASHED_NULL_NODE: [u8; 32] = [
 	0x5b, 0x48, 0xe0, 0x1b, 0x99, 0x6c, 0xad, 0xc0, 0x01, 0x62, 0x2f, 0xb5, 0xe3, 0x63, 0xb4, 0x21,
 ];
 
+/// The RLP encoding of the empty node: an empty string.
+pub(crate) const EMPTY_NODE: [u8; 1] = [0x80];
+
+/// Hex-prefix flag marking a partial key as a leaf's rather than an extension's.
+const HP_LEAF: u8 = 0x20;
+
+/// Hex-prefix flag marking a partial key with an odd number of nibbles, the
+/// first of which shares the flag byte.
+const HP_ODD: u8 = 0x10;
+
 /// The error type for this crate
 #[derive(Debug, thiserror::Error, derive_more::From)]
 pub enum Error {
@@ -85,9 +95,9 @@ where
 				match (
 					NibbleSlicePlan::new(
 						(offset + i.header_len)..(offset + i.header_len + i.value_len),
-						if data[0] & 16 == 16 { 1 } else { 2 },
+						if data[0] & HP_ODD == HP_ODD { 1 } else { 2 },
 					),
-					data[0] & 32 == 32,
+					data[0] & HP_LEAF == HP_LEAF,
 				) {
 					(slice, true) => Ok(NodePlan::Leaf {
 						partial: slice,
@@ -103,10 +113,7 @@ where
 						partial: slice,
 						child: {
 							let (item, offset) = r.at_with_offset(1)?;
-							let i = item.payload_info()?;
-							NodeHandlePlan::Hash(
-								(offset + i.header_len)..(offset + i.header_len + i.value_len),
-							)
+							child_handle(&item, offset)?
 						},
 					}),
 				}
@@ -120,13 +127,10 @@ where
 
 				for index in 0..16 {
 					let (item, offset) = r.at_with_offset(index)?;
-					let i = item.payload_info()?;
 					if item.is_empty() {
 						nodes[index] = None;
 					} else {
-						nodes[index] = Some(NodeHandlePlan::Hash(
-							(offset + i.header_len)..(offset + i.header_len + i.value_len),
-						));
+						nodes[index] = Some(child_handle(&item, offset)?);
 					}
 				}
 
@@ -157,17 +161,12 @@ where
 	}
 
 	fn empty_node() -> &'static [u8] {
-		&[0x80]
+		&EMPTY_NODE
 	}
 
-	fn leaf_node(
-		partial: impl Iterator<Item = u8>,
-		_number_nibble: usize,
-		value: Value,
-	) -> Vec<u8> {
+	fn leaf_node(partial: impl Iterator<Item = u8>, number_nibble: usize, value: Value) -> Vec<u8> {
 		let mut stream = RlpStream::new_list(2);
-		let partial = partial.collect::<Vec<_>>();
-		stream.append(&partial);
+		stream.append(&hex_prefix(partial, number_nibble, true));
 		let value = match value {
 			Value::Node(bytes) => bytes,
 			Value::Inline(bytes) => bytes,
@@ -178,11 +177,11 @@ where
 
 	fn extension_node(
 		partial: impl Iterator<Item = u8>,
-		_number_nibble: usize,
+		number_nibble: usize,
 		child_ref: ChildReference<Self::HashOut>,
 	) -> Vec<u8> {
 		let mut stream = RlpStream::new_list(2);
-		stream.append(&partial.collect::<Vec<_>>());
+		stream.append(&hex_prefix(partial, number_nibble, false));
 		match child_ref {
 			ChildReference::Hash(h) => stream.append(&h.as_ref()),
 			ChildReference::Inline(inline_data, len) => {
@@ -230,4 +229,38 @@ where
 	) -> Vec<u8> {
 		unimplemented!("Ethereum branch nodes do not have partial key; qed")
 	}
+}
+
+/// Hex-prefix encode a partial key: a flag nibble saying whether the key is a
+/// leaf's and whether it has an odd number of nibbles, then the nibbles.
+///
+/// `partial` is the key as `trie_db` hands it over: whole bytes, preceded when
+/// `number_nibble` is odd by a byte holding the lone first nibble in its low
+/// half.
+fn hex_prefix(
+	mut partial: impl Iterator<Item = u8>,
+	number_nibble: usize,
+	is_leaf: bool,
+) -> Vec<u8> {
+	let flag = if is_leaf { HP_LEAF } else { 0 };
+	let mut encoded = Vec::with_capacity(number_nibble / 2 + 1);
+	if number_nibble % 2 == 1 {
+		encoded.push(flag | HP_ODD | partial.next().unwrap_or_default());
+	} else {
+		encoded.push(flag);
+	}
+	encoded.extend(partial);
+	encoded
+}
+
+/// Plan a reference to a child node: the hash of the child, or the child
+/// itself when it encodes to fewer than 32 bytes and is embedded as a list.
+fn child_handle(item: &Rlp, offset: usize) -> Result<NodeHandlePlan, DecoderError> {
+	let info = item.payload_info()?;
+	let end = offset + info.header_len + info.value_len;
+	Ok(if item.is_list() {
+		NodeHandlePlan::Inline(offset..end)
+	} else {
+		NodeHandlePlan::Hash((offset + info.header_len)..end)
+	})
 }

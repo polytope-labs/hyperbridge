@@ -1,7 +1,7 @@
 # Ethereum TrieDB
 
 This crate exposes an implementation of [`trie_db::TrieLayout`](https://docs.rs/trie-db/0.29.0/trie_db/trait.TrieLayout.html) that allows [`trie_db::TrieDb`](https://docs.rs/trie-db/0.29.0/trie_db/triedb/struct.TrieDB.html)
-be used for verifying Ethereum style merkle patricia proofs. as specified in this document [EIP-1186](https://eips.ethereum.org/EIPS/eip-1186).
+be used for verifying Ethereum style merkle patricia proofs, as specified in this document [EIP-1186](https://eips.ethereum.org/EIPS/eip-1186), and for building Ethereum tries.
 
 ```rust
 use ethereum_triedb::{
@@ -58,6 +58,32 @@ fn main() {
         H256::from(hex!("56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421"))
     );
     assert_eq!(account.nonce, 0x10);
+}
+```
+
+### Building a trie
+
+A trie is rooted at the hash of the empty node until something is inserted, and the database has to
+resolve that hash. `MemoryDB::default()` knows Substrate's empty node rather than Ethereum's, so
+start from `new_memory_db`.
+
+```rust
+use ethereum_triedb::{keccak::KeccakHasher, new_memory_db, EIP1186Layout};
+use primitive_types::H256;
+use trie_db::{Trie, TrieDBBuilder, TrieDBMutBuilder, TrieMut};
+
+fn main() {
+    let mut db = new_memory_db::<KeccakHasher>();
+    let mut root = H256::zero();
+    {
+        let mut trie =
+            TrieDBMutBuilder::<EIP1186Layout<KeccakHasher>>::new(&mut db, &mut root).build();
+        trie.insert(b"dog", b"puppy").unwrap();
+        trie.insert(b"horse", b"stallion").unwrap();
+    }
+
+    let trie = TrieDBBuilder::<EIP1186Layout<KeccakHasher>>::new(&db, &root).build();
+    assert_eq!(trie.get(b"dog").unwrap(), Some(b"puppy".to_vec()));
 }
 ```
 

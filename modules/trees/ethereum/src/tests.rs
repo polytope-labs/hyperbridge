@@ -83,3 +83,101 @@ fn empty_hp_prefix_returns_error_not_panic() {
 	let result = <RlpNodeCodec<KeccakHasher> as NodeCodec>::decode_plan(&adversarial_node);
 	assert!(result.is_err(), "decoder must reject empty HP prefix, got {:?}", result);
 }
+
+mod building {
+	use crate::{
+		keccak::{keccak_256, KeccakHasher},
+		new_memory_db, EIP1186Layout, MemoryDB, StorageProof,
+	};
+	use hex_literal::hex;
+	use primitive_types::H256;
+	use std::collections::BTreeMap;
+	use trie_db::{Trie, TrieDBBuilder, TrieDBMutBuilder, TrieMut};
+
+	type Layout = EIP1186Layout<KeccakHasher>;
+
+	fn build(entries: &BTreeMap<Vec<u8>, Vec<u8>>) -> (H256, MemoryDB<KeccakHasher>) {
+		let mut db = new_memory_db::<KeccakHasher>();
+		let mut root = H256::zero();
+		{
+			let mut trie = TrieDBMutBuilder::<Layout>::new(&mut db, &mut root).build();
+			for (key, value) in entries {
+				trie.insert(key, value).unwrap();
+			}
+		}
+		(root, db)
+	}
+
+	fn assert_reads_back(
+		root: H256,
+		db: &MemoryDB<KeccakHasher>,
+		entries: &BTreeMap<Vec<u8>, Vec<u8>>,
+	) {
+		let trie = TrieDBBuilder::<Layout>::new(db, &root).build();
+		for (key, value) in entries {
+			assert_eq!(trie.get(key).unwrap().as_ref(), Some(value));
+		}
+	}
+
+	/// The "dogs" vector from Ethereum's trie tests. One key is a prefix of
+	/// another, which puts a value on a branch node, and every node is small
+	/// enough to be embedded in its parent.
+	#[test]
+	fn builds_the_ethereum_trie_test_vector() {
+		let entries = [("do", "verb"), ("dog", "puppy"), ("doge", "coin"), ("horse", "stallion")]
+			.into_iter()
+			.map(|(key, value)| (key.as_bytes().to_vec(), value.as_bytes().to_vec()))
+			.collect();
+
+		let (root, db) = build(&entries);
+
+		assert_eq!(
+			root,
+			H256(hex!("5991bb8c6514148a29db676a14ac506cd2cd5775ace63c30a4fe457715e9ac84"))
+		);
+		assert_reads_back(root, &db, &entries);
+	}
+
+	#[test]
+	fn built_tries_match_a_reference_implementation() {
+		let hashed_keys = [1usize, 2, 16, 17, 200, 2000].map(|count| {
+			(0..count)
+				.map(|i| {
+					(keccak_256(&(i as u64).to_be_bytes()).to_vec(), vec![i as u8 | 1; 1 + i % 40])
+				})
+				.collect::<BTreeMap<_, _>>()
+		});
+		// Keys and values short enough that nodes are embedded in their parents.
+		let short_keys = [2usize, 16, 300].map(|count| {
+			(0..count)
+				.map(|i| ((i as u16).to_be_bytes().to_vec(), vec![i as u8 | 1; 1 + i % 3]))
+				.collect::<BTreeMap<_, _>>()
+		});
+
+		for entries in hashed_keys.iter().chain(&short_keys) {
+			let mut reference = alloy_trie::HashBuilder::default();
+			for (key, value) in entries {
+				reference.add_leaf(alloy_trie::Nibbles::unpack(key), value);
+			}
+
+			let (root, db) = build(entries);
+
+			assert_eq!(root, H256(reference.root().0), "{} entries", entries.len());
+			assert_reads_back(root, &db, entries);
+		}
+	}
+
+	#[test]
+	fn reads_an_empty_trie_as_holding_nothing() {
+		let (root, _) = build(&BTreeMap::new());
+		assert_eq!(
+			root,
+			H256(hex!("56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421"))
+		);
+
+		let db = StorageProof::empty().into_memory_db::<KeccakHasher>();
+		let trie = TrieDBBuilder::<Layout>::new(&db, &root).build();
+
+		assert_eq!(trie.get(&keccak_256(b"anything")).unwrap(), None);
+	}
+}

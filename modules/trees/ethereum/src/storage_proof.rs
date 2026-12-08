@@ -17,6 +17,7 @@
 
 //! Storage Proof abstraction
 
+use crate::node_codec::EMPTY_NODE;
 use alloc::{collections::BTreeSet, vec::Vec};
 use codec::{Decode, Encode};
 use hash_db::{HashDB, Hasher};
@@ -35,6 +36,16 @@ pub struct StorageProof {
 
 /// Aliased memory db type
 pub type MemoryDB<H> = memory_db::MemoryDB<H, memory_db::HashKey<H>, trie_db::DBValue>;
+
+/// An empty database for an Ethereum trie.
+///
+/// A trie is rooted at the hash of the empty node until something is inserted,
+/// and the database has to resolve that hash. `MemoryDB::default()` knows
+/// Substrate's empty node rather than Ethereum's, so a trie backed by it can't
+/// be built, nor read while it is empty.
+pub fn new_memory_db<H: Hasher>() -> MemoryDB<H> {
+	MemoryDB::new(&EMPTY_NODE)
+}
 
 impl StorageProof {
 	/// Constructs a storage proof from a subset of encoded trie nodes in a storage backend.
@@ -88,7 +99,7 @@ impl StorageProof {
 
 impl<H: Hasher> From<StorageProof> for MemoryDB<H> {
 	fn from(proof: StorageProof) -> Self {
-		let mut db = MemoryDB::default();
+		let mut db = new_memory_db();
 		proof.iter_nodes().for_each(|n| {
 			db.insert(hash_db::EMPTY_PREFIX, &n);
 		});

@@ -8591,6 +8591,7 @@ dependencies = [
 name = "ethereum-triedb"
 version = "0.1.1"
 dependencies = [
+ "alloy-trie",
  "anyhow",
  "derive_more 1.0.0",
  "hash-db",

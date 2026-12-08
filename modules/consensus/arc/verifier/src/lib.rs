@@ -231,13 +231,10 @@ pub fn extract_validator_set<H: Keccak256 + Send + Sync>(
 	}
 
 	let element_slots: Vec<H256> = (0..length).map(active_set_element_slot::<H>).collect();
-	let registration_ids = read_slots::<H>(storage_root, proof, &element_slots)?
+	let registration_ids: Vec<H256> = read_slots::<H>(storage_root, proof, &element_slots)?
 		.into_iter()
-		.enumerate()
-		.map(|(i, value)| {
-			value.ok_or_else(|| Error::ValidatorSetProof(format!("missing active set element {i}")))
-		})
-		.collect::<Result<Vec<_>, _>>()?;
+		.map(Option::unwrap_or_default)
+		.collect();
 
 	// [status, public key header, public key data, voting power] per validator
 	let record_slots: Vec<H256> = registration_ids

@@ -17,6 +17,7 @@
 
 use alloc::{collections::BTreeMap, vec::Vec};
 use codec::{Decode, Encode};
+use core::cmp::Reverse;
 use geth_primitives::CodecHeader;
 use ismp::messaging::Keccak256;
 use primitive_types::{H160, H256};
@@ -63,12 +64,20 @@ pub struct ValidatorSet {
 }
 
 impl ValidatorSet {
-	/// Build a validator set, deduplicating by address. Returns `None` if the
-	/// set is empty or the total voting power overflows.
+	/// Build a validator set, deduplicating by address the way the Arc node
+	/// does: the entry with the highest voting power is kept, and the lesser
+	/// public key on a tie. Returns `None` if the set is empty or the total
+	/// voting power overflows.
 	pub fn new(validators: impl IntoIterator<Item = Validator>) -> Option<Self> {
-		let mut map = BTreeMap::new();
+		let mut map = BTreeMap::<H160, Validator>::new();
 		for validator in validators {
-			map.insert(validator.address, validator);
+			let rank = |v: &Validator| (Reverse(v.voting_power), v.public_key);
+			match map.get(&validator.address) {
+				Some(kept) if rank(kept) <= rank(&validator) => {},
+				_ => {
+					map.insert(validator.address, validator);
+				},
+			}
 		}
 		if map.is_empty() {
 			return None;
@@ -167,4 +176,26 @@ pub struct VerifierStateUpdate {
 	pub certificate: CommitCertificate,
 	/// Proof of the active validator set against `parent_header.state_root`
 	pub validator_set_proof: ValidatorSetProof,
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn entry(public_key: u8, voting_power: u64) -> Validator {
+		Validator {
+			address: H160::repeat_byte(1),
+			public_key: H256::repeat_byte(public_key),
+			voting_power,
+		}
+	}
+
+	#[test]
+	fn a_duplicate_address_keeps_the_highest_power_then_the_lesser_key() {
+		let set = ValidatorSet::new([entry(3, 5), entry(2, 9), entry(1, 9), entry(4, 7)]).unwrap();
+
+		assert_eq!(set.len(), 1);
+		assert_eq!(set.total_voting_power, 9);
+		assert_eq!(set.get(&H160::repeat_byte(1)).unwrap().public_key, H256::repeat_byte(1));
+	}
 }

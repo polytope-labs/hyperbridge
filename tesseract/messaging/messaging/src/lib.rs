@@ -141,7 +141,7 @@ where
 		let tx_payment = tx_payment.clone();
 		let config = config.clone();
 		let sender = fee_acc_sender.clone();
-		let name = format!("messaging-{}-{}", chain_b.name(), hyperbridge.name());
+		let name = format!("messaging-{}-{}", hyperbridge.name(), chain_b.name());
 		let span = tracing::info_span!("inbound_messaging", chain = %chain_b.name(), hb = %hyperbridge.name());
 		task_manager.spawn_essential_handle().spawn_blocking(
 			Box::leak(Box::new(name)),

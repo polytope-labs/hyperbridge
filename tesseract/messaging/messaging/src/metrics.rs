@@ -18,7 +18,7 @@
 
 use std::sync::OnceLock;
 
-use ismp::host::StateMachine;
+use ismp::{host::StateMachine, messaging::Message};
 use polkadot_sdk::substrate_prometheus_endpoint::{
 	register as add, CounterVec, Gauge, GaugeVec, Opts, PrometheusError, Registry, U64,
 };
@@ -36,7 +36,7 @@ struct Metrics {
 }
 
 /// Which side of a consensus client a consensus metric describes.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Direction {
 	/// Hyperbridge's view of the chain.
 	Inbound,
@@ -67,20 +67,20 @@ pub fn register(registry: &Registry) -> Result<(), PrometheusError> {
 	let metrics = Metrics {
 		delivered: route(
 			"tesseract_messages_delivered_total",
-			"Messages whose delivery transaction landed",
+			"POST requests the destination handled in a delivery transaction that landed",
 		)?,
 		cancelled: route(
 			"tesseract_messages_cancelled_total",
-			"Messages whose delivery transaction was cancelled or never landed",
+			"POST requests in a delivery transaction that landed which the destination did not handle",
 		)?,
 		failed: route(
 			"tesseract_submission_failures_total",
-			"Delivery submissions that returned an error",
+			"Delivery submissions that returned an error, including transactions cancelled after a timeout",
 		)?,
 		proof_accepted_height: add(
 			Gauge::new(
 				"tesseract_proof_accepted_height",
-				"Height of the latest ProofAccepted event the outbound task relayed",
+				"Height of the latest ProofAccepted event the outbound task has processed",
 			)?,
 			registry,
 		)?,
@@ -97,7 +97,8 @@ pub fn register(registry: &Registry) -> Result<(), PrometheusError> {
 	Ok(())
 }
 
-/// Records the outcome of submitting a batch from `source` to `dest`.
+/// Records the outcome of submitting a batch from `source` to `dest`. Both delivery counters count
+/// POST requests. A GET response yields no receipt, so it is left out of both.
 pub fn submitted(
 	source: StateMachine,
 	dest: StateMachine,
@@ -106,22 +107,29 @@ pub fn submitted(
 	let Some(metrics) = METRICS.get() else { return };
 	let labels = [source.to_string(), dest.to_string()];
 	let labels = [labels[0].as_str(), labels[1].as_str()];
+	// Every series of the route exists from its first submission, so a first failure is a rise
+	// from zero that `increase()` sees, not a new series starting at one.
+	let delivered = metrics.delivered.with_label_values(&labels);
+	let cancelled = metrics.cancelled.with_label_values(&labels);
+	let failed = metrics.failed.with_label_values(&labels);
 	match result {
 		Ok(result) => {
-			metrics
-				.delivered
-				.with_label_values(&labels)
-				.inc_by(result.receipts.len() as u64);
-			metrics
-				.cancelled
-				.with_label_values(&labels)
-				.inc_by(result.unsuccessful.len() as u64);
+			let undelivered = result
+				.unsuccessful
+				.iter()
+				.map(|message| match message {
+					Message::Request(message) => message.requests.len() as u64,
+					_ => 0,
+				})
+				.sum::<u64>();
+			delivered.inc_by(result.receipts.len() as u64);
+			cancelled.inc_by(undelivered);
 		},
-		Err(_) => metrics.failed.with_label_values(&labels).inc(),
+		Err(_) => failed.inc(),
 	}
 }
 
-/// Records the height of the latest `ProofAccepted` event the outbound task relayed.
+/// Records the height of the latest `ProofAccepted` event the outbound task has processed.
 pub fn proof_accepted(height: u64) {
 	if let Some(metrics) = METRICS.get() {
 		metrics.proof_accepted_height.set(height);
@@ -140,6 +148,11 @@ pub fn consensus_updated(chain: StateMachine, direction: Direction, height: u64,
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use ismp::{
+		consensus::{StateMachineHeight, StateMachineId},
+		messaging::{Proof, RequestMessage},
+		router::PostRequest,
+	};
 	use tesseract_primitives::{Query, TxReceipt};
 
 	fn value(registry: &Registry, name: &str) -> f64 {
@@ -167,13 +180,38 @@ mod tests {
 			commitment: Default::default(),
 		};
 		let receipt = || TxReceipt { query, height: 1 };
-		let result = TxResult { receipts: vec![receipt(), receipt()], ..Default::default() };
+		let post = |nonce| PostRequest {
+			source,
+			dest,
+			nonce,
+			from: vec![],
+			to: vec![],
+			timeout_timestamp: 0,
+			body: vec![],
+		};
+		// One message carrying three requests the destination did not handle counts three times.
+		let undelivered = Message::Request(RequestMessage {
+			requests: vec![post(1), post(2), post(3)],
+			proof: Proof {
+				height: StateMachineHeight {
+					id: StateMachineId { state_id: source, consensus_state_id: *b"BEEF" },
+					height: 1,
+				},
+				proof: vec![],
+			},
+			signer: vec![],
+		});
+		let result = TxResult {
+			receipts: vec![receipt(), receipt()],
+			unsuccessful: vec![undelivered],
+			..Default::default()
+		};
 		submitted(source, dest, Ok(&result));
 		submitted(source, dest, Err(&anyhow::anyhow!("rpc down")));
 		proof_accepted(42);
 
 		assert_eq!(value(&registry, "tesseract_messages_delivered_total"), 2.0);
-		assert_eq!(value(&registry, "tesseract_messages_cancelled_total"), 0.0);
+		assert_eq!(value(&registry, "tesseract_messages_cancelled_total"), 3.0);
 		assert_eq!(value(&registry, "tesseract_submission_failures_total"), 1.0);
 		assert_eq!(value(&registry, "tesseract_proof_accepted_height"), 42.0);
 	}

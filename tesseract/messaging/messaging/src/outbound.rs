@@ -161,6 +161,7 @@ pub async fn run(
 		// or written.
 		None => hyperbridge.initial_height(),
 	};
+	crate::metrics::proof_accepted(latest);
 	let mut cursors = BTreeMap::new();
 	for dest in destinations.keys() {
 		let start = match claim_tx_payment.as_ref() {
@@ -656,6 +657,15 @@ async fn submit_for_dest(
 				&claim_tx_payment,
 			)
 			.await;
+			// The catch-up rotations landed before this batch failed, and the destination won't
+			// take them again, so their rewards have to be claimed now.
+			forward_consensus_delivery_claims(
+				&dest_name,
+				dest_state_machine,
+				catchup_new_epochs,
+				&claim_tx_payment,
+			)
+			.await;
 			return translated.and(Err(err));
 		},
 	};
@@ -1083,8 +1093,13 @@ async fn catch_up_rotations(
 			msgs = batch.len(),
 			"🛰️ Transmitting Mandatory Consensus Message to {dest_name}",
 		);
-		let result = dest.submit(batch, hyperbridge.state_machine_id().state_id).await?;
-		new_epochs.extend(result.new_epochs);
+		let result = dest.submit(batch, hyperbridge.state_machine_id().state_id).await;
+		crate::metrics::submitted(
+			hyperbridge.state_machine_id().state_id,
+			dest.state_machine_id().state_id,
+			result.as_ref(),
+		);
+		new_epochs.extend(result?.new_epochs);
 	}
 
 	Ok(new_epochs)

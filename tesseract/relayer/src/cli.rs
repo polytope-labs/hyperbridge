@@ -78,8 +78,8 @@ pub struct Cli {
 	/// Serve Prometheus metrics on this port. Metrics are off when it isn't set.
 	#[arg(long)]
 	pub prometheus_port: Option<u16>,
-	/// Serve Prometheus metrics on all interfaces instead of only on localhost.
-	#[arg(long)]
+	/// Serve Prometheus metrics on all IPv4 interfaces instead of only on localhost.
+	#[arg(long, requires = "prometheus_port")]
 	pub prometheus_external: bool,
 }
 
@@ -151,7 +151,9 @@ impl Cli {
 			TaskManager::new(tokio_handle, prometheus.as_ref().map(|(_, registry)| registry))?;
 		let metrics_enabled = prometheus.is_some();
 		if let Some((addr, registry)) = prometheus {
-			task_manager.spawn_essential_handle().spawn(
+			// Not essential, as in sc-service: a metrics port that can't be bound must not stop
+			// relaying.
+			task_manager.spawn_handle().spawn(
 				"prometheus",
 				"metrics",
 				async move {
@@ -160,7 +162,7 @@ impl Cli {
 				}
 				.boxed(),
 			);
-			tracing::info!(target: crate::LOG_TARGET, %addr, "serving prometheus metrics");
+			tracing::info!(target: crate::LOG_TARGET, %addr, "starting prometheus metrics server");
 		}
 
 		let tx_payment = Arc::new(

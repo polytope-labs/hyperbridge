@@ -100,4 +100,13 @@ pub enum Error {
 	/// The proven active validator set is unusable (empty or power overflow)
 	#[error("Invalid validator set: {0}")]
 	InvalidValidatorSet(String),
+
+	/// The registry reports more active validators than an update may prove
+	#[error("Too many validators: {count}, at most {max}")]
+	TooManyValidators {
+		/// Active set length read from the registry
+		count: u64,
+		/// Largest set an update may prove
+		max: u64,
+	},
 }

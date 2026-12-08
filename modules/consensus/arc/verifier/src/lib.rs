@@ -57,6 +57,11 @@ use ismp::messaging::Keccak256;
 use polkadot_sdk::{sp_core::ed25519, sp_io};
 use primitive_types::{H256, U256};
 
+/// Upper bound on the active validator set an update may prove, which bounds
+/// the storage reads and signature checks a single update can ask for. Arc's
+/// sets are a few dozen validators.
+const MAX_VALIDATORS: u64 = 4096;
+
 /// Verifies an Arc block update and returns the new trusted state.
 pub fn verify_arc_update<H: Keccak256 + Send + Sync>(
 	trusted_state: VerifierState,
@@ -105,10 +110,9 @@ pub fn verify_finality<H: Keccak256 + Send + Sync>(
 		});
 	}
 
-	let signing_validators =
-		extract_validator_set::<H>(update.parent_header.state_root, &update.validator_set_proof)?;
-
-	verify_signers(trusted_state, &signing_validators, parent_hash, certificate)?;
+	let signing_validators = verify_signers(trusted_state, parent_hash, certificate, || {
+		extract_validator_set::<H>(update.parent_header.state_root, &update.validator_set_proof)
+	})?;
 
 	Ok(VerifierState {
 		current_validators: signing_validators,
@@ -118,21 +122,23 @@ pub fn verify_finality<H: Keccak256 + Send + Sync>(
 }
 
 /// Checks what a certificate has to establish for a block whose signing set
-/// was proven from its parent: that the block is final, and that the parent
-/// the set was read from is a block of the chain.
+/// is proven from its parent: that the parent the set is read from is a block
+/// of the chain, and that the block is final. Returns the signing set.
+///
+/// The set is only read once the parent is known to be genuine. Updates are
+/// submitted unsigned and reading the set costs work proportional to a length
+/// taken from the parent's state, so a made-up parent has to be turned away
+/// first.
 fn verify_signers(
 	trusted_state: &VerifierState,
-	signing_validators: &ValidatorSet,
 	parent_hash: H256,
 	certificate: &CommitCertificate,
-) -> Result<(), Error> {
-	verify_certificate(signing_validators, certificate)?;
-
+	signing_validators: impl FnOnce() -> Result<ValidatorSet, Error>,
+) -> Result<ValidatorSet, Error> {
 	// The parent is on the chain when it is the block the client last
-	// finalized. Otherwise the trusted set has to vouch for the block, which
-	// the quorum above already did if the two sets are the same.
+	// finalized. Otherwise the trusted set has to vouch for the block.
 	let adjacent = parent_hash == trusted_state.finalized_hash;
-	if !adjacent && trusted_state.current_validators != *signing_validators {
+	if !adjacent {
 		verify_certificate(&trusted_state.current_validators, certificate).map_err(
 			|e| match e {
 				Error::InsufficientVotingPower { signed, total } =>
@@ -142,7 +148,14 @@ fn verify_signers(
 		)?;
 	}
 
-	Ok(())
+	let signing_validators = signing_validators()?;
+
+	// A vouching quorum of an identical set is already the signing set's.
+	if adjacent || signing_validators != trusted_state.current_validators {
+		verify_certificate(&signing_validators, certificate)?;
+	}
+
+	Ok(signing_validators)
 }
 
 /// Verify that a commit certificate carries a quorum of `validators`: valid
@@ -228,6 +241,9 @@ pub fn extract_validator_set<H: Keccak256 + Send + Sync>(
 	};
 	if length == 0 {
 		return Err(Error::InvalidValidatorSet("active validator set is empty".into()));
+	}
+	if length > MAX_VALIDATORS {
+		return Err(Error::TooManyValidators { count: length, max: MAX_VALIDATORS });
 	}
 
 	let element_slots: Vec<H256> = (0..length).map(active_set_element_slot::<H>).collect();
@@ -478,7 +494,7 @@ mod tests {
 		cert.commit_signatures = pairs.iter().take(3).map(|pair| sign(pair, &cert)).collect();
 
 		assert!(matches!(
-			verify_signers(&trusted, &signing, OTHER_PARENT_HASH, &cert),
+			verify_signers(&trusted, OTHER_PARENT_HASH, &cert, || Ok(signing)),
 			Err(Error::InsufficientVotingPower { signed: 3, total: 10 })
 		));
 	}
@@ -494,7 +510,7 @@ mod tests {
 		cert.commit_signatures = pairs.iter().skip(3).map(|pair| sign(pair, &cert)).collect();
 
 		assert!(matches!(
-			verify_signers(&trusted, &signing, OTHER_PARENT_HASH, &cert),
+			verify_signers(&trusted, OTHER_PARENT_HASH, &cert, || Ok(signing)),
 			Err(Error::InsufficientTrustedPower { signed: 0, total: 3 })
 		));
 	}
@@ -509,7 +525,7 @@ mod tests {
 		let mut cert = certificate();
 		cert.commit_signatures = pairs.iter().skip(3).map(|pair| sign(pair, &cert)).collect();
 
-		assert!(verify_signers(&trusted, &signing, FINALIZED_HASH, &cert).is_ok());
+		assert!(verify_signers(&trusted, FINALIZED_HASH, &cert, || Ok(signing)).is_ok());
 	}
 
 	#[test]
@@ -523,6 +539,22 @@ mod tests {
 		let mut cert = certificate();
 		cert.commit_signatures = pairs.iter().map(|pair| sign(pair, &cert)).collect();
 
-		assert!(verify_signers(&trusted, &signing, OTHER_PARENT_HASH, &cert).is_ok());
+		assert!(verify_signers(&trusted, OTHER_PARENT_HASH, &cert, || Ok(signing)).is_ok());
+	}
+
+	#[test]
+	fn a_parent_nothing_vouches_for_is_never_read() {
+		let (pairs, validators): (Vec<_>, Vec<_>) =
+			(1..=6u8).map(|seed| validator(seed, 1)).unzip();
+		let trusted = trusted_state(&validators[..3]);
+
+		let mut cert = certificate();
+		cert.commit_signatures = pairs.iter().skip(3).map(|pair| sign(pair, &cert)).collect();
+
+		let result = verify_signers(&trusted, OTHER_PARENT_HASH, &cert, || {
+			panic!("the signing set must not be read from an unvouched parent")
+		});
+
+		assert!(matches!(result, Err(Error::InsufficientTrustedPower { signed: 0, total: 3 })));
 	}
 }

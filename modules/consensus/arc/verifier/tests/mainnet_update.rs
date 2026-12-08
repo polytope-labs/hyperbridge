@@ -116,6 +116,21 @@ fn a_skipping_update_needs_the_trusted_set_to_vouch() {
 	));
 }
 
+/// An update is unsigned, so the proof of a parent nothing vouches for must
+/// not be read at all: the certificate is what turns the update away.
+#[test]
+fn an_unvouched_parent_is_rejected_before_its_proof_is_read() {
+	let (mut trusted, mut update) = fixture();
+	trusted.current_validators = strangers();
+	update.validator_set_proof.account_proof.clear();
+	update.validator_set_proof.storage_proof.clear();
+
+	assert!(matches!(
+		verify_arc_update::<Hasher>(trusted, update),
+		Err(Error::InsufficientTrustedPower { .. })
+	));
+}
+
 #[test]
 fn the_child_of_the_finalized_block_needs_no_vouching() {
 	let (mut trusted, update) = fixture();

@@ -289,16 +289,19 @@ is what refuses an overfill. `activity` is observability — prune, sample or ca
 The solver emits a typed event for everything it does.
 
 ```ts lineNumbers
-simplex.on("order:detected", ({ order, transactionHash }) => { /* … */ })
-simplex.on("order:skipped", ({ orderId, reason }) => { /* … */ })
+// Every order event names the order by its commitment, the hash the gateway and the indexer use.
+simplex.on("order:detected", ({ commitment, order, txHash }) => { /* … */ })
+simplex.on("order:skipped", ({ commitment, reason }) => { /* … */ })
 // We bid. `success` means the bid is held, not taken; `error` says why it failed.
-simplex.on("order:bid", ({ orderId, success, error, profitUsd }) => { /* … */ })
+simplex.on("order:bid", ({ commitment, success, error, profitUsd }) => { /* … */ })
 // One of our bids executed on the destination chain: the payout has left the wallet.
-simplex.on("order:filled", ({ commitment, chainId }) => { /* … */ })
+simplex.on("order:filled", ({ commitment, chainId, outputs, complete }) => { /* … */ })
+// Another solver completed an order we bid on.
+simplex.on("order:lost", ({ commitment, filler }) => { /* … */ })
 // A cross-chain fill was redeemed: the source chain's gateway released its escrow to us.
 // Read from the Hyperbridge indexer, so it can arrive hours after the fill, or after a restart.
-simplex.on("order:redeemed", ({ commitment, chainId, tokens }) => { /* … */ })
-simplex.on("order:timing", ({ orderId, phase, durationSec }) => { /* … */ })
+simplex.on("order:redeemed", ({ commitment, chainId, inputs }) => { /* … */ })
+simplex.on("order:timing", ({ commitment, phase, durationSec }) => { /* … */ })
 simplex.on("rebalance", ({ success, transferCount, executedCount }) => {
     /* … */
 })

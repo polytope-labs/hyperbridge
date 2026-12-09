@@ -81,16 +81,29 @@ matching payload. The catch-all `(event: string, listener: (...args: never[]) =>
 gone, so a misspelled event name is a compile error, and each listener's payload is typed from the
 name. `tests/simplex-events.types.test.ts` holds `@ts-expect-error` checks that `tsc` enforces.
 
-## Event names
+## Event names and payloads
 
-The order events are named after what happened to the order. A bid, a fill and a redemption are
-three different moments, and the old names blurred them: `order:filled` fired when a bid was placed.
+The order events are named for what happened to the order, and every one names it by `commitment`.
+`orderId` was the same value (`order.id = orderCommitment(order)` in `scanner/reconstruct.ts`) under a
+second name. Transaction hashes are `txHash` throughout.
 
-- `order:bid` (was `order:executed`) fires when a bid is placed or fails. It now also carries
-  `volumeUsd` and `profitUsd` for a placed bid. Those came from the old `order:filled`, which is gone.
-- `order:filled` (was `order:filled-onchain`) fires when the destination gateway records our fill.
-- `order:redeemed` (was `escrow:redeemed`) fires when a cross-chain fill's escrow is released to us.
+| Event | Was | Payload |
+|---|---|---|
+| `order:detected` | same name | `{ commitment, order, txHash, blockHash }` (`transactionHash` became `txHash`) |
+| `order:skipped` | same name | `{ commitment, reason }` |
+| `order:timing` | same name | `{ commitment, phase, durationSec }` |
+| `order:bid` | `order:executed` | `{ commitment, success, error?, volumeUsd?, profitUsd? }` |
+| `order:filled` | `order:filled-onchain` | `{ commitment, chainId, txHash?, outputs, inputs, complete }` |
+| `order:lost` | `order:fill-observed` | `{ commitment, chainId, filler, txHash? }` |
+| `order:redeemed` | `escrow:redeemed` | `{ commitment, chainId, txHash, inputs }` |
 
-Only the public names in `EVENT_MAP` changed. The filler's internal events (`orderExecuted`,
-`orderFilledOnChain`, `escrowReleased`, and `orderFilled`, which the activity recorder still reads) keep
-theirs. `normalizePayload` is gone, because it only renamed `hash` on the old `order:filled`.
+- The old bid-time `order:filled` is gone. Its `volumeUsd` and `profitUsd` ride on `order:bid`.
+- `order:bid` dropped `strategy`, which was always the one engine, and the Hyperbridge extrinsic hash.
+- `order:filled` dropped `filler`, which was always this solver. It gained the amounts and `complete`:
+  false for a `PartialFill`, true for an `OrderFilled`.
+- `order:lost` is emitted from `IntentFiller.handleRivalCompletion`. That runs when a rival's complete
+  fill lands on an order we still have a live bid on. A rival's partial fill, and an order we never bid
+  on, do not emit it.
+- `PUBLIC_EVENTS` in `simplex.ts` maps each internal monitor event to its public name and payload, and
+  replaces `EVENT_MAP` and `normalizePayload`. The internal events and their payloads are unchanged,
+  because the activity feed reads them. `tests/simplex-public-events.test.ts` pins each mapping.

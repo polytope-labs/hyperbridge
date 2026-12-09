@@ -220,13 +220,13 @@ on<E extends keyof SimplexEvents>(
 
 | Event | Payload |
 |------|---------|
-| `order:detected` | `{ order: Order; transactionHash: string; blockHash: string }` |
-| `order:skipped` | `{ orderId: string; reason: string }` |
-| `order:bid` | `{ orderId: string; success: boolean; strategy?: string; commitment?: HexString; txHash?: HexString; error?: string; volumeUsd?: number; profitUsd?: number }`: we bid on an order. `success` means Hyperbridge or the orderbook holds the bid, an offer the swapper's side may not take. `error` says why a bid failed, including a signer that refused. `volumeUsd` and `profitUsd` are what a placed bid is worth |
-| `order:timing` | `{ orderId: string; phase: "evaluation" \| "confirmation" \| "queue_wait" \| "execution"; durationSec: number }` |
-| `order:filled` | `{ commitment: HexString; filler: string; chainId: number }`: one of our bids executed. The destination chain's gateway recorded a fill credited to us, partial or complete |
-| `order:fill-observed` | `{ commitment: HexString; filler: string; chainId: number; txHash?: string; ours: boolean }` — every `OrderFilled` on a configured chain; `ours` says whether this solver won it |
-| `order:redeemed` | `{ commitment: HexString; chainId: number; tokens: TokenInfo[]; txHash: HexString }`: a cross-chain fill of ours was redeemed, so the source chain's gateway released its escrow to this solver. `chainId` is the source chain. Read from the Hyperbridge indexer every 30 seconds from a cursor kept in the data store, so a release while the solver was down is reported when it is back. At-least-once |
+| `order:detected` | `{ commitment: HexString; order: Order; txHash: string; blockHash: string }`: an order was placed on a chain this solver runs |
+| `order:skipped` | `{ commitment: HexString; reason: string }`: the solver passed on an order, and why |
+| `order:bid` | `{ commitment: HexString; success: boolean; error?: string; volumeUsd?: number; profitUsd?: number }`: we bid on an order. `success` means Hyperbridge or the orderbook holds the bid, an offer the swapper's side may not take. `error` says why a bid failed, including a signer that refused. `volumeUsd` and `profitUsd` are what a placed bid is worth |
+| `order:timing` | `{ commitment: HexString; phase: "evaluation" \| "confirmation" \| "queue_wait" \| "execution"; durationSec: number }` |
+| `order:filled` | `{ commitment: HexString; chainId: number; txHash?: HexString; outputs: TokenInfo[]; inputs: TokenInfo[]; complete: boolean }`: one of our bids executed. `outputs` is what we paid on `chainId`, `inputs` the escrow the fill claims, and `complete` is false for a partial fill |
+| `order:lost` | `{ commitment: HexString; chainId: number; filler: string; txHash?: HexString }`: another solver completed an order we had a live bid on, so our bids are being retracted. `filler` is the solver that won. A rival's partial fill is not a loss |
+| `order:redeemed` | `{ commitment: HexString; chainId: number; txHash: HexString; inputs: TokenInfo[] }`: a cross-chain fill of ours was redeemed, so the source chain's gateway released its escrow to this solver. `chainId` is the source chain. Read from the Hyperbridge indexer every 30 seconds from a cursor kept in the data store, so a release while the solver was down is reported when it is back. At-least-once |
 | `limit-order:posted` | `{ order: LimitOrder }` — `limitOrders.create` stored the order and the orderbook accepted it (or, for a same-asset order, it was stored unposted) |
 | `limit-order:rejected` | `{ order: LimitOrder; code: string; message: string }` — the order was stored but the orderbook refused or never answered the posting |
 | `limit-order:cancelled` | `{ order: LimitOrder }` — `limitOrders.cancel` |

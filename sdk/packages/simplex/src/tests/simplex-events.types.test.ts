@@ -8,7 +8,7 @@ import type { Simplex } from "@/simplex"
 function subscribe(simplex: Simplex) {
 	simplex.on("order:redeemed", (payload) => {
 		expectTypeOf(payload.commitment).toEqualTypeOf<`0x${string}`>()
-		expectTypeOf(payload.tokens[0].amount).toEqualTypeOf<bigint>()
+		expectTypeOf(payload.inputs[0].amount).toEqualTypeOf<bigint>()
 	})
 	simplex.once("limit-order:resized", ({ order, delivered }) => {
 		expectTypeOf(order.id).toEqualTypeOf<string>()

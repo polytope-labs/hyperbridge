@@ -6,7 +6,7 @@ import type { Simplex } from "@/simplex"
  * the line below them ever compiles. The function is never called.
  */
 function subscribe(simplex: Simplex) {
-	simplex.on("escrow:redeemed", (payload) => {
+	simplex.on("order:redeemed", (payload) => {
 		expectTypeOf(payload.commitment).toEqualTypeOf<`0x${string}`>()
 		expectTypeOf(payload.tokens[0].amount).toEqualTypeOf<bigint>()
 	})
@@ -15,7 +15,7 @@ function subscribe(simplex: Simplex) {
 		expectTypeOf(delivered).toEqualTypeOf<string>()
 	})
 	// @ts-expect-error a misspelled event name
-	simplex.on("escrow:redeem", () => {})
+	simplex.on("order:redeem", () => {})
 	// @ts-expect-error a field the payload does not have
 	simplex.on("order:skipped", ({ orderId, profitUsd }) => [orderId, profitUsd])
 	// @ts-expect-error a payload that does not match the event

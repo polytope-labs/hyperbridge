@@ -56,8 +56,8 @@ await simplex.limitOrders.create({
     acceptedSources: ["EVM-1", "EVM-8453"],
 })
 
-simplex.on("order:filled", ({ orderId, profitUsd }) => {
-    console.log(`filled ${orderId} for $${profitUsd}`)
+simplex.on("order:filled", ({ commitment, chainId }) => {
+    console.log(`filled ${commitment} on chain ${chainId}`)
 })
 
 // When you are done:

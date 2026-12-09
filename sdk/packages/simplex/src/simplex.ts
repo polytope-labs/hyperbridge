@@ -121,27 +121,31 @@ export interface SimplexEvents {
 	 */
 	"order:detected": { order: Order; transactionHash: string; blockHash: string }
 	"order:skipped": { orderId: string; reason: string }
-	"order:filled": {
-		orderId: string
-		txHash?: HexString
-		chainId?: number
-		volumeUsd?: number
-		profitUsd?: number
-	}
-	"order:executed": {
+	/**
+	 * We bid on an order. `success` means Hyperbridge or the orderbook holds the bid, which is an offer the
+	 * swapper's side may or may not take; `order:filled` says when one is. On failure `error` says why,
+	 * including a signer that refused to sign. `volumeUsd` and `profitUsd` are what a placed bid is worth.
+	 */
+	"order:bid": {
 		orderId: string
 		success: boolean
 		strategy?: string
 		commitment?: HexString
 		txHash?: HexString
 		error?: string
+		volumeUsd?: number
+		profitUsd?: number
 	}
 	"order:timing": {
 		orderId: string
 		phase: "evaluation" | "confirmation" | "queue_wait" | "execution"
 		durationSec: number
 	}
-	"order:filled-onchain": { commitment: HexString; filler: string; chainId: number }
+	/**
+	 * One of our bids executed: the destination chain's gateway recorded a fill credited to this solver,
+	 * so the payout has left the wallet. Fires for a partial fill as well as a complete one.
+	 */
+	"order:filled": { commitment: HexString; filler: string; chainId: number }
 	/** Every OrderFilled seen on a configured chain; `ours` says whether this filler won it. */
 	"order:fill-observed": { commitment: HexString; filler: string; chainId: number; txHash?: string; ours: boolean }
 	/**
@@ -151,7 +155,7 @@ export interface SimplexEvents {
 	 * kept in the data store, so a release that landed while the solver was down is reported when it is
 	 * back. Delivery is at-least-once: de-duplicate on `txHash` if a repeat matters.
 	 */
-	"escrow:redeemed": { commitment: HexString; chainId: number; tokens: TokenInfo[]; txHash: HexString }
+	"order:redeemed": { commitment: HexString; chainId: number; tokens: TokenInfo[]; txHash: HexString }
 	rebalance: { success: boolean; transferCount?: number; executedCount?: number; error?: string }
 	activity: ActivityEvent
 	"limit-order:posted": { order: LimitOrder }
@@ -175,12 +179,11 @@ export interface SimplexEvents {
 const EVENT_MAP: Record<string, keyof SimplexEvents> = {
 	newOrder: "order:detected",
 	orderSkipped: "order:skipped",
-	orderFilled: "order:filled",
-	orderExecuted: "order:executed",
+	orderExecuted: "order:bid",
 	orderTiming: "order:timing",
-	orderFilledOnChain: "order:filled-onchain",
+	orderFilledOnChain: "order:filled",
 	orderFillObserved: "order:fill-observed",
-	escrowReleased: "escrow:redeemed",
+	escrowReleased: "order:redeemed",
 	rebalanceExecuted: "rebalance",
 }
 
@@ -997,7 +1000,7 @@ export class Simplex extends EventEmitter {
 				// it and abort a fill mid-flight.
 				try {
 					// The map pairs each internal event with the public one whose payload it carries.
-					this.emit(published, this.normalizePayload(published, payload) as SimplexEvents[typeof published])
+					this.emit(published, payload as SimplexEvents[typeof published])
 				} catch (err) {
 					this.logger.error({ err, event: published }, "Event listener threw; continuing")
 				}
@@ -1030,14 +1033,6 @@ export class Simplex extends EventEmitter {
 		})
 	}
 
-	/** Renames the couple of internal payload keys that differ from the public shape. */
-	private normalizePayload(event: keyof SimplexEvents, payload: Record<string, unknown>): unknown {
-		if (event === "order:filled") {
-			const { hash, ...rest } = payload
-			return { ...rest, txHash: hash }
-		}
-		return payload
-	}
 
 	// ─── Lifecycle ──────────────────────────────────────────────────────────
 

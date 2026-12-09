@@ -1795,6 +1795,8 @@ export class IntentFiller {
 						strategy: bestStrategy.name,
 						commitment: result.commitment,
 						error: placed ? undefined : result.error,
+						// What a placed bid is worth if a swapper takes it.
+						...(placed ? { volumeUsd: inputUsdValue.toNumber(), profitUsd } : {}),
 					})
 
 					lastResult = result

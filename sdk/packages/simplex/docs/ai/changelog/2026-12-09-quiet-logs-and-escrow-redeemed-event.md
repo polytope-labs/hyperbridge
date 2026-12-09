@@ -47,12 +47,12 @@ Startup lines are unchanged.
 
 A chain whose endpoints all stay down, or an orderbook that stays unreachable, no longer shows at
 `info` or `warn`. For the orderbook, a resulting suspension still shows when it ends.
-## `escrow:redeemed`
+## `order:redeemed`
 
 `EscrowRedemptionPoller` (`data/escrow-redemptions.ts`) reads the Hyperbridge indexer's
 `iOrderV3EscrowReleases` for this solver every 30 seconds (`ESCROW_REDEMPTION_POLL_MS`). It asks for
 releases at or after a timestamp cursor, oldest first, in pages of 50. It reports the cross-chain ones
-through the monitor's `escrowReleased` event, which `Simplex` emits as `escrow:redeemed` with
+through the monitor's `escrowReleased` event, which `Simplex` emits as `order:redeemed` with
 `{ commitment, chainId, tokens, txHash }`. `chainId` is the source chain, where the escrow was held.
 
 - The cursor is `RuntimeState.escrowRedemptionCursor`, in seconds, written after each page. A first
@@ -80,3 +80,17 @@ written.
 matching payload. The catch-all `(event: string, listener: (...args: never[]) => void)` overloads are
 gone, so a misspelled event name is a compile error, and each listener's payload is typed from the
 name. `tests/simplex-events.types.test.ts` holds `@ts-expect-error` checks that `tsc` enforces.
+
+## Event names
+
+The order events are named after what happened to the order. A bid, a fill and a redemption are
+three different moments, and the old names blurred them: `order:filled` fired when a bid was placed.
+
+- `order:bid` (was `order:executed`) fires when a bid is placed or fails. It now also carries
+  `volumeUsd` and `profitUsd` for a placed bid. Those came from the old `order:filled`, which is gone.
+- `order:filled` (was `order:filled-onchain`) fires when the destination gateway records our fill.
+- `order:redeemed` (was `escrow:redeemed`) fires when a cross-chain fill's escrow is released to us.
+
+Only the public names in `EVENT_MAP` changed. The filler's internal events (`orderExecuted`,
+`orderFilledOnChain`, `escrowReleased`, and `orderFilled`, which the activity recorder still reads) keep
+theirs. `normalizePayload` is gone, because it only renamed `hash` on the old `order:filled`.

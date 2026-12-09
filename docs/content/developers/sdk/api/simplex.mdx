@@ -209,7 +209,7 @@ setLogLevel(level: LogLevel): void
 
 ### on(event, listener) / once(event, listener) / off(event, listener)
 
-Payloads are inferred from the event name, so a wrong field is a compile error. A misspelled event name is not — the catch-all overload that keeps `EventEmitter` compatible accepts any string.
+Payloads are inferred from the event name, and only the names in `SimplexEvents` are accepted, so a misspelled event or a wrong field is a compile error.
 
 ```typescript lineNumbers
 on<E extends keyof SimplexEvents>(

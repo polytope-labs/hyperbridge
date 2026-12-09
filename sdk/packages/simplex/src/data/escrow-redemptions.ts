@@ -20,7 +20,7 @@ const RELEASES_QUERY = `query EscrowReleases($solver: String!, $after: BigFloat!
 			chain
 			timestamp
 			transactionHash
-			order { commitment sourceChain destChain }
+			order { commitment }
 			tokens(orderBy: INDEX_ASC) { nodes { token amount } }
 		}
 	}
@@ -31,30 +31,29 @@ interface IndexedRelease {
 	chain: string
 	timestamp: string
 	transactionHash: string
-	order: { commitment: string; sourceChain: string; destChain: string } | null
+	order: { commitment: string } | null
 	tokens: { nodes: { token: string; amount: string }[] }
 }
 
-/** An escrow released to this solver on a cross-chain order's source chain. */
+/** An escrow released to this solver on the order's source chain. */
 export interface EscrowRedemption {
 	commitment: HexString
-	/** The source chain, where the escrow was held. */
+	/** The source chain, where the escrow was held. For a same-chain order, the chain it was filled on. */
 	chainId: number
 	tokens: TokenInfo[]
 	txHash: HexString
 }
 
 /**
- * Reports the escrows released to this solver for its cross-chain fills, read from the Hyperbridge indexer.
+ * Reports the escrows released to this solver for its fills, read from the Hyperbridge indexer.
  *
- * A cross-chain fill is settled when Hyperbridge delivers its `RedeemEscrow` message and the source
- * chain's gateway releases the escrow, minutes or more than a day after the fill. The indexer keeps
- * every release, so the poller reads forward from a timestamp cursor kept in the runtime state, and a
- * release that landed while the solver was down is reported once it is back. The read is inclusive of
- * the cursor's own second, so after a restart a release in that second can be reported again: delivery
- * is at-least-once.
- *
- * A same-chain order releases its escrow inside the fill itself, so its release is not reported.
+ * A same-chain fill releases the escrow in the fill's own transaction. A cross-chain fill is settled
+ * when Hyperbridge delivers its `RedeemEscrow` message and the source chain's gateway releases the
+ * escrow, minutes or more than a day after the fill. A partial fill releases its share of the escrow,
+ * so an order can be reported more than once. The indexer keeps every release, so the poller reads
+ * forward from a timestamp cursor kept in the runtime state, and a release that landed while the
+ * solver was down is reported once it is back. The read is inclusive of the cursor's own second, so
+ * after a restart a release in that second can be reported again: delivery is at-least-once.
  */
 export class EscrowRedemptionPoller {
 	private timer?: NodeJS.Timeout
@@ -84,7 +83,7 @@ export class EscrowRedemptionPoller {
 		clearInterval(this.timer)
 	}
 
-	/** Reads every release since the cursor and reports the cross-chain ones. Never rejects. */
+	/** Reads every release since the cursor and reports each one. Never rejects. */
 	async poll(): Promise<void> {
 		if (this.polling) return
 		this.polling = true
@@ -108,7 +107,7 @@ export class EscrowRedemptionPoller {
 					this.reportedAtCursor.add(release.id)
 					reported++
 					const order = release.order
-					if (!order || order.sourceChain === order.destChain) continue
+					if (!order) continue
 					logger.info(
 						{ commitment: order.commitment, chain: release.chain },
 						"Escrow released to this solver",

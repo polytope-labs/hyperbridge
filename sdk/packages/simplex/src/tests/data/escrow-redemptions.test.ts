@@ -5,13 +5,13 @@ import { EscrowRedemptionPoller } from "@/data/escrow-redemptions"
 const SOLVER = "0x21426D68a9E5Df153FE75cE0fEd20173EBcb80eF"
 const logger = { trace: vi.fn(), debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn(), fatal: vi.fn() }
 
-function release(id: string, timestamp: string, sourceChain = "EVM-56", destChain = "EVM-8453") {
+function release(id: string, timestamp: string) {
 	return {
 		id,
 		chain: "56",
 		timestamp,
 		transactionHash: `0x${id.padStart(64, "0")}`,
-		order: { commitment: `0x${id.padStart(64, "c")}`, sourceChain, destChain },
+		order: { commitment: `0x${id.padStart(64, "c")}` },
 		tokens: { nodes: [{ token: `0x${"55".repeat(32)}`, amount: "829585000000000000000" }] },
 	}
 }
@@ -50,17 +50,14 @@ describe("EscrowRedemptionPoller", () => {
 		expect((await store.state.get()).escrowRedemptionCursor).toBe("1796800000")
 	})
 
-	it("reports cross-chain releases with their tokens, skips same-chain ones, and moves the cursor", async () => {
-		indexer([release("1", "1796800005"), release("2", "1796800009", "EVM-8453", "EVM-8453")])
+	it("reports every release with its tokens, same-chain or cross-chain, and moves the cursor", async () => {
+		indexer([release("1", "1796800005"), release("2", "1796800009")])
 		const { instance, redeemed, store } = poller()
 		await instance.poll()
+		const tokens = [{ token: `0x${"55".repeat(32)}`, amount: 829585000000000000000n }]
 		expect(redeemed).toEqual([
-			{
-				commitment: `0x${"1".padStart(64, "c")}`,
-				chainId: 56,
-				tokens: [{ token: `0x${"55".repeat(32)}`, amount: 829585000000000000000n }],
-				txHash: `0x${"1".padStart(64, "0")}`,
-			},
+			{ commitment: `0x${"1".padStart(64, "c")}`, chainId: 56, tokens, txHash: `0x${"1".padStart(64, "0")}` },
+			{ commitment: `0x${"2".padStart(64, "c")}`, chainId: 56, tokens, txHash: `0x${"2".padStart(64, "0")}` },
 		])
 		expect((await store.state.get()).escrowRedemptionCursor).toBe("1796800009")
 	})

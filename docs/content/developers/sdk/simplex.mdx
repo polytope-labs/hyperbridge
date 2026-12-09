@@ -298,7 +298,8 @@ simplex.on("order:bid", ({ commitment, success, error, profitUsd }) => { /* … 
 simplex.on("order:filled", ({ commitment, chainId, outputs, complete }) => { /* … */ })
 // Another solver completed an order we bid on.
 simplex.on("order:lost", ({ commitment, filler }) => { /* … */ })
-// A cross-chain fill was redeemed: the source chain's gateway released its escrow to us.
+// A fill of ours was paid: the order's escrow was released to us on its source chain. Same-chain
+// fills are paid in the fill itself; cross-chain ones when Hyperbridge delivers the redeem message.
 // Read from the Hyperbridge indexer, so it can arrive hours after the fill, or after a restart.
 simplex.on("order:redeemed", ({ commitment, chainId, inputs }) => { /* … */ })
 simplex.on("order:timing", ({ commitment, phase, durationSec }) => { /* … */ })

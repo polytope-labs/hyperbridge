@@ -51,8 +51,7 @@ A chain whose endpoints all stay down, or an orderbook that stays unreachable, n
 
 `EscrowRedemptionPoller` (`data/escrow-redemptions.ts`) reads the Hyperbridge indexer's
 `iOrderV3EscrowReleases` for this solver every 30 seconds (`ESCROW_REDEMPTION_POLL_MS`). It asks for
-releases at or after a timestamp cursor, oldest first, in pages of 50. It reports the cross-chain ones
-through the monitor's `escrowReleased` event, which `Simplex` emits as `order:redeemed` with
+releases at or after a timestamp cursor, oldest first, in pages of 50, and reports each one through the monitor's `escrowReleased` event, which `Simplex` emits as `order:redeemed` with
 `{ commitment, chainId, tokens, txHash }`. `chainId` is the source chain, where the escrow was held.
 
 - The cursor is `RuntimeState.escrowRedemptionCursor`, in seconds, written after each page. A first
@@ -60,8 +59,10 @@ through the monitor's `escrowReleased` event, which `Simplex` emits as `order:re
   the solver was down is reported when it is back. Redemption can come more than a day after the fill.
 - The read includes the cursor's own second, and the releases already reported in that second are kept
   in memory. After a restart one of them can be reported again, so delivery is at-least-once.
-- A same-chain order releases its escrow inside the fill, so its release is skipped. An indexer failure
-  is logged at `trace`, and the next poll reads from the same cursor.
+- Same-chain fills are reported too: their escrow is released in the fill's own transaction, which the
+  indexer records as a release like any other. A partial fill releases its share, so an order can be
+  reported more than once. An indexer failure is logged at `trace`, and the next poll reads from the
+  same cursor.
 - The poller runs only with a signer. A watch-only solver runs on a throwaway key that nothing is
   released to.
 

@@ -140,7 +140,7 @@ export interface SimplexEvents {
 	/**
 	 * One of our bids executed: the destination chain's gateway recorded a fill credited to this solver.
 	 * `outputs` is what we paid on `chainId`, and `inputs` is the order's escrow the fill claims. `complete`
-	 * is false for a partial fill. A cross-chain fill's `inputs` arrive with `order:redeemed`.
+	 * is false for a partial fill. The escrow itself is reported by `order:redeemed`.
 	 */
 	"order:filled": {
 		commitment: HexString
@@ -157,11 +157,13 @@ export interface SimplexEvents {
 	 */
 	"order:lost": { commitment: HexString; chainId: number; filler: string; txHash?: HexString }
 	/**
-	 * A cross-chain fill of ours was redeemed: Hyperbridge delivered its `RedeemEscrow` message and the
-	 * source chain's gateway released the escrow to this solver. `chainId` is that source chain, and
-	 * `inputs` are what was released. Read from the Hyperbridge indexer every 30 seconds, from a cursor
-	 * kept in the data store, so a release that landed while the solver was down is reported when it is
-	 * back. Delivery is at-least-once: de-duplicate on `txHash` if a repeat matters.
+	 * A fill of ours was paid: the order's escrow was released to this solver on its source chain, and
+	 * `inputs` are what was released. For a same-chain fill that is the fill's own transaction. For a
+	 * cross-chain fill it is when Hyperbridge delivered the fill's `RedeemEscrow` message, minutes or hours
+	 * later. A partial fill releases its share, so an order can be redeemed more than once. Read from the
+	 * Hyperbridge indexer every 30 seconds, from a cursor kept in the data store, so a release that landed
+	 * while the solver was down is reported when it is back. Delivery is at-least-once: de-duplicate on
+	 * `txHash` if a repeat matters.
 	 */
 	"order:redeemed": { commitment: HexString; chainId: number; txHash: HexString; inputs: TokenInfo[] }
 	rebalance: { success: boolean; transferCount?: number; executedCount?: number; error?: string }

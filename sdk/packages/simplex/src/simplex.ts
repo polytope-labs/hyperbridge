@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events"
 import type { VaultSweepResult } from "@/funding/vault/VaultFundingPlanner"
-import type { HexString, Order } from "@hyperbridge/sdk"
+import type { HexString, Order, TokenInfo } from "@hyperbridge/sdk"
 import { bootFiller, type FillerRuntime } from "@/core/boot"
 import { formatChainKey } from "@/config/interpolated-curve"
 import type { AssetDefinition } from "@/config/asset-registry"
@@ -144,6 +144,12 @@ export interface SimplexEvents {
 	"order:filled-onchain": { commitment: HexString; filler: string; chainId: number }
 	/** Every OrderFilled seen on a configured chain; `ours` says whether this filler won it. */
 	"order:fill-observed": { commitment: HexString; filler: string; chainId: number; txHash?: string; ours: boolean }
+	/**
+	 * A cross-chain fill of ours was redeemed: Hyperbridge delivered its `RedeemEscrow` message and the
+	 * source chain's gateway released the escrow to this solver. `chainId` is that source chain, and
+	 * `tokens` are what was released. A partially redeemed order can emit this more than once.
+	 */
+	"escrow:redeemed": { commitment: HexString; chainId: number; tokens: TokenInfo[]; txHash?: string }
 	rebalance: { success: boolean; transferCount?: number; executedCount?: number; error?: string }
 	activity: ActivityEvent
 	"limit-order:posted": { order: LimitOrder }
@@ -172,6 +178,7 @@ const EVENT_MAP: Record<string, keyof SimplexEvents> = {
 	orderTiming: "order:timing",
 	orderFilledOnChain: "order:filled-onchain",
 	orderFillObserved: "order:fill-observed",
+	escrowReleased: "escrow:redeemed",
 	rebalanceExecuted: "rebalance",
 }
 

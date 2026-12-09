@@ -24,6 +24,7 @@ export function stubOrderScanner(chains: number[] = []): OrderScanner & {
 		emit: {
 			onOrder: (event) => handlers?.onOrder(event),
 			onFill: (event) => handlers?.onFill(event),
+			onEscrowReleased: (event) => handlers?.onEscrowReleased?.(event),
 			onError: (error, chainId) => handlers?.onError?.(error, chainId),
 		},
 	}

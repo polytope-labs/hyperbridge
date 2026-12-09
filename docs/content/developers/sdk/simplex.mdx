@@ -305,6 +305,8 @@ simplex.on("order:timing", ({ orderId, phase, durationSec }) => { /* … */ })
 simplex.on("rebalance", ({ success, transferCount, executedCount }) => {
     /* … */
 })
+// A cross-chain fill was redeemed: the source chain's gateway released its escrow to us.
+simplex.on("escrow:redeemed", ({ commitment, chainId, tokens }) => { /* … */ })
 // A fill worked a limit order down and it went back on the book at its new size.
 simplex.on("limit-order:resized", ({ order, delivered }) => { /* … */ })
 // Every row written to the activity store.

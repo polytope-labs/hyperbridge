@@ -220,6 +220,7 @@ export type {
 	ScannerChainConfig,
 	ScannedOrder,
 	ScannedFill,
+	ScannedEscrowRelease,
 	Subscription,
 } from "@/scanner/types"
 

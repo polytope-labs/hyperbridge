@@ -102,3 +102,52 @@ describe("ChainScanner fill completeness", () => {
 		await scanner.stop()
 	})
 })
+
+describe("ChainScanner escrow releases", () => {
+	it("publishes EscrowReleased logs with the solver, the tokens and the log's coordinates", async () => {
+		const scanner = new ChainScanner({
+			chain: "EVM-1",
+			chainId: 1,
+			gateway: "0xAA",
+			rpcUrls: ["https://x.example"],
+		})
+		const tokens = [{ token: `0x${"cc".repeat(32)}`, amount: 5n }]
+		let head = 99n
+		// biome-ignore lint/suspicious/noExplicitAny: replacing the private client with a stub
+		;(scanner as any).quorumClient = {
+			getBlockNumber: async () => head,
+			getLogs: async () => [
+				{
+					eventName: "EscrowReleased",
+					args: { commitment: `0x${"01".repeat(32)}`, solver: "0xS", tokens },
+					blockNumber: 100n,
+					blockHash: "0xblock",
+					logIndex: 7,
+					transactionHash: "0xtx",
+				},
+			],
+		}
+		const seen: unknown[] = []
+		scanner.onEscrowReleased((event) => seen.push(event))
+
+		// biome-ignore lint/suspicious/noExplicitAny: driving the private loop directly
+		await (scanner as any).scan()
+		head = 100n
+		// biome-ignore lint/suspicious/noExplicitAny: driving the private loop directly
+		await (scanner as any).scan()
+
+		expect(seen).toEqual([
+			{
+				commitment: `0x${"01".repeat(32)}`,
+				solver: "0xS",
+				tokens,
+				chainId: 1,
+				blockNumber: 100n,
+				blockHash: "0xblock",
+				logIndex: 7,
+				transactionHash: "0xtx",
+			},
+		])
+		await scanner.stop()
+	})
+})

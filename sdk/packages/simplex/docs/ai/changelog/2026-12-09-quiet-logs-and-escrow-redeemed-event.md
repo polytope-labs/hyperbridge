@@ -1,4 +1,4 @@
-# 2026-12-09 — Noisy logs move to trace
+# 2026-12-09 — Noisy logs move to trace, and an event for redeemed escrows
 
 At the default `info` level, Simplex logged every failure it recovers from on its own, and every
 internal step of an order it bid on. On free RPCs that was most of the log. These now log at `trace`.
@@ -47,3 +47,15 @@ Startup lines are unchanged.
 
 A chain whose endpoints all stay down, or an orderbook that stays unreachable, no longer shows at
 `info` or `warn`. For the orderbook, a resulting suspension still shows when it ends.
+## `escrow:redeemed`
+
+The scanner now also reads `EscrowReleased`, which the gateway emits on a cross-chain order's source
+chain when Hyperbridge delivers the `RedeemEscrow` message a fill dispatched. It is emitted once per
+withdrawal, so a partially redeemed order can release more than once. It reaches subscribers through
+the optional `OrderScannerHandlers.onEscrowReleased`, as a `ScannedEscrowRelease` (exported). A custom
+scanner or subscriber written before it still compiles.
+
+`EventMonitor` forwards a release only when `solver` is this filler's address, and only once per
+log: the key is the chain, the transaction hash and the log index, not the commitment. `Simplex`
+emits it as `escrow:redeemed` with `{ commitment, chainId, tokens, txHash }`, where `chainId` is the
+source chain and `tokens` are what was released.

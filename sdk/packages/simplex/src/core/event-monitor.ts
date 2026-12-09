@@ -3,7 +3,7 @@ import type { ChainConfig, Order, HexString } from "@hyperbridge/sdk"
 import type { FillerConfigService } from "@/services/FillerConfigService"
 import { type Logger, moduleLogger } from "@/services/Logger"
 import { reconstructOrdersFromLogs, type ReconstructDeps, type ReconstructedOrder } from "@/scanner/reconstruct"
-import type { OrderScanner, ScannedFill, Subscription } from "@/scanner/types"
+import type { OrderScanner, ScannedEscrowRelease, ScannedFill, Subscription } from "@/scanner/types"
 
 // Re-exported from its original home so existing importers keep working.
 export { reconstructOrdersFromLogs }
@@ -86,6 +86,10 @@ export class EventMonitor extends EventEmitter {
 				if (!this.chains.has(event.chainId)) return
 				this.handleFill(event)
 			},
+			onEscrowReleased: (event) => {
+				if (!this.chains.has(event.chainId)) return
+				this.handleEscrowRelease(event)
+			},
 			onError: (error, chainId) =>
 				this.logger.trace({ chainId, err: error }, "Order scanner reported a scan failure"),
 		})
@@ -125,6 +129,29 @@ export class EventMonitor extends EventEmitter {
 			}
 		}
 		this.emit("newOrder", { order, transactionHash, graffiti, blockHash })
+	}
+
+	/**
+	 * Forwards an escrow released to this solver. Keyed on the log itself, not the commitment: a
+	 * partially redeemed order releases once per withdrawal, and a replay repeats the same log.
+	 */
+	private handleEscrowRelease(event: ScannedEscrowRelease): void {
+		if (event.solver.toLowerCase() !== this.fillerAddress) return
+		const id = `release:${event.chainId}:${event.transactionHash ?? event.blockHash}:${event.logIndex}`
+		if (this.seen.has(id)) return
+		this.seen.add(id)
+		this.seenOrder.push(id)
+		if (this.seenOrder.length > SEEN_LIMIT) {
+			const evicted = this.seenOrder.shift()
+			if (evicted) this.seen.delete(evicted)
+		}
+		this.logger.info({ chainId: event.chainId, commitment: event.commitment }, "Escrow released to this solver")
+		this.emit("escrowReleased", {
+			commitment: event.commitment,
+			chainId: event.chainId,
+			tokens: event.tokens,
+			txHash: event.transactionHash,
+		})
 	}
 
 	private handleFill(event: ScannedFill): void {

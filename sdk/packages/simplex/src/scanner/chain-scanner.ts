@@ -5,7 +5,7 @@ import { QuorumPublicClient } from "@/services/QuorumPublicClient"
 import { DEFAULT_BLOCK_SCAN_INTERVAL_SECONDS } from "@/services/FillerConfigService"
 import { defaultLoggerContext, type Logger, type LoggerContext } from "@/services/Logger"
 import { reconstructOrdersFromLogs } from "./reconstruct"
-import type { ScannedFill, ScannedOrder } from "./types"
+import type { ScannedEscrowRelease, ScannedFill, ScannedOrder } from "./types"
 
 /** What one scan loop watches. Resolved by OrderScanner before construction. */
 export interface ScanTarget {
@@ -19,7 +19,10 @@ export interface ScanTarget {
 const GATEWAY_EVENTS = INTENT_GATEWAY_V2_ABI.filter(
 	(item) =>
 		item.type === "event" &&
-		(item.name === "OrderPlaced" || item.name === "OrderFilled" || item.name === "PartialFill"),
+		(item.name === "OrderPlaced" ||
+			item.name === "OrderFilled" ||
+			item.name === "PartialFill" ||
+			item.name === "EscrowReleased"),
 )
 
 /**
@@ -65,7 +68,7 @@ const STALL_REPORT_INTERVAL_MS = 60_000
  * reason it is tracked: a stalled pass logs nothing itself, so the phase is the
  * only evidence of which await never settled.
  */
-type ScanPhase = "head" | "logs" | "publish-orders" | "publish-fills"
+type ScanPhase = "head" | "logs" | "publish-orders" | "publish-fills" | "publish-releases"
 
 /** The in-flight pass the watchdog is timing. */
 interface InFlightPass {
@@ -95,6 +98,7 @@ export class ChainScanner {
 	private readonly mutex = new Mutex()
 	private orderHandler: (event: ScannedOrder) => void = () => {}
 	private fillHandler: (event: ScannedFill) => void = () => {}
+	private releaseHandler: (event: ScannedEscrowRelease) => void = () => {}
 	private errorHandler: (error: unknown) => void = () => {}
 	private readonly logger: Logger
 
@@ -150,6 +154,10 @@ export class ChainScanner {
 
 	onFill(handler: (event: ScannedFill) => void): void {
 		this.fillHandler = handler
+	}
+
+	onEscrowReleased(handler: (event: ScannedEscrowRelease) => void): void {
+		this.releaseHandler = handler
 	}
 
 	onError(handler: (error: unknown) => void): void {
@@ -348,6 +356,7 @@ export class ChainScanner {
 
 		const placed = logs.filter((log) => log.eventName === "OrderPlaced")
 		const filled = logs.filter((log) => log.eventName === "OrderFilled" || log.eventName === "PartialFill")
+		const released = logs.filter((log) => log.eventName === "EscrowReleased")
 
 		if (placed.length > 0) {
 			this.logger.trace(
@@ -365,6 +374,11 @@ export class ChainScanner {
 			)
 			this.enter("publish-fills")
 			await this.publishFills(filled)
+		}
+
+		if (released.length > 0) {
+			this.enter("publish-releases")
+			await this.publishReleases(released)
 		}
 
 		// The publishes above yield, so stop() may have landed inside them. An
@@ -456,6 +470,29 @@ export class ChainScanner {
 			} catch (error) {
 				this.logger.error({ err: error, log }, "Error parsing OrderFilled log")
 			}
+		}
+	}
+
+	private async publishReleases(logs: Array<Record<string, unknown>>): Promise<void> {
+		let published = 0
+		for (const log of logs) {
+			if (++published % PUBLISH_CHUNK === 0) {
+				await yieldToConsumers()
+				if (this.stopped) return
+			}
+			const args = log.args as { commitment?: HexString; solver?: string; tokens?: TokenInfo[] } | undefined
+			if (!args?.commitment) continue
+			const coords = log as unknown as LogCoords
+			this.releaseHandler({
+				commitment: args.commitment,
+				solver: args.solver ?? "",
+				tokens: args.tokens ?? [],
+				chainId: this.target.chainId,
+				blockNumber: coords.blockNumber ?? 0n,
+				blockHash: coords.blockHash ?? "",
+				logIndex: coords.logIndex ?? 0,
+				transactionHash: (log as { transactionHash?: string }).transactionHash,
+			})
 		}
 	}
 

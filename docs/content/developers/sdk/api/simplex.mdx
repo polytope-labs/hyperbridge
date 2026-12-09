@@ -227,6 +227,7 @@ on<E extends keyof SimplexEvents>(
 | `order:timing` | `{ orderId: string; phase: "evaluation" \| "confirmation" \| "queue_wait" \| "execution"; durationSec: number }` |
 | `order:filled-onchain` | `{ commitment: HexString; filler: string; chainId: number }` |
 | `order:fill-observed` | `{ commitment: HexString; filler: string; chainId: number; txHash?: string; ours: boolean }` — every `OrderFilled` on a configured chain; `ours` says whether this solver won it |
+| `escrow:redeemed` | `{ commitment: HexString; chainId: number; tokens: TokenInfo[]; txHash?: string }`: a cross-chain fill of ours was redeemed, so the source chain's gateway released its escrow to this solver. `chainId` is the source chain. A partially redeemed order can emit it more than once |
 | `limit-order:posted` | `{ order: LimitOrder }` — `limitOrders.create` stored the order and the orderbook accepted it (or, for a same-asset order, it was stored unposted) |
 | `limit-order:rejected` | `{ order: LimitOrder; code: string; message: string }` — the order was stored but the orderbook refused or never answered the posting |
 | `limit-order:cancelled` | `{ order: LimitOrder }` — `limitOrders.cancel` |

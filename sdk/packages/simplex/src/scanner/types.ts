@@ -5,7 +5,7 @@ import type { LoggerContext } from "@/services/Logger"
  * Shared event scanners.
  *
  * Scanning a chain is identical work for every filler: the `getLogs` filter is
- * `{ address: gateway, events: [OrderPlaced, OrderFilled, PartialFill] }` with
+ * `{ address: gateway, events: [OrderPlaced, OrderFilled, PartialFill, EscrowReleased] }` with
  * no filler-specific term, and rebuilding an `Order` from a log is a pure
  * function needing no further RPC. So N fillers on a chain issue N copies of the
  * same request stream unless they share one.
@@ -77,6 +77,24 @@ export interface ScannedFill {
 	complete?: boolean
 }
 
+/**
+ * An escrow the gateway released to a solver. It is emitted on a cross-chain order's source chain
+ * when Hyperbridge delivers the `RedeemEscrow` message a fill dispatched, once per withdrawal, so a
+ * partially redeemed order can release more than once.
+ */
+export interface ScannedEscrowRelease {
+	commitment: HexString
+	/** The solver paid. Not indexed, so every subscriber receives every release and matches its own address. */
+	solver: string
+	/** What was released to the solver. */
+	tokens: TokenInfo[]
+	chainId: number
+	blockNumber: bigint
+	blockHash: string
+	logIndex: number
+	transactionHash?: string
+}
+
 /** What {@link OrderScanner.create} needs to start scanning. */
 export interface OrderScannerOptions {
 	/** Chains to scan. The same shape as the filler config's `chains` array. */
@@ -93,6 +111,8 @@ export interface OrderScannerOptions {
 export interface OrderScannerHandlers {
 	onOrder(event: ScannedOrder): void
 	onFill(event: ScannedFill): void
+	/** Optional, so a subscriber or a custom scanner written before it still compiles. */
+	onEscrowReleased?(event: ScannedEscrowRelease): void
 	/**
 	 * A scan failed. Informational — the scanner retries on its own schedule and
 	 * never advances its cursor past a range it could not read.

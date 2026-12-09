@@ -64,3 +64,12 @@ through the monitor's `escrowReleased` event, which `Simplex` emits as `escrow:r
   is logged at `trace`, and the next poll reads from the same cursor.
 - The poller runs only with a signer. A watch-only solver runs on a throwaway key that nothing is
   released to.
+
+## Optional `[orderbook]`
+
+The `[orderbook]` section and its `url` are optional. Boot works out the network from the resolved
+chains, the same way it picks the indexer URL, and uses `DEFAULT_ORDERBOOK_URLS[network]` when
+`url` is left out. `OrderbookConfig.url` is optional in the type. `validateConfig` now refuses only an
+empty `url`, and checks the other fields when the section is given. When the setup wizard updates a
+config, it treats a section with no `url` like a built-in default, so the selected network's URL is
+written.

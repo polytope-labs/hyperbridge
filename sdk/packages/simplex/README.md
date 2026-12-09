@@ -37,7 +37,6 @@ const config: SimplexConfig = {
         hyperbridgeWsUrl: "wss://nexus.rpc.polytope.technology",
     },
     chains: [{ rpcUrls: ["https://base.example"] }, { rpcUrls: ["https://ethereum.example"] }],
-    orderbook: { url: "https://orderbook.hyperfx.finance/mainnet/graphql" },
 }
 
 const simplex = await Simplex.start({

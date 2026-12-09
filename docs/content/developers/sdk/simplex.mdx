@@ -47,10 +47,6 @@ const config: SimplexConfig = {
         { rpcUrls: ["https://base.example"] },
         { rpcUrls: ["https://arbitrum.example"] },
     ],
-    // Required. Prices come from the limit orders you post here.
-    orderbook: {
-        url: "https://orderbook.hyperfx.finance/mainnet/graphql",
-    },
 }
 
 const simplex = await Simplex.start({
@@ -331,7 +327,7 @@ Prices come from limit orders. A limit order states what the solver takes in and
 for that — "10,000 USDC in for 13,900,000 CNGN out" — and the rate and side of the book follow from
 those two amounts. An order is directional by construction: that one prices USDC → CNGN swaps and
 never the reverse, which needs its own order. Simplex posts each order to the HyperFX orderbook
-named in `config.orderbook`, and matches every incoming swap against all of its open orders. An
+(`config.orderbook.url`, or the one for your chains' network by default), and matches every incoming swap against all of its open orders. An
 order that matches nothing is not filled; there is no fallback price.
 
 ```ts lineNumbers
@@ -680,8 +676,8 @@ import { validateConfig } from "@hyperbridge/simplex"
 validateConfig(config)
 ```
 
-`validateConfig` refuses a config with no `orderbook` section, and one whose `defaultTtlSecs` is
-under the orderbook's 900-second floor. Limit orders themselves are not config, so nothing here
+`validateConfig` refuses an `orderbook.url` that is set but empty, and a `defaultTtlSecs`
+under the orderbook's 900-second floor. The `orderbook` section itself is optional. Limit orders themselves are not config, so nothing here
 checks them — `simplex.limitOrders.create` does that against the live orderbook.
 
 ## API reference

@@ -24,6 +24,7 @@ import type { ConfirmationPolicy } from "@/config/interpolated-curve"
 import {
 	DEFAULT_MAX_CONCURRENT_ORDERS,
 	DEFAULT_ORDERBOOK_TIMEOUT_MS,
+	DEFAULT_ORDERBOOK_URLS,
 	DEFAULT_RECONCILE_INTERVAL_SECS,
 	} from "@/config/defaults"
 import { ChainClientManager } from "@/services/ChainClientManager"
@@ -423,13 +424,15 @@ export async function bootFiller(config: FillerTomlConfig, options: BootOptions)
 	// Limit orders are inventory the operator opens while the filler runs, so the
 	// service exists as soon as an orderbook is configured, whether or not any
 	// order has been created yet.
-	// `validateConfig` refuses a config without an [orderbook] section, so a filler
-	// that reached here has one. Checked rather than asserted: boot is also entered
-	// from the setup API, and a filler with no orderbook has nothing to price from.
-	if (!config.orderbook) throw new Error("an [orderbook] section is required")
+	// The [orderbook] section is optional: without a url, the filler uses the HyperFX
+	// orderbook for the network its chains are on.
+	const network = resolvedChains.some((chain) => chainByChainId(chain.chainId)?.network === "testnet")
+		? "testnet"
+		: "mainnet"
+	const orderbook = config.orderbook ?? {}
 	const orderbookClient = new OrderbookClient(
-		config.orderbook.url,
-		config.orderbook.requestTimeoutMs ?? DEFAULT_ORDERBOOK_TIMEOUT_MS,
+		orderbook.url ?? DEFAULT_ORDERBOOK_URLS[network],
+		orderbook.requestTimeoutMs ?? DEFAULT_ORDERBOOK_TIMEOUT_MS,
 		options.loggers,
 	)
 	// Every bid is posted to the orderbook too, and to it alone when the account holds no
@@ -442,7 +445,7 @@ export async function bootFiller(config: FillerTomlConfig, options: BootOptions)
 		configService,
 		assetRegistry,
 		runtimeSigner,
-		config.orderbook.defaultTtlSecs ?? DEFAULT_LIMIT_ORDER_TTL_SECONDS,
+		orderbook.defaultTtlSecs ?? DEFAULT_LIMIT_ORDER_TTL_SECONDS,
 		new DelegationService(chainClientManager, configService, runtimeSigner),
 		options.loggers,
 		initialOrderNonce,
@@ -451,7 +454,7 @@ export async function bootFiller(config: FillerTomlConfig, options: BootOptions)
 		// Read live from the filler: the operator can switch a chain's watch-only mode at runtime.
 		(chain) => intentFiller.getWatchOnly()[configService.getChainId(chain)] === true,
 		// A fresh key every start, never written anywhere: authorising it replaces the last one on the orderbook.
-		config.orderbook.delegateHeartbeats === false ? undefined : privateKeySigner(generatePrivateKey()),
+		orderbook.delegateHeartbeats === false ? undefined : privateKeySigner(generatePrivateKey()),
 	)
 	// A fill has to work its limit order down and put the rest back on the book,
 	// which the filler cannot do until the service that owns the connection exists.
@@ -470,7 +473,7 @@ export async function bootFiller(config: FillerTomlConfig, options: BootOptions)
 	const lifecycle = new LimitOrderLifecycle(
 		limitOrderService,
 		{
-			reconcileIntervalSecs: config.orderbook?.reconcileIntervalSecs ?? DEFAULT_RECONCILE_INTERVAL_SECS,
+			reconcileIntervalSecs: orderbook.reconcileIntervalSecs ?? DEFAULT_RECONCILE_INTERVAL_SECS,
 			reconcileTallies: () => intentFiller.reconcileLimitOrderTallies(),
 		},
 		options.loggers,
@@ -506,9 +509,6 @@ export async function bootFiller(config: FillerTomlConfig, options: BootOptions)
 	// Fire-and-forget: the feed is observability, and a slow or absent indexer
 	// must not hold up the boot. Updated rows are re-emitted so open dashboards
 	// refresh in place.
-	const network = resolvedChains.some((chain) => chainByChainId(chain.chainId)?.network === "testnet")
-		? "testnet"
-		: "mainnet"
 	const indexerUrl = config.simplex.indexerUrl ?? DEFAULT_INDEXER_URLS[network]
 	void backfillOrderSummaries({
 		store: options.data.activity,

@@ -1033,7 +1033,6 @@ export class Simplex extends EventEmitter {
 		})
 	}
 
-
 	// ─── Lifecycle ──────────────────────────────────────────────────────────
 
 	/**

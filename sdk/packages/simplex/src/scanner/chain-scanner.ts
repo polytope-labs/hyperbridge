@@ -350,7 +350,7 @@ export class ChainScanner {
 		const filled = logs.filter((log) => log.eventName === "OrderFilled" || log.eventName === "PartialFill")
 
 		if (placed.length > 0) {
-			this.logger.info(
+			this.logger.trace(
 				{ chainId: this.target.chainId, fromBlock, toBlock, eventCount: placed.length },
 				"Found OrderPlaced events in block scan",
 			)
@@ -359,7 +359,7 @@ export class ChainScanner {
 		}
 
 		if (filled.length > 0) {
-			this.logger.info(
+			this.logger.trace(
 				{ chainId: this.target.chainId, fromBlock, toBlock, eventCount: filled.length },
 				"Found OrderFilled events in block scan",
 			)
@@ -410,7 +410,7 @@ export class ChainScanner {
 
 		let published = 0
 		for (const entry of rebuilt) {
-			this.logger.info({ orderId: entry.order.id, txHash: entry.transactionHash }, "New order detected")
+			this.logger.trace({ orderId: entry.order.id, txHash: entry.transactionHash }, "New order detected")
 			this.orderHandler({ ...entry, chain: this.target.chain, chainId: this.target.chainId })
 			if (++published % PUBLISH_CHUNK === 0) {
 				await yieldToConsumers()

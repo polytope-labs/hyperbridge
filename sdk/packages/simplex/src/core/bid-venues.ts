@@ -119,7 +119,7 @@ export class BridgeBalanceGate {
 			this.free = BigInt(account.data.free.toString())
 			if (this.cost === undefined) this.cost = await this.bidCost(api)
 		} catch (err) {
-			this.logger.warn(
+			this.logger.trace(
 				{ err },
 				this.free === undefined
 					? "Could not read the BRIDGE balance; bids go to Hyperbridge as usual"

@@ -1,4 +1,5 @@
 import { defaultLoggerContext, type Logger, type LoggerContext } from "@/services/Logger"
+import { retriedFailureLevel } from "./client"
 import type { LimitOrderService } from "./limit-orders"
 import { FALLBACK_HEARTBEAT_INTERVAL_MS } from "./types"
 
@@ -124,7 +125,7 @@ export class LimitOrderLifecycle {
 	private run(what: string, pass: () => Promise<unknown>): Promise<void> {
 		return pass().then(
 			() => {},
-			(err) => this.logger.warn({ err }, `Orderbook ${what} failed; trying again next tick`),
+			(err) => this.logger[retriedFailureLevel(err)]({ err }, `Orderbook ${what} failed; trying again next tick`),
 		)
 	}
 }

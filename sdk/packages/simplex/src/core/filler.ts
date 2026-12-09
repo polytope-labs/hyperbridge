@@ -790,7 +790,7 @@ export class IntentFiller {
 		// minutes, so the 5-minute tick fires while the last pass is still running.
 		// Two passes plan the same deficit twice, moving the money twice.
 		if (this.activeRebalances.size > 0) {
-			this.logger.info("Previous rebalance still running; skipping this tick")
+			this.logger.trace("Previous rebalance still running; skipping this tick")
 			return Promise.resolve()
 		}
 		const task = this.checkAndRebalance().catch((error) => {
@@ -1536,7 +1536,7 @@ export class IntentFiller {
 			return null
 		}
 
-		this.logger.info(
+		this.logger.trace(
 			{
 				orderId: order.id,
 				strategy: validStrategies[0].strategy.name,
@@ -1646,7 +1646,7 @@ export class IntentFiller {
 				profitUsd = evaluation.profitability
 			}
 
-			this.logger.info(
+			this.logger.trace(
 				{ orderId: order.id, strategy: bestStrategy.name, chain: order.destination },
 				"Executing order",
 			)
@@ -1714,7 +1714,7 @@ export class IntentFiller {
 						phase: "execution",
 						durationSec: execDurationSec,
 					})
-					this.logger.info({ orderId: order.id, result }, "Order execution completed")
+					this.logger.trace({ orderId: order.id, result }, "Order execution completed")
 
 					// Persist the bid FIRST, before any telemetry. By this point the bid is
 					// already on Hyperbridge holding a deposit, and the only way to reclaim

@@ -1,5 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { ORDERBOOK_DOCUMENTS, OrderbookClient, OrderbookRequestError, graphqlEndpoint } from "@/orderbook/client"
+import {
+	ORDERBOOK_DOCUMENTS,
+	OrderbookClient,
+	OrderbookGraphqlError,
+	OrderbookRequestError,
+	graphqlEndpoint,
+	retriedFailureLevel,
+} from "@/orderbook/client"
 
 /**
  * A deployment serves GraphQL under its base URL. An operator who configures the base alone used
@@ -69,5 +76,11 @@ describe("the orderbook endpoint", () => {
 		await expect(new OrderbookClient("https://orderbook.hyperfx.finance/mainnet", 5_000).limits()).rejects.toThrow(
 			"Orderbook at https://orderbook.hyperfx.finance/mainnet/graphql returned HTTP 405",
 		)
+	})
+
+	it("logs a retried failure at trace only when the orderbook gave no answer", () => {
+		expect(retriedFailureLevel(new OrderbookRequestError("Could not reach the orderbook"))).toBe("trace")
+		expect(retriedFailureLevel(new OrderbookGraphqlError("Cannot query field"))).toBe("warn")
+		expect(retriedFailureLevel(new Error("signer refused"))).toBe("warn")
 	})
 })

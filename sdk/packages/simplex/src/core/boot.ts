@@ -615,6 +615,7 @@ export async function bootFiller(config: FillerTomlConfig, options: BootOptions)
 
 	// What the solver holds, about once a day: the inventory profit is measured against. A
 	// signerless observer runs on a throwaway key that holds nothing worth recording.
+	let escrowRedemptions: EscrowRedemptionPoller | undefined
 	if (options.signer) {
 		const inventoryRecorder = new InventoryRecorder(
 			options.data.inventory,
@@ -625,15 +626,16 @@ export async function bootFiller(config: FillerTomlConfig, options: BootOptions)
 		inventoryRecorder.start()
 
 		// A cross-chain fill settles when its escrow is released on the source chain, often hours later.
-		const escrowRedemptions = new EscrowRedemptionPoller({
+		escrowRedemptions = new EscrowRedemptionPoller({
 			indexerUrl,
 			solver: runtimeSigner.address,
 			state: options.data.state,
 			logger: moduleLogger(options.loggers, "escrow-redemptions"),
 			onRedeemed: (redemption) => intentFiller.monitor.emit("escrowReleased", redemption),
 		})
-		started.push(() => escrowRedemptions.stop())
-		escrowRedemptions.start()
+		const poller = escrowRedemptions
+		started.push(() => poller.stop())
+		poller.start()
 	}
 
 	const watchOnlyChains = watchOnlyConfig
@@ -659,6 +661,8 @@ export async function bootFiller(config: FillerTomlConfig, options: BootOptions)
 		stopping = true
 		logger.warn(`Shutting down intent filler (${signal})...`)
 		balanceProvider.stop()
+		// Its timer would otherwise keep the process alive after the stop.
+		escrowRedemptions?.stop()
 		vaultVenue?.stopSweeping()
 		// Before the filler: an expiry tick queues retractions, and one landing after the
 		// filler's drain would find Hyperbridge disconnected.

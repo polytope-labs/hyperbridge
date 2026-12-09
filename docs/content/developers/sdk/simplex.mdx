@@ -21,6 +21,10 @@ npm install @hyperbridge/simplex
 
 Node.js 22.23.4+, 24.22.1+ or 26.12.1+. The package ships ESM and CJS builds with bundled types.
 
+For a complete solver to start from, see [simplex-playground](https://github.com/polytope-labs/simplex-playground).
+In four short files it signs through a custom signer that checks each bid before signing it, keeps a
+limit order priced from an exchange's ticker, and prints the order events.
+
 ## Starting a solver
 
 `Simplex.start` takes a plain config object and returns once the solver is running: chains resolved,

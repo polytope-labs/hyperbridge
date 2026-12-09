@@ -181,8 +181,9 @@ export class ChainScanner {
 				} catch (error) {
 					// The cursor and endpoints are what an operator needs to act: the
 					// error alone does not say which range failed or which provider set
-					// produced it.
-					this.logger.error(
+					// produced it. At trace, like every endpoint and quorum failure: the
+					// next tick retries from the same cursor, so a failed pass loses nothing.
+					this.logger.trace(
 						{
 							chainId: this.target.chainId,
 							cursor: this.cursor?.toString(),
@@ -227,7 +228,7 @@ export class ChainScanner {
 		if (pass.reportedAt !== 0 && now - pass.reportedAt < STALL_REPORT_INTERVAL_MS) return
 
 		pass.reportedAt = now
-		this.logger.warn(
+		this.logger.trace(
 			{
 				chainId: this.target.chainId,
 				phase: pass.phase,
@@ -248,7 +249,7 @@ export class ChainScanner {
 		this.pass = undefined
 		if (!pass || pass.reportedAt === 0) return
 
-		this.logger.warn(
+		this.logger.trace(
 			{
 				chainId: this.target.chainId,
 				phase: pass.phase,
@@ -278,14 +279,9 @@ export class ChainScanner {
 		})
 	}
 
-	/**
-	 * Where `retryPromise` records its attempts. It logs at `trace`, which the
-	 * default `info` level hides — and a retry here is not a curiosity: it holds
-	 * the scan mutex, so the chain is not being scanned while it runs. Lifted to
-	 * `warn` so the operator sees it without running the whole filler at trace.
-	 */
+	/** Where `retryPromise` records its attempts, tagged with the chain. */
 	private get retryLogger(): { trace: (message: string) => void } {
-		return { trace: (message: string) => this.logger.warn({ chainId: this.target.chainId }, message) }
+		return { trace: (message: string) => this.logger.trace({ chainId: this.target.chainId }, message) }
 	}
 
 	private async scan(): Promise<void> {
@@ -333,8 +329,7 @@ export class ChainScanner {
 					}),
 				{
 					// One retry, unlike the head read: a range the cursor is waiting on
-					// is worth a second attempt before the tick ends, and the retry line
-					// says so at `warn`.
+					// is worth a second attempt before the tick ends.
 					maxRetries: 2,
 					backoffMs: 250,
 					logMessage: `Failed to get gateway event logs on chain ${this.target.chainId} for ${fromBlock}..${toBlock}`,
@@ -392,7 +387,7 @@ export class ChainScanner {
 		const next = attempted / 2n
 		if (next >= this.span) return
 		this.span = next
-		this.logger.warn(
+		this.logger.trace(
 			{ chainId: this.target.chainId, span: Number(next) },
 			"Narrowing the block scan range after a failed read",
 		)
@@ -404,7 +399,7 @@ export class ChainScanner {
 		const next = this.span === 0n ? 1n : this.span * 2n
 		this.span = next > MAX_BLOCK_RANGE ? MAX_BLOCK_RANGE : next
 		if (this.span === MAX_BLOCK_RANGE) {
-			this.logger.info({ chainId: this.target.chainId }, "Block scan range back to full")
+			this.logger.trace({ chainId: this.target.chainId }, "Block scan range back to full")
 		}
 	}
 

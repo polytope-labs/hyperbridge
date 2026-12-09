@@ -160,7 +160,7 @@ export async function resolveChainConfigs(
 			}
 
 			for (const { url, error } of silent) {
-				logger?.warn(
+				logger?.trace(
 					{ url, chainId: first.chainId, answered: answered.length, of: rpcUrls.length, err: error },
 					"RPC endpoint could not report its chainId at startup; keeping it for the quorum to judge per call",
 				)

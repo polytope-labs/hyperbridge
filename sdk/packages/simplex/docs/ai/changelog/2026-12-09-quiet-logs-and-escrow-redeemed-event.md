@@ -73,3 +73,10 @@ chains, the same way it picks the indexer URL, and uses `DEFAULT_ORDERBOOK_URLS[
 empty `url`, and checks the other fields when the section is given. When the setup wizard updates a
 config, it treats a section with no `url` like a built-in default, so the selected network's URL is
 written.
+
+## Typed events
+
+`Simplex.on`, `once` and `off` take only the names in `SimplexEvents`, and `emit` takes only a
+matching payload. The catch-all `(event: string, listener: (...args: never[]) => void)` overloads are
+gone, so a misspelled event name is a compile error, and each listener's payload is typed from the
+name. `tests/simplex-events.types.test.ts` holds `@ts-expect-error` checks that `tsc` enforces.

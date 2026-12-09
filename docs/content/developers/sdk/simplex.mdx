@@ -312,8 +312,8 @@ simplex.on("activity", (event) => {
 })
 ```
 
-Payloads are inferred from the event name, so a wrong field is a compile error. A misspelled event
-name is not — the catch-all overload that keeps `EventEmitter` compatible accepts any string. These
+Payloads are inferred from the event name, and only the names in `SimplexEvents` are accepted, so a
+misspelled event or a wrong field is a compile error. These
 events are the whole telemetry surface: counters, dashboards and alerting are yours to build on
 them, with nothing privileged left inside.
 

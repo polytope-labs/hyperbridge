@@ -996,7 +996,8 @@ export class Simplex extends EventEmitter {
 				// the fill path. A host listener that throws would otherwise unwind into
 				// it and abort a fill mid-flight.
 				try {
-					this.emit(published, this.normalizePayload(published, payload))
+					// The map pairs each internal event with the public one whose payload it carries.
+					this.emit(published, this.normalizePayload(published, payload) as SimplexEvents[typeof published])
 				} catch (err) {
 					this.logger.error({ err, event: published }, "Event listener threw; continuing")
 				}
@@ -1156,23 +1157,23 @@ export class Simplex extends EventEmitter {
 	}
 
 	// ─── Typed events ───────────────────────────────────────────────────────
+	// Only the names in SimplexEvents are accepted, so a misspelled event is a compile error, and
+	// each listener's payload is typed from the name.
 
-	on<E extends keyof SimplexEvents>(event: E, listener: (payload: SimplexEvents[E]) => void): this
-	on(event: string, listener: (...args: never[]) => void): this
-	on(event: string, listener: (...args: never[]) => void): this {
-		return super.on(event, listener as (...args: unknown[]) => void)
+	on<E extends keyof SimplexEvents>(event: E, listener: (payload: SimplexEvents[E]) => void): this {
+		return super.on(event, listener)
 	}
 
-	once<E extends keyof SimplexEvents>(event: E, listener: (payload: SimplexEvents[E]) => void): this
-	once(event: string, listener: (...args: never[]) => void): this
-	once(event: string, listener: (...args: never[]) => void): this {
-		return super.once(event, listener as (...args: unknown[]) => void)
+	once<E extends keyof SimplexEvents>(event: E, listener: (payload: SimplexEvents[E]) => void): this {
+		return super.once(event, listener)
 	}
 
-	off<E extends keyof SimplexEvents>(event: E, listener: (payload: SimplexEvents[E]) => void): this
-	off(event: string, listener: (...args: never[]) => void): this
-	off(event: string, listener: (...args: never[]) => void): this {
-		return super.off(event, listener as (...args: unknown[]) => void)
+	off<E extends keyof SimplexEvents>(event: E, listener: (payload: SimplexEvents[E]) => void): this {
+		return super.off(event, listener)
+	}
+
+	emit<E extends keyof SimplexEvents>(event: E, payload: SimplexEvents[E]): boolean {
+		return super.emit(event, payload)
 	}
 
 	// ─── Internals ──────────────────────────────────────────────────────────

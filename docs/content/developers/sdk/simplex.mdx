@@ -306,6 +306,7 @@ simplex.on("rebalance", ({ success, transferCount, executedCount }) => {
     /* … */
 })
 // A cross-chain fill was redeemed: the source chain's gateway released its escrow to us.
+// Read from the Hyperbridge indexer, so it can arrive hours after the fill, or after a restart.
 simplex.on("escrow:redeemed", ({ commitment, chainId, tokens }) => { /* … */ })
 // A fill worked a limit order down and it went back on the book at its new size.
 simplex.on("limit-order:resized", ({ order, delivered }) => { /* … */ })

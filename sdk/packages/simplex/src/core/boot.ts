@@ -43,6 +43,7 @@ import { BalanceProvider } from "@/services/BalanceProvider"
 import { ActivityRecorder, type TokenDescriber } from "@/data/recorder"
 import { backfillOrderSummaries, DEFAULT_INDEXER_URLS } from "@/data/backfill"
 import { backfillVaultLedger } from "@/data/ledger-backfill"
+import { EscrowRedemptionPoller } from "@/data/escrow-redemptions"
 import { InventoryRecorder } from "@/data/inventory"
 import { chainByChainId } from "@/cli/init/chains"
 import type { SimplexDataStore } from "@/data/types"
@@ -622,6 +623,17 @@ export async function bootFiller(config: FillerTomlConfig, options: BootOptions)
 		)
 		started.push(() => inventoryRecorder.stop())
 		inventoryRecorder.start()
+
+		// A cross-chain fill settles when its escrow is released on the source chain, often hours later.
+		const escrowRedemptions = new EscrowRedemptionPoller({
+			indexerUrl,
+			solver: runtimeSigner.address,
+			state: options.data.state,
+			logger: moduleLogger(options.loggers, "escrow-redemptions"),
+			onRedeemed: (redemption) => intentFiller.monitor.emit("escrowReleased", redemption),
+		})
+		started.push(() => escrowRedemptions.stop())
+		escrowRedemptions.start()
 	}
 
 	const watchOnlyChains = watchOnlyConfig

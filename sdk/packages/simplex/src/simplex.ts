@@ -147,9 +147,11 @@ export interface SimplexEvents {
 	/**
 	 * A cross-chain fill of ours was redeemed: Hyperbridge delivered its `RedeemEscrow` message and the
 	 * source chain's gateway released the escrow to this solver. `chainId` is that source chain, and
-	 * `tokens` are what was released. A partially redeemed order can emit this more than once.
+	 * `tokens` are what was released. Read from the Hyperbridge indexer every 30 seconds, from a cursor
+	 * kept in the data store, so a release that landed while the solver was down is reported when it is
+	 * back. Delivery is at-least-once: de-duplicate on `txHash` if a repeat matters.
 	 */
-	"escrow:redeemed": { commitment: HexString; chainId: number; tokens: TokenInfo[]; txHash?: string }
+	"escrow:redeemed": { commitment: HexString; chainId: number; tokens: TokenInfo[]; txHash: HexString }
 	rebalance: { success: boolean; transferCount?: number; executedCount?: number; error?: string }
 	activity: ActivityEvent
 	"limit-order:posted": { order: LimitOrder }

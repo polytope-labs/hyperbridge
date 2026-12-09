@@ -12,7 +12,6 @@ import type {
 	OrderScanner as OrderScannerContract,
 	OrderScannerHandlers,
 	OrderScannerOptions,
-	ScannedEscrowRelease,
 	ScannedFill,
 	ScannedOrder,
 	ScannerChainConfig,
@@ -37,7 +36,6 @@ export class OrderScanner implements OrderScannerContract {
 	private readonly scanners = new Map<number, ChainScanner>()
 	private readonly orders: FanOut<ScannedOrder>
 	private readonly fills: FanOut<ScannedFill>
-	private readonly releases: FanOut<ScannedEscrowRelease>
 	// Boxed per subscription, not a Set of raw functions: two subscribers passing
 	// the same handler reference — the common case when one module wires several
 	// fillers — would otherwise share a single Set entry, and the first to close
@@ -59,7 +57,6 @@ export class OrderScanner implements OrderScannerContract {
 		// a filler with its own sinks would leak these records into the host.
 		this.orders = new FanOut<ScannedOrder>("orders", loggers)
 		this.fills = new FanOut<ScannedFill>("fills", loggers)
-		this.releases = new FanOut<ScannedEscrowRelease>("escrow releases", loggers)
 	}
 
 	/**
@@ -125,7 +122,6 @@ export class OrderScanner implements OrderScannerContract {
 
 		const orderConsumer = this.orders.add(handlers.onOrder)
 		const fillConsumer = this.fills.add(handlers.onFill)
-		const releaseConsumer = handlers.onEscrowReleased ? this.releases.add(handlers.onEscrowReleased) : undefined
 		const errorEntry = handlers.onError ? { handler: handlers.onError } : undefined
 		if (errorEntry) this.errors.add(errorEntry)
 
@@ -133,11 +129,10 @@ export class OrderScanner implements OrderScannerContract {
 			close: () => {
 				orderConsumer.close()
 				fillConsumer.close()
-				releaseConsumer?.close()
 				if (errorEntry) this.errors.delete(errorEntry)
 			},
 			get dropped() {
-				return orderConsumer.dropped + fillConsumer.dropped + (releaseConsumer?.dropped ?? 0)
+				return orderConsumer.dropped + fillConsumer.dropped
 			},
 		}
 	}
@@ -195,7 +190,6 @@ export class OrderScanner implements OrderScannerContract {
 		)
 		scanner.onOrder((event) => this.orders.publish(event))
 		scanner.onFill((event) => this.fills.publish(event))
-		scanner.onEscrowReleased((event) => this.releases.publish(event))
 		scanner.onError((error) => {
 			for (const entry of this.errors) {
 				try {

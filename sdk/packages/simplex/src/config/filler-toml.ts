@@ -180,7 +180,7 @@ export interface FillerTomlConfig {
 	allowlist?: AllowlistConfig
 	/** SimplexPaymaster fee-recycling keeper (`paymaster-keeper` subcommand). */
 	keeper?: PaymasterKeeperConfig
-	/** The HyperFX orderbook simplex posts its limit orders to. */
+	/** The HyperFX orderbook simplex posts its limit orders to. Optional: leave it out for the defaults. */
 	orderbook?: OrderbookConfig
 }
 
@@ -192,8 +192,8 @@ export interface FillerTomlConfig {
  * and closes while the filler runs rather than startup settings.
  */
 export interface OrderbookConfig {
-	/** GraphQL endpoint. */
-	url: string
+	/** GraphQL endpoint. Defaults to the HyperFX orderbook for the network the configured chains are on. */
+	url?: string
 	/**
 	 * How long a limit order lives, in seconds, and the TTL written into its posting,
 	 * when the create request names none. Defaults to 365 days; at least 900, the
@@ -333,8 +333,9 @@ function describeValue(value: unknown): string {
  * `TTL_TOO_SHORT` nobody sees until they try.
  */
 function validateOrderbookConfig(orderbook: OrderbookConfig): void {
-	if (!orderbook.url) {
-		throw new Error("orderbook.url is required")
+	// An empty string is a typo, not a request for the default: say so rather than guess.
+	if (orderbook.url !== undefined && !orderbook.url.trim()) {
+		throw new Error("orderbook.url is empty; leave it out to use the HyperFX orderbook for your network")
 	}
 	const positiveSeconds: [keyof OrderbookConfig, number | undefined, number][] = [
 		["defaultTtlSecs", orderbook.defaultTtlSecs, MIN_ORDER_TTL_SECONDS],
@@ -446,12 +447,8 @@ export function validateConfig(config: FillerTomlConfig, cliWatchOnly = false): 
 		validateRebalancingConfig(config.rebalancing)
 	}
 
-	// Simplex prices from the operator's limit orders and those live on the
-	// orderbook, so there is no configuration in which it is absent.
-	if (!config.orderbook) {
-		throw new Error("an [orderbook] section is required")
-	}
-	validateOrderbookConfig(config.orderbook)
+	// Optional: without it, boot uses the HyperFX orderbook for the network the chains are on.
+	if (config.orderbook) validateOrderbookConfig(config.orderbook)
 
 	if (config.assets) {
 		validateAssetDefinitions(config.assets)

@@ -21,6 +21,10 @@ npm install @hyperbridge/simplex
 
 Node.js 22.23.4+, 24.22.1+ or 26.12.1+. The package ships ESM and CJS builds with bundled types.
 
+For a complete solver to start from, see [simplex-example](https://github.com/polytope-labs/simplex-example).
+In four short files it signs through a custom signer that checks each bid before signing it, keeps a
+limit order priced from an exchange's ticker, and prints the order events.
+
 ## Starting a solver
 
 `Simplex.start` takes a plain config object and returns once the solver is running: chains resolved,
@@ -47,10 +51,6 @@ const config: SimplexConfig = {
         { rpcUrls: ["https://base.example"] },
         { rpcUrls: ["https://arbitrum.example"] },
     ],
-    // Required. Prices come from the limit orders you post here.
-    orderbook: {
-        url: "https://orderbook.hyperfx.finance/mainnet/graphql",
-    },
 }
 
 const simplex = await Simplex.start({
@@ -293,15 +293,20 @@ is what refuses an overfill. `activity` is observability — prune, sample or ca
 The solver emits a typed event for everything it does.
 
 ```ts lineNumbers
-simplex.on("order:detected", ({ order, transactionHash }) => { /* … */ })
-simplex.on("order:skipped", ({ orderId, reason }) => { /* … */ })
-simplex.on("order:filled", ({ orderId, txHash, volumeUsd, profitUsd }) => {
-    /* … */
-})
-simplex.on("order:executed", ({ orderId, success, strategy, error }) => {
-    /* … */
-})
-simplex.on("order:timing", ({ orderId, phase, durationSec }) => { /* … */ })
+// Every order event names the order by its commitment, the hash the gateway and the indexer use.
+simplex.on("order:detected", ({ commitment, order, txHash }) => { /* … */ })
+simplex.on("order:skipped", ({ commitment, reason }) => { /* … */ })
+// We bid. `success` means the bid is held, not taken; `error` says why it failed.
+simplex.on("order:bid", ({ commitment, success, error, profitUsd }) => { /* … */ })
+// One of our bids executed on the destination chain: the payout has left the wallet.
+simplex.on("order:filled", ({ commitment, chainId, outputs, complete }) => { /* … */ })
+// Another solver completed an order we bid on.
+simplex.on("order:lost", ({ commitment, filler }) => { /* … */ })
+// A fill of ours was paid: the order's escrow was released to us on its source chain. Same-chain
+// fills are paid in the fill itself; cross-chain ones when Hyperbridge delivers the redeem message.
+// Read from the Hyperbridge indexer, so it can arrive hours after the fill, or after a restart.
+simplex.on("order:redeemed", ({ commitment, chainId, inputs }) => { /* … */ })
+simplex.on("order:timing", ({ commitment, phase, durationSec }) => { /* … */ })
 simplex.on("rebalance", ({ success, transferCount, executedCount }) => {
     /* … */
 })
@@ -313,8 +318,8 @@ simplex.on("activity", (event) => {
 })
 ```
 
-Payloads are inferred from the event name, so a wrong field is a compile error. A misspelled event
-name is not — the catch-all overload that keeps `EventEmitter` compatible accepts any string. These
+Payloads are inferred from the event name, and only the names in `SimplexEvents` are accepted, so a
+misspelled event or a wrong field is a compile error. These
 events are the whole telemetry surface: counters, dashboards and alerting are yours to build on
 them, with nothing privileged left inside.
 
@@ -328,7 +333,7 @@ Prices come from limit orders. A limit order states what the solver takes in and
 for that — "10,000 USDC in for 13,900,000 CNGN out" — and the rate and side of the book follow from
 those two amounts. An order is directional by construction: that one prices USDC → CNGN swaps and
 never the reverse, which needs its own order. Simplex posts each order to the HyperFX orderbook
-named in `config.orderbook`, and matches every incoming swap against all of its open orders. An
+(`config.orderbook.url`, or the one for your chains' network by default), and matches every incoming swap against all of its open orders. An
 order that matches nothing is not filled; there is no fallback price.
 
 ```ts lineNumbers
@@ -677,8 +682,8 @@ import { validateConfig } from "@hyperbridge/simplex"
 validateConfig(config)
 ```
 
-`validateConfig` refuses a config with no `orderbook` section, and one whose `defaultTtlSecs` is
-under the orderbook's 900-second floor. Limit orders themselves are not config, so nothing here
+`validateConfig` refuses an `orderbook.url` that is set but empty, and a `defaultTtlSecs`
+under the orderbook's 900-second floor. The `orderbook` section itself is optional. Limit orders themselves are not config, so nothing here
 checks them — `simplex.limitOrders.create` does that against the live orderbook.
 
 ## API reference

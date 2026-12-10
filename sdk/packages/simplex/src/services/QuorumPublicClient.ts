@@ -371,9 +371,9 @@ export class QuorumPublicClient {
 	 * Records a task failure against its endpoint. Only the failures
 	 * {@link benchFor} names carry state: everything else stays per-call, as the
 	 * class doc promises.
-	 * The bench is the one silent state transition this class has, so it warns —
-	 * an operator whose bar just dropped from 2-of-2 to 1-of-1 should not need a
-	 * QuorumError to find out.
+	 * Logged at trace: free endpoints are benched many times an hour and recover on
+	 * their own, and a call the bench leaves without a quorum still throws a
+	 * QuorumError that names every endpoint.
 	 */
 	private noteFailure(idx: number, error: unknown): void {
 		const bench = benchFor(error)
@@ -381,7 +381,7 @@ export class QuorumPublicClient {
 		const url = this.rpcUrls[idx]
 		QuorumPublicClient.benchedUntil.set(url, Date.now() + bench.durationMs)
 		const remaining = this.size - this.suspended().length
-		this.logger?.warn(
+		this.logger?.trace(
 			{
 				url,
 				reason: bench.reason,

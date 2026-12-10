@@ -25,7 +25,7 @@ describe("ChainScanner stall watchdog", () => {
 				}
 			},
 		}
-		return { lines, context: new LoggerContext({ sink, level: "debug" }) }
+		return { lines, context: new LoggerContext({ sink, level: "trace" }) }
 	}
 
 	const stalls = (lines: Array<Record<string, unknown>>) =>

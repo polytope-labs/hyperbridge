@@ -550,6 +550,8 @@ export interface RuntimeState {
 	notifications?: NotificationRuntimeState
 	/** The latest BRIDGE top-up, kept so an open order is resumed or reclaimed after a restart. */
 	bridgeTopUp?: StoredBridgeTopUp
+	/** The indexer timestamp escrow releases are read from, in seconds, so none is missed across a restart. */
+	escrowRedemptionCursor?: string
 }
 
 export interface StoredBridgeTopUp {

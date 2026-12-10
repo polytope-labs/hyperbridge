@@ -222,6 +222,15 @@ export class OrderbookRequestError extends Error {}
  */
 export class OrderbookGraphqlError extends OrderbookRequestError {}
 
+/**
+ * The level for a failed orderbook request that the next tick retries: trace when no answer came
+ * back, since an unreachable or slow orderbook recovers on its own, and warn when it answered with
+ * an error, which sending the same request again will not fix.
+ */
+export function retriedFailureLevel(err: unknown): "trace" | "warn" {
+	return err instanceof OrderbookRequestError && !(err instanceof OrderbookGraphqlError) ? "trace" : "warn"
+}
+
 /** An error's message, or the value itself as a string. */
 export function describeError(err: unknown): string {
 	return err instanceof Error ? err.message : String(err)

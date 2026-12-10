@@ -5,7 +5,7 @@ description: What the common Simplex failures mean and what to change.
 
 # Troubleshooting
 
-For verbose output, set `logging = "debug"` in `[simplex]`, or pick a level on the dashboard's **Logs** page. Report bugs to the Hyperbridge GitHub with full logs (redact private keys).
+For verbose output, set `logging = "debug"` in `[simplex]`, or pick a level on the dashboard's **Logs** page. Failures Simplex recovers from on its own are logged only at `trace`: an RPC endpoint that is rate-limited or behind the chain, which is set aside for a while; a failed block scan, which is retried from the same block on the next tick; and an orderbook request that got no answer, which the next tick sends again. So are the internal steps of an order it bids on. Set `logging = "trace"` to see them. Report bugs to the Hyperbridge GitHub with full logs (redact private keys).
 
 ## **Nothing is being filled**
 
@@ -93,7 +93,7 @@ Deposit more of the token your limit orders pay out on their fill chains, or let
 
 ## **RPC rate limiting (429 errors)**
 
-Switch to a premium RPC provider, reduce `maxConcurrentOrders`, or raise `blockScanIntervalSeconds`. On free endpoints, the [free RPC table](/developers/evm/simplex/configuration#free-rpc-endpoints) notes the ones that rate-limit often.
+Switch to a premium RPC provider, reduce `maxConcurrentOrders`, or raise `blockScanIntervalSeconds`. On free endpoints, the [free RPC table](/developers/evm/simplex/configuration#free-rpc-endpoints) notes the ones that rate-limit often. To see which endpoint is being rate-limited and how often, set `logging = "trace"`.
 
 ---
 

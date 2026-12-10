@@ -502,6 +502,7 @@ describe("IntentFiller bid retraction", () => {
 				commitment: COMMITMENT,
 				filler: OTHER_FILLER,
 				chainId: 8453,
+				txHash: "0xfill",
 				ours: false,
 				complete,
 			})
@@ -528,6 +529,31 @@ describe("IntentFiller bid retraction", () => {
 
 			expect(retractBid).not.toHaveBeenCalled()
 			expect((await bidStorage.byCommitment(COMMITMENT))!.retracted).toBe(false)
+		})
+		it("reports the order lost when a rival completes an order we bid on", async () => {
+			const { filler, bidStorage } = build([{ success: true, extrinsicHash: "0x01" as HexString }])
+			await bidStorage.store({ commitment: COMMITMENT, bid: OUR_BID, success: true })
+			const lost: unknown[] = []
+			;(filler as any).monitor.on("orderLost", (event: unknown) => lost.push(event))
+
+			await observe(filler, true)
+
+			expect(lost).toEqual([{ commitment: COMMITMENT, chainId: 8453, filler: OTHER_FILLER, txHash: "0xfill" }])
+		})
+
+		it("reports no loss after a rival's partial fill, or on an order we never bid on", async () => {
+			const partial = build([])
+			await partial.bidStorage.store({ commitment: COMMITMENT, bid: OUR_BID, success: true })
+			const neverBid = build([])
+			const lost: unknown[] = []
+			for (const { filler } of [partial, neverBid]) {
+				;(filler as any).monitor.on("orderLost", (event: unknown) => lost.push(event))
+			}
+
+			await observe(partial.filler, false)
+			await observe(neverBid.filler, true)
+
+			expect(lost).toHaveLength(0)
 		})
 
 		it("does nothing for an order we never bid on", async () => {

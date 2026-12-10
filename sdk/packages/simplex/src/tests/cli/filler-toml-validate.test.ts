@@ -214,9 +214,13 @@ describe("validateConfig [orderbook]", () => {
 		orderbook,
 	})
 
-	it("refuses a config with no orderbook at all", () => {
+	it("accepts a config with no orderbook section, which boot defaults per network", () => {
 		const { orderbook: _dropped, ...noOrderbook } = minimalConfig()
-		expect(() => validateConfig(noOrderbook as FillerTomlConfig)).toThrow(/an \[orderbook\] section is required/)
+		expect(() => validateConfig(noOrderbook as FillerTomlConfig)).not.toThrow()
+	})
+
+	it("accepts a section that leaves the url out", () => {
+		expect(() => validateConfig(withOrderbook({ defaultTtlSecs: 1800 }))).not.toThrow()
 	})
 
 	it("accepts a well-formed block", () => {
@@ -232,8 +236,8 @@ describe("validateConfig [orderbook]", () => {
 		).not.toThrow()
 	})
 
-	it("requires a url, rather than failing on the first posting", () => {
-		expect(() => validateConfig(withOrderbook({ url: "" }))).toThrow(/orderbook.url is required/)
+	it("refuses an empty url, rather than reading it as the default", () => {
+		expect(() => validateConfig(withOrderbook({ url: "" }))).toThrow(/orderbook.url is empty/)
 	})
 
 	it("refuses a ttl below the orderbook's own floor", () => {

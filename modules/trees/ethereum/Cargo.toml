@@ -24,6 +24,7 @@ hash256-std-hasher = { version = "0.15.2", optional = true }
 tiny-keccak = { version = "2.0.2", features = ["keccak"],  optional = true }
 
 [dev-dependencies]
+alloy-trie = "0.9.4"
 hex = "0.4.3"
 hex-literal = "0.3.4"
 rlp-derive = "0.1.0"

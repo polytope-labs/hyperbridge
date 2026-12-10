@@ -1,0 +1,35 @@
+[package]
+name = "ismp-arc"
+version = "0.1.0"
+edition = "2021"
+description = "ISMP Consensus Client for the Arc Network"
+authors = ["Polytope Labs <hello@polytope.technology>"]
+publish = false
+
+[dependencies]
+anyhow = { workspace = true, default-features = false }
+codec = { workspace = true, default-features = false }
+
+ismp = { workspace = true }
+arc-verifier = { workspace = true }
+arc-primitives = { workspace = true }
+evm-state-machine = { workspace = true }
+pallet-ismp-host-executive = { workspace = true }
+
+[dependencies.polkadot-sdk]
+workspace = true
+features = ["sp-core"]
+
+[features]
+default = ["std"]
+std = [
+    "anyhow/std",
+    "polkadot-sdk/std",
+    "codec/std",
+    "arc-verifier/std",
+    "arc-primitives/std",
+    "ismp/std",
+    "evm-state-machine/std",
+    "pallet-ismp-host-executive/std",
+]
+try-runtime = ["polkadot-sdk/try-runtime"]

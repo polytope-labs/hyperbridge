@@ -15,6 +15,7 @@
 
 use std::{
 	collections::{BTreeMap, HashMap},
+	net::{Ipv4Addr, SocketAddr},
 	sync::Arc,
 };
 
@@ -22,7 +23,10 @@ use anyhow::Context;
 use clap::Parser;
 use futures::FutureExt;
 use ismp::host::StateMachine;
-use polkadot_sdk::sc_service::TaskManager;
+use polkadot_sdk::{
+	sc_service::TaskManager,
+	substrate_prometheus_endpoint::{init_prometheus, Registry},
+};
 use tesseract_consensus_config::create_client_map;
 use tesseract_primitives::IsmpProvider;
 use tesseract_substrate::{config::KeccakSubstrateChain, SubstrateClient};
@@ -71,6 +75,12 @@ pub struct Cli {
 	/// Path to the relayer database file (for fee tracking)
 	#[arg(short, long)]
 	pub db: String,
+	/// Serve Prometheus metrics on this port. Metrics are off when it isn't set.
+	#[arg(long)]
+	pub prometheus_port: Option<u16>,
+	/// Serve Prometheus metrics on all IPv4 interfaces instead of only on localhost.
+	#[arg(long, requires = "prometheus_port")]
+	pub prometheus_external: bool,
 }
 
 #[derive(clap::Subcommand, Debug)]
@@ -122,8 +132,38 @@ impl Cli {
 		let config = HyperbridgeConfig::parse_conf(&self.config).await?;
 		let relayer = config.relayer.clone();
 
+		let prometheus = match self.prometheus_port {
+			Some(port) => {
+				let registry = Registry::new();
+				messaging::metrics::register(&registry)?;
+				let ip = if self.prometheus_external {
+					Ipv4Addr::UNSPECIFIED
+				} else {
+					Ipv4Addr::LOCALHOST
+				};
+				Some((SocketAddr::from((ip, port)), registry))
+			},
+			None => None,
+		};
+
 		let tokio_handle = tokio::runtime::Handle::current();
-		let mut task_manager = TaskManager::new(tokio_handle, None)?;
+		let mut task_manager =
+			TaskManager::new(tokio_handle, prometheus.as_ref().map(|(_, registry)| registry))?;
+		let metrics_enabled = prometheus.is_some();
+		if let Some((addr, registry)) = prometheus {
+			// Not essential, as in sc-service: a metrics port that can't be bound must not stop
+			// relaying.
+			task_manager.spawn_handle().spawn(
+				"prometheus",
+				"metrics",
+				async move {
+					let res = init_prometheus(addr, registry).await;
+					tracing::error!(target: crate::LOG_TARGET, ?res, "prometheus server stopped");
+				}
+				.boxed(),
+			);
+			tracing::info!(target: crate::LOG_TARGET, %addr, "starting prometheus metrics server");
+		}
 
 		let tx_payment = Arc::new(
 			TransactionPayment::initialize(&self.db)
@@ -389,6 +429,16 @@ impl Cli {
 				.boxed(),
 			);
 			tracing::info!(target: crate::LOG_TARGET, "initialized liveness monitor task");
+		}
+
+		if metrics_enabled {
+			let hb = hyperbridge_provider.clone();
+			let chains = providers.clone();
+			task_manager.spawn_handle().spawn(
+				"consensus-metrics",
+				"metrics",
+				crate::monitor::record_consensus_metrics(hb, chains).boxed(),
+			);
 		}
 
 		tracing::info!(

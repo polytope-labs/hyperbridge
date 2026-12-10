@@ -23,6 +23,7 @@ pub(crate) const CLAIM_INTERVAL_SECS: u64 = 600;
 pub mod events;
 pub mod fees;
 mod get_requests;
+pub mod metrics;
 pub mod outbound;
 pub mod outbound_claim;
 pub mod outbound_request_claim;
@@ -140,7 +141,7 @@ where
 		let tx_payment = tx_payment.clone();
 		let config = config.clone();
 		let sender = fee_acc_sender.clone();
-		let name = format!("messaging-{}-{}", chain_b.name(), hyperbridge.name());
+		let name = format!("messaging-{}-{}", hyperbridge.name(), chain_b.name());
 		let span = tracing::info_span!("inbound_messaging", chain = %chain_b.name(), hb = %hyperbridge.name());
 		task_manager.spawn_essential_handle().spawn_blocking(
 			Box::leak(Box::new(name)),
@@ -513,6 +514,11 @@ async fn handle_update(
 		);
 
 		let res = chain_a.submit(messages.clone(), coprocessor).await;
+		metrics::submitted(
+			chain_b.state_machine_id().state_id,
+			chain_a.state_machine_id().state_id,
+			res.as_ref(),
+		);
 		match res {
 			Ok(TxResult { receipts, unsuccessful, new_epochs: _ }) => {
 				// Deliveries to hyperbridge itself are not accumulated, hyperbridge is

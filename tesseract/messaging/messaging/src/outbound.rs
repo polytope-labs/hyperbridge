@@ -161,6 +161,7 @@ pub async fn run(
 		// or written.
 		None => hyperbridge.initial_height(),
 	};
+	crate::metrics::proof_accepted(latest);
 	let mut cursors = BTreeMap::new();
 	for dest in destinations.keys() {
 		let start = match claim_tx_payment.as_ref() {
@@ -431,6 +432,7 @@ pub async fn run(
 			continue;
 		}
 		latest = new_height;
+		crate::metrics::proof_accepted(latest);
 		if let Some(tx_payment) = claim_tx_payment.as_ref() {
 			crate::save_height(tx_payment, &source, OUTBOUND_CHECKPOINT_DEST, latest).await;
 			for (dest, cursor) in &cursors {
@@ -642,7 +644,9 @@ async fn submit_for_dest(
 	// `submit` transparently picks the right transport — EVM destinations
 	// whose handler supports IHandlerV2 dispatch the whole batch as a single
 	// `batchCall(bytes[])` tx; everything else uses the legacy serial path.
-	let result = match dest.submit(batch, hb_state_machine_id.state_id).await {
+	let result = dest.submit(batch, hb_state_machine_id.state_id).await;
+	crate::metrics::submitted(hb_state_machine_id.state_id, dest_state_machine, result.as_ref());
+	let result = match result {
 		Ok(result) => result,
 		Err(err) => {
 			park_undelivered(
@@ -650,6 +654,15 @@ async fn submit_for_dest(
 				dest_state_machine,
 				&relayer_config,
 				requests,
+				&claim_tx_payment,
+			)
+			.await;
+			// The catch-up rotations landed before this batch failed, and the destination won't
+			// take them again, so their rewards have to be claimed now.
+			forward_consensus_delivery_claims(
+				&dest_name,
+				dest_state_machine,
+				catchup_new_epochs,
 				&claim_tx_payment,
 			)
 			.await;
@@ -1080,8 +1093,13 @@ async fn catch_up_rotations(
 			msgs = batch.len(),
 			"🛰️ Transmitting Mandatory Consensus Message to {dest_name}",
 		);
-		let result = dest.submit(batch, hyperbridge.state_machine_id().state_id).await?;
-		new_epochs.extend(result.new_epochs);
+		let result = dest.submit(batch, hyperbridge.state_machine_id().state_id).await;
+		crate::metrics::submitted(
+			hyperbridge.state_machine_id().state_id,
+			dest.state_machine_id().state_id,
+			result.as_ref(),
+		);
+		new_epochs.extend(result?.new_epochs);
 	}
 
 	Ok(new_epochs)

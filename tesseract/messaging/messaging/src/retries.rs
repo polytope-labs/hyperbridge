@@ -264,7 +264,13 @@ async fn retry_once(ctx: &RetryContext) -> Result<(), anyhow::Error> {
 			ctx.dest.name(),
 		);
 		let batch = prelude.into_iter().chain(outgoing.iter().cloned()).collect::<Vec<_>>();
-		match ctx.dest.submit(batch, ctx.coprocessor).await {
+		let result = ctx.dest.submit(batch, ctx.coprocessor).await;
+		crate::metrics::submitted(
+			ctx.coprocessor,
+			ctx.dest.state_machine_id().state_id,
+			result.as_ref(),
+		);
+		match result {
 			Ok(TxResult { receipts, unsuccessful, new_epochs: _ }) => {
 				record_deliveries(&ctx.tx_payment, &ctx.fee_acc_sender, receipts, ctx.coprocessor)
 					.await;

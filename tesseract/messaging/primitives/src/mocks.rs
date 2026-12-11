@@ -1,7 +1,7 @@
 use crate::{
 	BoxStream, ByzantineHandler, Cost, EstimateGasReturnParams, HandleGetResponse,
 	HyperbridgeClaim, IsmpHost, IsmpProvider, Query, Signature, StateMachineUpdated,
-	StateProofQueryType, TxResult, WithdrawFundsResult,
+	StateProofQueryType, TxReceipt, TxResult, WithdrawFundsResult,
 };
 use anyhow::{anyhow, Error};
 use futures::StreamExt;
@@ -10,6 +10,7 @@ use ismp::{
 	events::{Event, StateCommitmentVetoed},
 	host::StateMachine,
 	messaging::{CreateConsensusState, Message},
+	router::Request,
 };
 use pallet_ismp_host_executive::HostParam;
 use pallet_ismp_relayer::withdrawal::WithdrawalProof;
@@ -73,6 +74,9 @@ pub struct MockHost<C> {
 	pub updates: Arc<Mutex<Vec<StateMachineUpdated>>>,
 	/// The height returned by [`IsmpProvider::initial_height`].
 	pub initial_height: Arc<Mutex<u64>>,
+	/// When true, [`IsmpProvider::submit`] returns a receipt at the latest height for every POST
+	/// request it was sent, as if all of them landed.
+	pub submit_receipts: Arc<Mutex<bool>>,
 }
 
 impl<C> MockHost<C> {
@@ -103,6 +107,7 @@ impl<C> MockHost<C> {
 			query_heights: Arc::new(Mutex::new(Vec::new())),
 			updates: Arc::new(Mutex::new(Vec::new())),
 			initial_height: Arc::new(Mutex::new(0)),
+			submit_receipts: Arc::new(Mutex::new(false)),
 		}
 	}
 
@@ -123,6 +128,11 @@ impl<C> MockHost<C> {
 
 	pub fn with_state_proof(self, proof: Vec<u8>) -> Self {
 		*self.state_proof.lock().unwrap() = proof;
+		self
+	}
+
+	pub fn with_submit_receipts(self) -> Self {
+		*self.submit_receipts.lock().unwrap() = true;
 		self
 	}
 
@@ -428,8 +438,23 @@ impl<C: Codec + Send + Sync> IsmpProvider for MockHost<C> {
 		messages: Vec<Message>,
 		_coprocessor: StateMachine,
 	) -> Result<TxResult, Error> {
+		let receipts = match *self.submit_receipts.lock().unwrap() {
+			true => messages
+				.iter()
+				.filter_map(|message| match message {
+					Message::Request(message) => Some(message.requests.iter()),
+					_ => None,
+				})
+				.flatten()
+				.map(|post| TxReceipt {
+					query: Query::from(&Request::Post(post.clone())),
+					height: *self.latest_height.lock().unwrap(),
+				})
+				.collect(),
+			false => vec![],
+		};
 		self.submitted.lock().unwrap().push(messages);
-		Ok(TxResult::default())
+		Ok(TxResult { receipts, ..Default::default() })
 	}
 
 	fn request_commitment_full_key(&self, _commitment: H256) -> Vec<Vec<u8>> {
@@ -519,6 +544,7 @@ impl<C: Send + Sync> Clone for MockHost<C> {
 			query_heights: self.query_heights.clone(),
 			updates: self.updates.clone(),
 			initial_height: self.initial_height.clone(),
+			submit_receipts: self.submit_receipts.clone(),
 		}
 	}
 }

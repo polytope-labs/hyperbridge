@@ -134,6 +134,24 @@ fn canonicalize_beefy_proof(proof: &[u8]) -> Vec<u8> {
 	}
 }
 
+/// The on-chain allowlist of `(destination, source_module_id)` pairs that earn a relayer reward.
+/// `None` when it can't be read, which callers take as not filtering this time.
+pub(crate) async fn incentivized_modules(
+	hyperbridge: &SubstrateClient<KeccakSubstrateChain>,
+) -> Option<Arc<BTreeSet<Vec<u8>>>> {
+	match hyperbridge.incentivized_outbound_request_modules().await {
+		Ok(set) => Some(Arc::new(set)),
+		Err(err) => {
+			tracing::warn!(
+				target: LOG_TARGET,
+				?err,
+				"incentivized_outbound_request_modules fetch failed; not filtering this cycle",
+			);
+			None
+		},
+	}
+}
+
 pub async fn run(
 	hyperbridge: Arc<dyn IsmpProvider>,
 	hyperbridge_sub: SubstrateClient<KeccakSubstrateChain>,
@@ -318,20 +336,9 @@ pub async fn run(
 			"Received New Beefy Proof",
 		);
 
-		// On-chain allowlist of `(destination, source_module_id)` pairs that earn
-		// a relayer reward. Fetched once per BEEFY notification so governance
-		// updates take effect within one cycle (~6s on hyperbridge).
-		let incentivized = match hyperbridge_sub.incentivized_outbound_request_modules().await {
-			Ok(set) => Some(Arc::new(set)),
-			Err(err) => {
-				tracing::warn!(
-					target: LOG_TARGET,
-					?err,
-					"incentivized_outbound_request_modules fetch failed; not filtering this cycle",
-				);
-				None
-			},
-		};
+		// Fetched once per BEEFY notification so governance updates take effect
+		// within one cycle (~6s on hyperbridge).
+		let incentivized = incentivized_modules(&hyperbridge_sub).await;
 
 		let mut tasks = FuturesUnordered::new();
 		for (dest, cursor) in cursors.iter_mut() {
@@ -876,7 +883,7 @@ async fn forward_consensus_delivery_claims(
 /// recovers the original request from the batch and persists a
 /// [`PendingRequestDeliveryClaim`] row to the local DB. The periodic claim
 /// task picks these up on its next tick.
-async fn forward_request_delivery_claims(
+pub(crate) async fn forward_request_delivery_claims(
 	dest_name: &str,
 	dest_state_machine: StateMachine,
 	coprocessor: StateMachine,
@@ -1247,10 +1254,14 @@ pub async fn initialize(
 	// when a batch never landed. Listing a module in `retry_modules` is what
 	// switches this on; `retry_frequency` only paces it.
 	if relayer_config.retries_enabled() {
+		// Shared by every retry loop, which only reads the reward allowlist through it.
+		let retry_hb_sub =
+			SubstrateClient::<KeccakSubstrateChain>::new(hyperbridge_config.clone()).await?;
 		for (state_machine, dest) in &destinations {
 			let ctx = crate::retries::RetryContext {
 				dest: dest.clone(),
 				hyperbridge: hyperbridge_provider.clone(),
+				hyperbridge_sub: Some(retry_hb_sub.clone()),
 				proof_source: proof_source.clone(),
 				client_map: provider_clients.clone(),
 				tx_payment: tx_payment.clone(),

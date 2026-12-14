@@ -957,6 +957,13 @@ export class Simplex extends EventEmitter {
 		this.rebalancing = new RebalanceController(runtime, persist)
 		this.limitOrders = new LimitOrderController(runtime, (event, payload) => this.emit(event, payload))
 		this.forwardEvents()
+		// Escrow releases are read from the first `order:redeemed` listener on, however it is added. The
+		// first poll reports what was released while the solver was down and saves the cursors past it,
+		// so started any earlier it would report those releases to nobody. Nothing else reads them. The
+		// poller refuses to start again once shutdown has stopped it.
+		super.on("newListener", (event: string | symbol) => {
+			if (event === "order:redeemed") runtime.escrowRedemptions?.start()
+		})
 	}
 
 	/**
@@ -1197,24 +1204,11 @@ export class Simplex extends EventEmitter {
 	// each listener's payload is typed from the name.
 
 	on<E extends keyof SimplexEvents>(event: E, listener: (payload: SimplexEvents[E]) => void): this {
-		super.on(event, listener)
-		this.startEscrowRedemptions(event)
-		return this
+		return super.on(event, listener)
 	}
 
 	once<E extends keyof SimplexEvents>(event: E, listener: (payload: SimplexEvents[E]) => void): this {
-		super.once(event, listener)
-		this.startEscrowRedemptions(event)
-		return this
-	}
-
-	/**
-	 * Starts reading escrow releases when the first `order:redeemed` listener is attached. The first
-	 * poll reports what was released while the solver was down and moves the saved cursors past it, so
-	 * started any earlier it would report those releases to nobody. Nothing else reads them.
-	 */
-	private startEscrowRedemptions(event: keyof SimplexEvents): void {
-		if (event === "order:redeemed" && !this.stopped) this.runtime.escrowRedemptions?.start()
+		return super.once(event, listener)
 	}
 
 	off<E extends keyof SimplexEvents>(event: E, listener: (payload: SimplexEvents[E]) => void): this {

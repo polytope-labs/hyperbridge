@@ -554,10 +554,11 @@ export interface RuntimeState {
 	escrowRedemptionCursors?: Record<string, EscrowRedemptionCursor>
 }
 
-/** An escrow release in the indexer's order: its source block's time in seconds, then its id. */
+/** Where a chain's escrow releases are read from: the newest release's second, and the ids reported in it. */
 export interface EscrowRedemptionCursor {
+	/** A source block's time, in seconds. */
 	timestamp: string
-	id: string
+	ids: string[]
 }
 
 export interface StoredBridgeTopUp {

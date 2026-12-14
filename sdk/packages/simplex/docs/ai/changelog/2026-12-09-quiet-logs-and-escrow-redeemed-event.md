@@ -62,16 +62,21 @@ with `{ commitment, chainId, txHash, inputs }`. `chainId` is the source chain, w
 
 - **A cursor per chain.** The indexer runs one process per chain, and a release's `timestamp` is its
   source block's time, so one chain's releases can be indexed after a later release on another chain.
-  `RuntimeState.escrowRedemptionCursors` keeps, per source chain id, the last release reported as
-  `{ timestamp, id }`. Each poll reads every chain in `resolvedChains`, including one added at runtime,
-  for releases strictly after its cursor in `(timestamp, id)` order, 50 at a time, so any number of
-  releases in one second are paged through. A chain's first poll starts at the current time.
+  `RuntimeState.escrowRedemptionCursors` keeps, per source chain id, `{ timestamp, ids }`: the second of
+  the newest release reported, and the release ids reported in that second. Several blocks can share a
+  second and are indexed one at a time, and ids within a second are in no useful order, so each read
+  asks for releases at or after that second whose id is not in `ids`, 50 at a time, ordered by
+  `(timestamp, id)`. That reports a release indexed later in the same second whatever its id, and pages
+  through any number of releases in one second. Each poll reads every chain in `resolvedChains`,
+  including one added at runtime. A chain's first poll starts at the current time.
 - **Restarts.** The cursors are saved after each page, so a release that landed while the solver was
   down is reported when it is back. Redemption can come more than a day after the fill. A stop between
   reporting a release and saving its page can report it again, so delivery is at-least-once.
 - **Starting.** Boot builds the poller and `FillerRuntime.escrowRedemptions` holds it. `Simplex` starts
-  it when the first `order:redeemed` listener is attached with `on` or `once`, because its first poll
-  reports what was released while the solver was down and saves the cursors past it. Shutdown stops it.
+  it from a `newListener` handler when the first `order:redeemed` listener is added, by any method
+  (`on`, `once`, `addListener`, `prepend*Listener`), because its first poll reports what was released
+  while the solver was down and saves the cursors past it. Shutdown stops it, and a stopped poller does
+  not start again.
 - **What is reported.** Same-chain fills too: their escrow is released in the fill's own transaction,
   which the indexer records as a release like any other. A partial fill releases its share, so an order
   can be reported more than once. An indexer failure is logged at `trace`, and the next poll reads from

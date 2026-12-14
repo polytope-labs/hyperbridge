@@ -18,20 +18,21 @@ function release(id: string, timestamp: string, chain = "56") {
 }
 
 type Release = ReturnType<typeof release>
-type Read = { chain: string; timestamp: string; id: string }
+type Read = { chain: string; timestamp: string; ids: string[] }
 
 /**
  * Stands in for the indexer: holds every release, and answers each request as the real filter does,
- * the solver's releases on that chain strictly after `(timestamp, id)`, in that order, a page at a time.
+ * the solver's releases on that chain at or after `timestamp` whose id is not in `ids`, in
+ * `(timestamp, id)` order, a page at a time.
  */
 function indexer(...releases: Release[]) {
 	const reads: Read[] = []
 	vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
-		const { chain, timestamp, id, first } = JSON.parse(String(init?.body)).variables
-		reads.push({ chain, timestamp, id })
+		const { chain, timestamp, ids, first } = JSON.parse(String(init?.body)).variables
+		reads.push({ chain, timestamp, ids })
 		const nodes = releases
 			.filter((r) => r.chain === chain)
-			.filter((r) => BigInt(r.timestamp) > BigInt(timestamp) || (r.timestamp === timestamp && r.id > id))
+			.filter((r) => BigInt(r.timestamp) >= BigInt(timestamp) && !ids.includes(r.id))
 			.sort((a, b) => Number(BigInt(a.timestamp) - BigInt(b.timestamp)) || (a.id < b.id ? -1 : 1))
 			.slice(0, first)
 		return new Response(JSON.stringify({ data: { iOrderV3EscrowReleases: { nodes } } }))
@@ -62,12 +63,12 @@ describe("EscrowRedemptionPoller", () => {
 		const { reads } = indexer(release("1", "1796799999"))
 		const { instance, redeemed, store } = poller()
 		await instance.poll()
-		expect(reads).toEqual([{ chain: "56", timestamp: NOW, id: "" }])
+		expect(reads).toEqual([{ chain: "56", timestamp: NOW, ids: [] }])
 		expect(redeemed).toEqual([])
-		expect((await store.state.get()).escrowRedemptionCursors).toEqual({ "56": { timestamp: NOW, id: "" } })
+		expect((await store.state.get()).escrowRedemptionCursors).toEqual({ "56": { timestamp: NOW, ids: [] } })
 	})
 
-	it("reports every release with its tokens, and moves the cursor to the last one", async () => {
+	it("reports every release with its tokens, and moves the cursor to the newest second", async () => {
 		indexer(release("1", "1796800005"), release("2", "1796800009"))
 		const { instance, redeemed, store } = poller()
 		await instance.poll()
@@ -77,17 +78,22 @@ describe("EscrowRedemptionPoller", () => {
 			{ commitment: commitment("2"), chainId: 56, tokens, txHash: `0x${"2".padStart(64, "0")}` },
 		])
 		expect((await store.state.get()).escrowRedemptionCursors).toEqual({
-			"56": { timestamp: "1796800009", id: "2" },
+			"56": { timestamp: "1796800009", ids: ["2"] },
 		})
 	})
 
-	it("reports a release once, even when later ones land in the same second", async () => {
-		const source = indexer(release("1", "1796800005"))
-		const { instance, redeemed } = poller()
+	it("reports a release indexed later in the same second, whatever its id, and each one once", async () => {
+		const source = indexer(release("3", "1796800005"))
+		const { instance, redeemed, store } = poller()
 		await instance.poll()
-		source.add(release("3", "1796800005"))
+		// The next block in the same second, whose release id sorts below the one already reported.
+		source.add(release("1", "1796800005"))
 		await instance.poll()
-		expect(redeemed.map((r) => r.commitment)).toEqual([commitment("1"), commitment("3")])
+		await instance.poll()
+		expect(redeemed.map((r) => r.commitment)).toEqual([commitment("3"), commitment("1")])
+		expect((await store.state.get()).escrowRedemptionCursors).toEqual({
+			"56": { timestamp: "1796800005", ids: ["3", "1"] },
+		})
 	})
 
 	it("pages through more than a full page of releases in one second", async () => {
@@ -113,11 +119,11 @@ describe("EscrowRedemptionPoller", () => {
 
 	it("resumes from the saved cursors after a restart, so a release while it was down is reported", async () => {
 		const store = new MemoryDataStore()
-		await store.state.set({ escrowRedemptionCursors: { "56": { timestamp: "1796700000", id: "" } } })
+		await store.state.set({ escrowRedemptionCursors: { "56": { timestamp: "1796700000", ids: [] } } })
 		const { reads } = indexer(release("4", "1796750000"))
 		const { instance, redeemed } = poller(store)
 		await instance.poll()
-		expect(reads[0]).toEqual({ chain: "56", timestamp: "1796700000", id: "" })
+		expect(reads[0]).toEqual({ chain: "56", timestamp: "1796700000", ids: [] })
 		expect(redeemed).toHaveLength(1)
 	})
 
@@ -126,7 +132,20 @@ describe("EscrowRedemptionPoller", () => {
 		const { instance, redeemed, store } = poller()
 		await instance.poll()
 		expect(redeemed).toHaveLength(0)
-		expect((await store.state.get()).escrowRedemptionCursors).toEqual({ "56": { timestamp: NOW, id: "" } })
+		expect((await store.state.get()).escrowRedemptionCursors).toEqual({ "56": { timestamp: NOW, ids: [] } })
 		expect(logger.trace).toHaveBeenCalledWith(expect.anything(), expect.stringContaining("trying again next poll"))
+	})
+
+	it("does not start again once stopped, so a late listener cannot leave a timer running", () => {
+		vi.useFakeTimers()
+		try {
+			indexer()
+			const { instance } = poller()
+			instance.stop()
+			instance.start()
+			expect(vi.getTimerCount()).toBe(0)
+		} finally {
+			vi.useRealTimers()
+		}
 	})
 })

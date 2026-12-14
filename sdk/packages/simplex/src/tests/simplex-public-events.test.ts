@@ -85,7 +85,8 @@ describe("escrow redemption reads", () => {
 
 		simplex.on("order:bid", () => {})
 		expect(escrowRedemptions.start).not.toHaveBeenCalled()
-		simplex.on("order:redeemed", () => {})
+		// addListener is how rxjs fromEvent subscribes to a Node emitter; it bypasses the typed `on`.
+		simplex.addListener("order:redeemed", () => {})
 		expect(escrowRedemptions.start).toHaveBeenCalledOnce()
 	})
 })

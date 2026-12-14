@@ -9,14 +9,15 @@ export const ESCROW_REDEMPTION_POLL_MS = 30_000
 /** Releases read per request. A poll keeps reading until a page comes back short. */
 const PAGE_SIZE = 50
 
-const RELEASES_QUERY = `query EscrowReleases($solver: String!, $chain: String!, $timestamp: BigFloat!, $id: String!, $first: Int!) {
+const RELEASES_QUERY = `query EscrowReleases($solver: String!, $chain: String!, $timestamp: BigFloat!, $ids: [String!]!, $first: Int!) {
 	iOrderV3EscrowReleases(
 		first: $first
 		orderBy: [TIMESTAMP_ASC, ID_ASC]
 		filter: {
 			solver: { equalToInsensitive: $solver }
 			chain: { equalTo: $chain }
-			or: [{ timestamp: { greaterThan: $timestamp } }, { timestamp: { equalTo: $timestamp }, id: { greaterThan: $id } }]
+			timestamp: { greaterThanOrEqualTo: $timestamp }
+			id: { notIn: $ids }
 		}
 	) {
 		nodes {
@@ -57,18 +58,23 @@ export interface EscrowRedemption {
  * so an order can be reported more than once.
  *
  * The indexer runs one process per chain, so each chain's releases are indexed at their own pace and
- * carry their source block's time. The poller therefore keeps one cursor per chain, the last release
- * it reported as `(timestamp, id)`, and reads strictly after it in that order. The cursors are kept in
- * the runtime state, so a release that landed while the solver was down is reported once it is back. A
- * cursor is saved after each page, so a stop between reporting a release and saving can report it
- * again: delivery is at-least-once.
+ * carry their source block's time. The poller therefore keeps one cursor per chain: the second of the
+ * newest release it reported, and the ids it reported in that second. Several blocks can share a
+ * second and are indexed one at a time, and ids within a second are in no useful order, so each read
+ * takes that second again and leaves out only the ids already reported. A chain's releases are indexed
+ * in block order, so nothing appears in an earlier second.
+ *
+ * The cursors are kept in the runtime state, so a release that landed while the solver was down is
+ * reported once it is back. A cursor is saved after each page, so a stop between reporting a release
+ * and saving can report it again: delivery is at-least-once.
  *
  * Call `start` once listeners are attached: the first poll reports what was released while the solver
- * was down.
+ * was down. A stopped poller does not start again.
  */
 export class EscrowRedemptionPoller {
 	private timer?: NodeJS.Timeout
 	private polling = false
+	private stopped = false
 
 	constructor(
 		private readonly options: {
@@ -85,12 +91,13 @@ export class EscrowRedemptionPoller {
 	) {}
 
 	start(): void {
-		if (this.timer) return
+		if (this.timer || this.stopped) return
 		void this.poll()
 		this.timer = setInterval(() => void this.poll(), this.options.intervalMs ?? ESCROW_REDEMPTION_POLL_MS)
 	}
 
 	stop(): void {
+		this.stopped = true
 		clearInterval(this.timer)
 	}
 
@@ -111,13 +118,16 @@ export class EscrowRedemptionPoller {
 			let cursor = (await state.get()).escrowRedemptionCursors?.[chain]
 			if (!cursor) {
 				// A chain seen for the first time begins now: earlier releases belong to fills nobody is waiting on.
-				cursor = { timestamp: String(Math.floor((this.options.now ?? Date.now)() / 1000)), id: "" }
+				cursor = { timestamp: String(Math.floor((this.options.now ?? Date.now)() / 1000)), ids: [] }
 				await this.save(chain, cursor)
 			}
 			for (;;) {
 				const page = await this.read(chain, cursor)
 				for (const release of page) {
-					cursor = { timestamp: release.timestamp, id: release.id }
+					cursor =
+						release.timestamp === cursor.timestamp
+							? { timestamp: cursor.timestamp, ids: [...cursor.ids, release.id] }
+							: { timestamp: release.timestamp, ids: [release.id] }
 					const order = release.order
 					if (!order) continue
 					logger.info(
@@ -154,7 +164,13 @@ export class EscrowRedemptionPoller {
 			headers: { "content-type": "application/json" },
 			body: JSON.stringify({
 				query: RELEASES_QUERY,
-				variables: { solver: this.options.solver, chain, ...after, first: PAGE_SIZE },
+				variables: {
+					solver: this.options.solver,
+					chain,
+					timestamp: after.timestamp,
+					ids: after.ids,
+					first: PAGE_SIZE,
+				},
 			}),
 			signal: AbortSignal.timeout(15_000),
 		})

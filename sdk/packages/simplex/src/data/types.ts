@@ -550,8 +550,14 @@ export interface RuntimeState {
 	notifications?: NotificationRuntimeState
 	/** The latest BRIDGE top-up, kept so an open order is resumed or reclaimed after a restart. */
 	bridgeTopUp?: StoredBridgeTopUp
-	/** The indexer timestamp escrow releases are read from, in seconds, so none is missed across a restart. */
-	escrowRedemptionCursor?: string
+	/** Per source chain id, the last escrow release reported, so none is missed across a restart. */
+	escrowRedemptionCursors?: Record<string, EscrowRedemptionCursor>
+}
+
+/** An escrow release in the indexer's order: its source block's time in seconds, then its id. */
+export interface EscrowRedemptionCursor {
+	timestamp: string
+	id: string
 }
 
 export interface StoredBridgeTopUp {

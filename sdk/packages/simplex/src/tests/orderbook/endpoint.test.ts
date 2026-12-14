@@ -4,6 +4,7 @@ import {
 	OrderbookClient,
 	OrderbookGraphqlError,
 	OrderbookRequestError,
+	OrderbookUnreachableError,
 	graphqlEndpoint,
 	retriedFailureLevel,
 } from "@/orderbook/client"
@@ -79,8 +80,29 @@ describe("the orderbook endpoint", () => {
 	})
 
 	it("logs a retried failure at trace only when the orderbook gave no answer", () => {
-		expect(retriedFailureLevel(new OrderbookRequestError("Could not reach the orderbook"))).toBe("trace")
+		expect(retriedFailureLevel(new OrderbookUnreachableError("Could not reach the orderbook"))).toBe("trace")
+		expect(retriedFailureLevel(new OrderbookRequestError("returned HTTP 403 Forbidden"))).toBe("warn")
+		expect(retriedFailureLevel(new OrderbookRequestError("Unknown heartbeat result Foo"))).toBe("warn")
 		expect(retriedFailureLevel(new OrderbookGraphqlError("Cannot query field"))).toBe("warn")
 		expect(retriedFailureLevel(new Error("signer refused"))).toBe("warn")
+	})
+
+	it("treats a lost request or a gateway's 502, 503 or 504 as no answer, and any other status as one", async () => {
+		const client = new OrderbookClient("https://orderbook.hyperfx.finance/mainnet", 5_000)
+		const fetchMock = vi.spyOn(globalThis, "fetch")
+		const failure = async () => client.limits().catch((err: unknown) => err)
+
+		fetchMock.mockRejectedValue(new Error("connection reset"))
+		expect(await failure()).toBeInstanceOf(OrderbookUnreachableError)
+		for (const status of [502, 503, 504]) {
+			fetchMock.mockResolvedValue(new Response("", { status }))
+			expect(await failure()).toBeInstanceOf(OrderbookUnreachableError)
+		}
+		for (const status of [403, 404]) {
+			fetchMock.mockResolvedValue(new Response("", { status }))
+			const err = await failure()
+			expect(err).toBeInstanceOf(OrderbookRequestError)
+			expect(err).not.toBeInstanceOf(OrderbookUnreachableError)
+		}
 	})
 })

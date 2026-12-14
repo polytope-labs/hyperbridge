@@ -228,7 +228,7 @@ export class ChainScanner {
 		if (pass.reportedAt !== 0 && now - pass.reportedAt < STALL_REPORT_INTERVAL_MS) return
 
 		pass.reportedAt = now
-		this.logger.trace(
+		this.logger.warn(
 			{
 				chainId: this.target.chainId,
 				phase: pass.phase,
@@ -249,7 +249,7 @@ export class ChainScanner {
 		this.pass = undefined
 		if (!pass || pass.reportedAt === 0) return
 
-		this.logger.trace(
+		this.logger.warn(
 			{
 				chainId: this.target.chainId,
 				phase: pass.phase,

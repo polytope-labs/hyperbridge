@@ -270,8 +270,8 @@ export interface SimplexStatus {
  * The operator's limit orders: what simplex offers to pay, and what the
  * orderbook advertises on its behalf.
  *
- * Every method rejects when the filler was started without `[orderbook]`
- * enabled, rather than quietly doing nothing.
+ * They are posted to the configured `[orderbook] url`, or without one to the
+ * HyperFX orderbook for the network the chains are on.
  */
 export class LimitOrderController {
 	private indexed?: IndexerInventory
@@ -284,7 +284,7 @@ export class LimitOrderController {
 	private get service(): LimitOrderService {
 		const service = this.runtime.limitOrders
 		if (!service) {
-			throw new Error("No orderbook is configured — set [orderbook] url to use limit orders")
+			throw new Error("Limit orders are unavailable: this filler has no limit order service")
 		}
 		return service
 	}
@@ -1197,11 +1197,24 @@ export class Simplex extends EventEmitter {
 	// each listener's payload is typed from the name.
 
 	on<E extends keyof SimplexEvents>(event: E, listener: (payload: SimplexEvents[E]) => void): this {
-		return super.on(event, listener)
+		super.on(event, listener)
+		this.startEscrowRedemptions(event)
+		return this
 	}
 
 	once<E extends keyof SimplexEvents>(event: E, listener: (payload: SimplexEvents[E]) => void): this {
-		return super.once(event, listener)
+		super.once(event, listener)
+		this.startEscrowRedemptions(event)
+		return this
+	}
+
+	/**
+	 * Starts reading escrow releases when the first `order:redeemed` listener is attached. The first
+	 * poll reports what was released while the solver was down and moves the saved cursors past it, so
+	 * started any earlier it would report those releases to nobody. Nothing else reads them.
+	 */
+	private startEscrowRedemptions(event: keyof SimplexEvents): void {
+		if (event === "order:redeemed" && !this.stopped) this.runtime.escrowRedemptions?.start()
 	}
 
 	off<E extends keyof SimplexEvents>(event: E, listener: (payload: SimplexEvents[E]) => void): this {

@@ -9,7 +9,9 @@ internal step of an order it bid on. On free RPCs that was most of the log. Thes
   malformed response.
 - `resolveChainConfigs`: an endpoint that could not report its chain id at startup.
 - `ChainScanner`: `retryPromise` attempts (its `retryLogger` used to lift them to warn),
-  `Error in block scanner`, the stall watchdog and its recovery line, and the scan-range narrowing.
+  `Error in block scanner`, and the scan-range narrowing. The stall watchdog and its recovery line
+  stay at `warn`: they fire only once a pass has been stuck past its budget, and are what shows a chain
+  that stopped being scanned.
 - `EventMonitor`: `Order scanner reported a scan failure`, which repeated the scanner's own line.
 
 A quorum that cannot be reached still throws a `QuorumError` naming every endpoint, and the
@@ -18,9 +20,11 @@ scanner never advances its cursor past a range it could not read.
 ## Orderbook upkeep
 
 `retriedFailureLevel(err)` in `orderbook/client.ts` picks the level for a failed orderbook request
-that the next tick retries. It returns `trace` for an `OrderbookRequestError` that got no answer
-(unreachable, timed out, or a body that was not the orderbook's), and `warn` for an
-`OrderbookGraphqlError`, where the orderbook answered and refused. It is used for the lifecycle
+that the next tick retries. It returns `trace` for an `OrderbookUnreachableError`, where no answer came
+back: the request failed or timed out, or a gateway answered HTTP 502, 503 or 504. Everything else is
+`warn`, since sending the same request again will not fix it: a GraphQL error, any other HTTP status
+such as a 403 or 404 from a wrong url, a body that is not JSON, or a result simplex does not know.
+`OrderbookUnreachableError` is an `OrderbookRequestError`, so callers that retry those still do. It is used for the lifecycle
 passes (`Orderbook <pass> failed; trying again next tick`), the limits refresh and the heartbeat key
 authorisation and renewal. `Heartbeat brought suspended postings back` stays at `warn`. It is the
 line that says postings were suspended.
@@ -46,34 +50,46 @@ Startup lines are unchanged.
 ## Trade-off
 
 A chain whose endpoints all stay down, or an orderbook that stays unreachable, no longer shows at
-`info` or `warn`. For the orderbook, a resulting suspension still shows when it ends.
+`info` or `warn`. For the orderbook, a resulting suspension still shows when it ends. A chain whose
+scan hangs still shows through the stall watchdog.
+
 ## `order:redeemed`
 
 `EscrowRedemptionPoller` (`data/escrow-redemptions.ts`) reads the Hyperbridge indexer's
-`iOrderV3EscrowReleases` for this solver every 30 seconds (`ESCROW_REDEMPTION_POLL_MS`). It asks for
-releases at or after a timestamp cursor, oldest first, in pages of 50, and reports each one through the monitor's `escrowReleased` event, which `Simplex` emits as `order:redeemed` with
-`{ commitment, chainId, tokens, txHash }`. `chainId` is the source chain, where the escrow was held.
+`iOrderV3EscrowReleases` for this solver every 30 seconds (`ESCROW_REDEMPTION_POLL_MS`), and reports
+each release through the monitor's `escrowReleased` event, which `Simplex` emits as `order:redeemed`
+with `{ commitment, chainId, txHash, inputs }`. `chainId` is the source chain, where the escrow was held.
 
-- The cursor is `RuntimeState.escrowRedemptionCursor`, in seconds, written after each page. A first
-  start begins at the current time. Later starts resume from the cursor, so a release that landed while
-  the solver was down is reported when it is back. Redemption can come more than a day after the fill.
-- The read includes the cursor's own second, and the releases already reported in that second are kept
-  in memory. After a restart one of them can be reported again, so delivery is at-least-once.
-- Same-chain fills are reported too: their escrow is released in the fill's own transaction, which the
-  indexer records as a release like any other. A partial fill releases its share, so an order can be
-  reported more than once. An indexer failure is logged at `trace`, and the next poll reads from the
-  same cursor.
-- The poller runs only with a signer. A watch-only solver runs on a throwaway key that nothing is
+- **A cursor per chain.** The indexer runs one process per chain, and a release's `timestamp` is its
+  source block's time, so one chain's releases can be indexed after a later release on another chain.
+  `RuntimeState.escrowRedemptionCursors` keeps, per source chain id, the last release reported as
+  `{ timestamp, id }`. Each poll reads every chain in `resolvedChains`, including one added at runtime,
+  for releases strictly after its cursor in `(timestamp, id)` order, 50 at a time, so any number of
+  releases in one second are paged through. A chain's first poll starts at the current time.
+- **Restarts.** The cursors are saved after each page, so a release that landed while the solver was
+  down is reported when it is back. Redemption can come more than a day after the fill. A stop between
+  reporting a release and saving its page can report it again, so delivery is at-least-once.
+- **Starting.** Boot builds the poller and `FillerRuntime.escrowRedemptions` holds it. `Simplex` starts
+  it when the first `order:redeemed` listener is attached with `on` or `once`, because its first poll
+  reports what was released while the solver was down and saves the cursors past it. Shutdown stops it.
+- **What is reported.** Same-chain fills too: their escrow is released in the fill's own transaction,
+  which the indexer records as a release like any other. A partial fill releases its share, so an order
+  can be reported more than once. An indexer failure is logged at `trace`, and the next poll reads from
+  the same cursor.
+- The poller exists only with a signer. A watch-only solver runs on a throwaway key that nothing is
   released to.
 
 ## Optional `[orderbook]`
 
 The `[orderbook]` section and its `url` are optional. Boot works out the network from the resolved
 chains, the same way it picks the indexer URL, and uses `DEFAULT_ORDERBOOK_URLS[network]` when
-`url` is left out. `OrderbookConfig.url` is optional in the type. `validateConfig` now refuses only an
-empty `url`, and checks the other fields when the section is given. When the setup wizard updates a
-config, it treats a section with no `url` like a built-in default, so the selected network's URL is
-written.
+`url` is left out. Because that choice decides where limit orders and bids go, boot refuses a config
+whose chains are on both mainnet and testnet and that has no `url`. A chain simplex does not list in
+`INIT_CHAINS` counts as neither network. `OrderbookConfig.url` is optional in the type. `validateConfig`
+now refuses only an empty `url`, and checks the other fields when the section is given.
+`emitFillerToml` writes `[orderbook]` only when the config has one, so saving a config from the UI does
+not pin the url boot chose. When the setup wizard updates a config, it treats a section with no `url`
+like a built-in default, so the selected network's URL is written.
 
 ## Typed events
 
@@ -88,23 +104,24 @@ The order events are named for what happened to the order, and every one names i
 `orderId` was the same value (`order.id = orderCommitment(order)` in `scanner/reconstruct.ts`) under a
 second name. Transaction hashes are `txHash` throughout.
 
-| Event | Was | Payload |
+| Event | Replaces | Payload |
 |---|---|---|
 | `order:detected` | same name | `{ commitment, order, txHash, blockHash }` (`transactionHash` became `txHash`) |
 | `order:skipped` | same name | `{ commitment, reason }` |
 | `order:timing` | same name | `{ commitment, phase, durationSec }` |
 | `order:bid` | `order:executed` | `{ commitment, success, error?, volumeUsd?, profitUsd? }` |
 | `order:filled` | `order:filled-onchain` | `{ commitment, chainId, txHash?, outputs, inputs, complete }` |
-| `order:lost` | `order:fill-observed` | `{ commitment, chainId, filler, txHash? }` |
-| `order:redeemed` | `escrow:redeemed` | `{ commitment, chainId, txHash, inputs }` |
+| `order:lost` | `order:fill-observed`, narrower: see below | `{ commitment, chainId, filler, txHash? }` |
+| `order:redeemed` | new | `{ commitment, chainId, txHash, inputs }` |
 
 - The old bid-time `order:filled` is gone. Its `volumeUsd` and `profitUsd` ride on `order:bid`.
 - `order:bid` dropped `strategy`, which was always the one engine, and the Hyperbridge extrinsic hash.
 - `order:filled` dropped `filler`, which was always this solver. It gained the amounts and `complete`:
   false for a `PartialFill`, true for an `OrderFilled`.
-- `order:lost` is emitted from `IntentFiller.handleRivalCompletion`. That runs when a rival's complete
-  fill lands on an order we still have a live bid on. A rival's partial fill, and an order we never bid
-  on, do not emit it.
+- `order:lost` is not a rename of `order:fill-observed`, which fired for every fill on every chain. It is
+  emitted from `IntentFiller.handleRivalCompletion`, only when a rival's complete fill lands on an order
+  we still have a live bid on. A rival's partial fill, and an order we never bid on, do not emit it. A
+  listener that used `order:fill-observed` for this solver's own fills should use `order:filled`.
 - `PUBLIC_EVENTS` in `simplex.ts` maps each internal monitor event to its public name and payload, and
   replaces `EVENT_MAP` and `normalizePayload`. The internal events and their payloads are unchanged,
   because the activity feed reads them. `tests/simplex-public-events.test.ts` pins each mapping.

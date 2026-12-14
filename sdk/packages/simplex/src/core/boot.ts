@@ -127,6 +127,11 @@ export interface FillerRuntime {
 	fillerAddress: HexString
 	/** The indexer this filler reads history from: order details, and what it held at past moments. */
 	indexerUrl: string
+	/**
+	 * Reports escrow releases to the monitor's `escrowReleased`. Not started by boot: its first poll
+	 * reports what was released while the solver was down, so it starts once listeners are attached.
+	 */
+	escrowRedemptions?: EscrowRedemptionPoller
 	/** A token's registry symbol and on-chain decimals, where either can be had. */
 	describeToken: TokenDescriber
 	watchOnly?: Record<number, boolean>
@@ -215,6 +220,15 @@ export async function bootFiller(config: FillerTomlConfig, options: BootOptions)
 		})
 	}
 	logger.info({ chains: resolvedChains.map((c) => c.chainId) }, "Chain IDs resolved")
+
+	// The default decides where limit orders and bids go, so a config whose chains span both networks
+	// has to say which orderbook it means. A chain simplex does not list counts as neither.
+	const chainNetworks = new Set(resolvedChains.map((chain) => chainByChainId(chain.chainId)?.network).filter(Boolean))
+	if (!config.orderbook?.url && chainNetworks.size > 1) {
+		throw new Error(
+			"The configured chains are on both mainnet and testnet; set [orderbook] url to the orderbook to post to",
+		)
+	}
 
 	const fillerConfigForService: FillerServiceConfig = {
 		maxConcurrentOrders: config.simplex.maxConcurrentOrders ?? DEFAULT_MAX_CONCURRENT_ORDERS,
@@ -422,8 +436,7 @@ export async function bootFiller(config: FillerTomlConfig, options: BootOptions)
 	started.push(() => intentFiller.stop())
 
 	// Limit orders are inventory the operator opens while the filler runs, so the
-	// service exists as soon as an orderbook is configured, whether or not any
-	// order has been created yet.
+	// service exists whether or not any order has been created yet.
 	// The [orderbook] section is optional: without a url, the filler uses the HyperFX
 	// orderbook for the network its chains are on.
 	const network = resolvedChains.some((chain) => chainByChainId(chain.chainId)?.network === "testnet")
@@ -629,13 +642,13 @@ export async function bootFiller(config: FillerTomlConfig, options: BootOptions)
 		escrowRedemptions = new EscrowRedemptionPoller({
 			indexerUrl,
 			solver: runtimeSigner.address,
+			chains: () => resolvedChains.map((chain) => chain.chainId),
 			state: options.data.state,
 			logger: moduleLogger(options.loggers, "escrow-redemptions"),
 			onRedeemed: (redemption) => intentFiller.monitor.emit("escrowReleased", redemption),
 		})
 		const poller = escrowRedemptions
 		started.push(() => poller.stop())
-		poller.start()
 	}
 
 	const watchOnlyChains = watchOnlyConfig
@@ -743,6 +756,7 @@ export async function bootFiller(config: FillerTomlConfig, options: BootOptions)
 		resolvedChains,
 		fillerAddress: runtimeSigner.address as HexString,
 		indexerUrl,
+		escrowRedemptions,
 		describeToken,
 		watchOnly: watchOnlyConfig,
 		config,

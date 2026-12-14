@@ -1,6 +1,10 @@
-import { describe, expect, it } from "vitest"
+import { EventEmitter } from "node:events"
+import { describe, expect, it, vi } from "vitest"
 import type { HexString, Order } from "@hyperbridge/sdk"
-import { PUBLIC_EVENTS } from "@/simplex"
+import type { FillerRuntime } from "@/core/boot"
+import { LoggerContext } from "@/services/Logger"
+import { PUBLIC_EVENTS, Simplex } from "@/simplex"
+import { stubOrderScanner } from "./helpers/stub-scanner"
 
 /**
  * The filler's internal events are untyped, so these pin each public payload against an internal one
@@ -64,5 +68,24 @@ describe("public order events", () => {
 	it("report a lost order with the solver that won it", () => {
 		const lost = { commitment: COMMITMENT, chainId: 56, filler: "0xRival", txHash: TX }
 		expect(publish("orderLost", lost)).toEqual(["order:lost", lost])
+	})
+})
+
+describe("escrow redemption reads", () => {
+	it("start with the first order:redeemed listener, so the catch-up poll has someone to tell", () => {
+		const escrowRedemptions = { start: vi.fn() }
+		const runtime = {
+			loggers: new LoggerContext({}),
+			intentFiller: { monitor: new EventEmitter() },
+			activity: new EventEmitter(),
+			orderScanner: stubOrderScanner(),
+			escrowRedemptions,
+		} as unknown as FillerRuntime
+		const simplex = new (Simplex as any)(runtime, {}) as Simplex
+
+		simplex.on("order:bid", () => {})
+		expect(escrowRedemptions.start).not.toHaveBeenCalled()
+		simplex.on("order:redeemed", () => {})
+		expect(escrowRedemptions.start).toHaveBeenCalledOnce()
 	})
 })

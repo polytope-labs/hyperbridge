@@ -1,7 +1,7 @@
 import type { HexString, TokenInfo } from "@hyperbridge/sdk"
 import type { Logger } from "@/services/Logger"
 import { patchRuntimeState } from "./state"
-import type { StateStore } from "./types"
+import type { EscrowRedemptionCursor, StateStore } from "./types"
 
 /** How often the indexer is asked for new releases. */
 export const ESCROW_REDEMPTION_POLL_MS = 30_000
@@ -9,11 +9,15 @@ export const ESCROW_REDEMPTION_POLL_MS = 30_000
 /** Releases read per request. A poll keeps reading until a page comes back short. */
 const PAGE_SIZE = 50
 
-const RELEASES_QUERY = `query EscrowReleases($solver: String!, $after: BigFloat!, $first: Int!) {
+const RELEASES_QUERY = `query EscrowReleases($solver: String!, $chain: String!, $timestamp: BigFloat!, $id: String!, $first: Int!) {
 	iOrderV3EscrowReleases(
 		first: $first
 		orderBy: [TIMESTAMP_ASC, ID_ASC]
-		filter: { solver: { equalToInsensitive: $solver }, timestamp: { greaterThanOrEqualTo: $after } }
+		filter: {
+			solver: { equalToInsensitive: $solver }
+			chain: { equalTo: $chain }
+			or: [{ timestamp: { greaterThan: $timestamp } }, { timestamp: { equalTo: $timestamp }, id: { greaterThan: $id } }]
+		}
 	) {
 		nodes {
 			id
@@ -50,22 +54,28 @@ export interface EscrowRedemption {
  * A same-chain fill releases the escrow in the fill's own transaction. A cross-chain fill is settled
  * when Hyperbridge delivers its `RedeemEscrow` message and the source chain's gateway releases the
  * escrow, minutes or more than a day after the fill. A partial fill releases its share of the escrow,
- * so an order can be reported more than once. The indexer keeps every release, so the poller reads
- * forward from a timestamp cursor kept in the runtime state, and a release that landed while the
- * solver was down is reported once it is back. The read is inclusive of the cursor's own second, so
- * after a restart a release in that second can be reported again: delivery is at-least-once.
+ * so an order can be reported more than once.
+ *
+ * The indexer runs one process per chain, so each chain's releases are indexed at their own pace and
+ * carry their source block's time. The poller therefore keeps one cursor per chain, the last release
+ * it reported as `(timestamp, id)`, and reads strictly after it in that order. The cursors are kept in
+ * the runtime state, so a release that landed while the solver was down is reported once it is back. A
+ * cursor is saved after each page, so a stop between reporting a release and saving can report it
+ * again: delivery is at-least-once.
+ *
+ * Call `start` once listeners are attached: the first poll reports what was released while the solver
+ * was down.
  */
 export class EscrowRedemptionPoller {
 	private timer?: NodeJS.Timeout
 	private polling = false
-	private cursor?: string
-	/** Releases already reported in the cursor's second, which the inclusive read returns again. */
-	private reportedAtCursor = new Set<string>()
 
 	constructor(
 		private readonly options: {
 			indexerUrl: string
 			solver: string
+			/** The chains this solver fills on, read at every poll, so a chain added at runtime is covered. */
+			chains: () => number[]
 			state: StateStore
 			logger: Logger
 			onRedeemed: (redemption: EscrowRedemption) => void
@@ -75,6 +85,7 @@ export class EscrowRedemptionPoller {
 	) {}
 
 	start(): void {
+		if (this.timer) return
 		void this.poll()
 		this.timer = setInterval(() => void this.poll(), this.options.intervalMs ?? ESCROW_REDEMPTION_POLL_MS)
 	}
@@ -83,29 +94,30 @@ export class EscrowRedemptionPoller {
 		clearInterval(this.timer)
 	}
 
-	/** Reads every release since the cursor and reports each one. Never rejects. */
+	/** Reads every chain's releases since its cursor and reports each one. Never rejects. */
 	async poll(): Promise<void> {
 		if (this.polling) return
 		this.polling = true
+		try {
+			for (const chainId of new Set(this.options.chains())) await this.pollChain(String(chainId))
+		} finally {
+			this.polling = false
+		}
+	}
+
+	private async pollChain(chain: string): Promise<void> {
 		const { state, logger } = this.options
 		try {
-			if (this.cursor === undefined) {
-				// A first start begins now: the releases before it belong to fills nobody is waiting on.
-				const saved = (await state.get()).escrowRedemptionCursor
-				this.cursor = saved ?? String(Math.floor((this.options.now ?? Date.now)() / 1000))
-				if (saved === undefined) await patchRuntimeState(state, { escrowRedemptionCursor: this.cursor })
+			let cursor = (await state.get()).escrowRedemptionCursors?.[chain]
+			if (!cursor) {
+				// A chain seen for the first time begins now: earlier releases belong to fills nobody is waiting on.
+				cursor = { timestamp: String(Math.floor((this.options.now ?? Date.now)() / 1000)), id: "" }
+				await this.save(chain, cursor)
 			}
 			for (;;) {
-				const page = await this.read(this.cursor)
-				let reported = 0
+				const page = await this.read(chain, cursor)
 				for (const release of page) {
-					if (release.timestamp !== this.cursor) {
-						this.cursor = release.timestamp
-						this.reportedAtCursor.clear()
-					}
-					if (this.reportedAtCursor.has(release.id)) continue
-					this.reportedAtCursor.add(release.id)
-					reported++
+					cursor = { timestamp: release.timestamp, id: release.id }
 					const order = release.order
 					if (!order) continue
 					logger.info(
@@ -122,25 +134,27 @@ export class EscrowRedemptionPoller {
 						txHash: release.transactionHash as HexString,
 					})
 				}
-				await patchRuntimeState(state, { escrowRedemptionCursor: this.cursor })
-				// A full page of releases all seen before would otherwise be read forever.
-				if (page.length < PAGE_SIZE || reported === 0) break
+				if (page.length > 0) await this.save(chain, cursor)
+				if (page.length < PAGE_SIZE) break
 			}
 		} catch (err) {
 			// The next poll reads from the same cursor, so nothing is lost.
-			logger.trace({ err }, "Could not read escrow releases from the indexer; trying again next poll")
-		} finally {
-			this.polling = false
+			logger.trace({ err, chain }, "Could not read escrow releases from the indexer; trying again next poll")
 		}
 	}
 
-	private async read(after: string): Promise<IndexedRelease[]> {
+	private async save(chain: string, cursor: EscrowRedemptionCursor): Promise<void> {
+		const cursors = (await this.options.state.get()).escrowRedemptionCursors ?? {}
+		await patchRuntimeState(this.options.state, { escrowRedemptionCursors: { ...cursors, [chain]: cursor } })
+	}
+
+	private async read(chain: string, after: EscrowRedemptionCursor): Promise<IndexedRelease[]> {
 		const response = await fetch(this.options.indexerUrl, {
 			method: "POST",
 			headers: { "content-type": "application/json" },
 			body: JSON.stringify({
 				query: RELEASES_QUERY,
-				variables: { solver: this.options.solver, after, first: PAGE_SIZE },
+				variables: { solver: this.options.solver, chain, ...after, first: PAGE_SIZE },
 			}),
 			signal: AbortSignal.timeout(15_000),
 		})

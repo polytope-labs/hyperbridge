@@ -68,6 +68,16 @@ describe("boot signer requirement", () => {
 	})
 })
 
+describe("default orderbook", () => {
+	it("refuses chains on both networks without an orderbook url, since it would not know where to post", async () => {
+		const { orderbook: _, ...withoutOrderbook } = config()
+		const resolvedChains = [56, 97].map((chainId) => ({ chainId, rpcUrls: [rpc.url] }) as ResolvedChainConfig)
+		await expect(bootFiller(withoutOrderbook, { ...bootOptions(), resolvedChains })).rejects.toThrow(
+			/both mainnet and testnet; set \[orderbook\] url/,
+		)
+	})
+})
+
 describe("allChainsWatchOnly", () => {
 	const chains = (...ids: number[]) => ids.map((chainId) => ({ chainId }) as ResolvedChainConfig)
 

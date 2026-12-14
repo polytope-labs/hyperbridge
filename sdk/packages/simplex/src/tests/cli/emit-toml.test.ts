@@ -186,6 +186,13 @@ describe("emitFillerToml", () => {
 		expect(parse(toml).chains).toEqual([{ rpcUrls: ["https://eth.example/rpc"] }])
 	})
 
+	it("writes no [orderbook] for a config without one, so boot keeps choosing it by network", () => {
+		const { orderbook: _, ...without } = minimalSameAsset
+		const emitted = emitFillerToml(without)
+		expect(emitted).not.toContain("[orderbook]")
+		expect(parse(emitted).orderbook).toBeUndefined()
+	})
+
 	it("renders chain comments above each [[chains]] entry", () => {
 		const emitted = emitFillerToml(minimalSameAsset, { chainComments: ["Ethereum (1)", "Base (8453)"] })
 		expect(emitted).toContain("# Ethereum (1)\n[[chains]]")

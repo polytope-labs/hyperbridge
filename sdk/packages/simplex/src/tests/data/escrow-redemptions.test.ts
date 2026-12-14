@@ -3,12 +3,13 @@ import { MemoryDataStore } from "@/data/memory"
 import { EscrowRedemptionPoller } from "@/data/escrow-redemptions"
 
 const SOLVER = "0x21426D68a9E5Df153FE75cE0fEd20173EBcb80eF"
+const NOW = "1796800000"
 const logger = { trace: vi.fn(), debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn(), fatal: vi.fn() }
 
-function release(id: string, timestamp: string) {
+function release(id: string, timestamp: string, chain = "56") {
 	return {
 		id,
-		chain: "56",
+		chain,
 		timestamp,
 		transactionHash: `0x${id.padStart(64, "0")}`,
 		order: { commitment: `0x${id.padStart(64, "c")}` },
@@ -16,68 +17,107 @@ function release(id: string, timestamp: string) {
 	}
 }
 
-/** Answers each indexer request with the next page, and records the cursor each one read from. */
-function indexer(...pages: ReturnType<typeof release>[][]) {
-	const reads: string[] = []
+type Release = ReturnType<typeof release>
+type Read = { chain: string; timestamp: string; id: string }
+
+/**
+ * Stands in for the indexer: holds every release, and answers each request as the real filter does,
+ * the solver's releases on that chain strictly after `(timestamp, id)`, in that order, a page at a time.
+ */
+function indexer(...releases: Release[]) {
+	const reads: Read[] = []
 	vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
-		reads.push(JSON.parse(String(init?.body)).variables.after)
-		return new Response(JSON.stringify({ data: { iOrderV3EscrowReleases: { nodes: pages.shift() ?? [] } } }))
+		const { chain, timestamp, id, first } = JSON.parse(String(init?.body)).variables
+		reads.push({ chain, timestamp, id })
+		const nodes = releases
+			.filter((r) => r.chain === chain)
+			.filter((r) => BigInt(r.timestamp) > BigInt(timestamp) || (r.timestamp === timestamp && r.id > id))
+			.sort((a, b) => Number(BigInt(a.timestamp) - BigInt(b.timestamp)) || (a.id < b.id ? -1 : 1))
+			.slice(0, first)
+		return new Response(JSON.stringify({ data: { iOrderV3EscrowReleases: { nodes } } }))
 	})
-	return reads
+	return { reads, add: (...more: Release[]) => releases.push(...more) }
 }
 
-function poller(store = new MemoryDataStore()) {
-	const redeemed: unknown[] = []
+function poller(store = new MemoryDataStore(), chains = [56]) {
+	const redeemed: { commitment: string; chainId: number }[] = []
 	const instance = new EscrowRedemptionPoller({
 		indexerUrl: "https://indexer.test/",
 		solver: SOLVER,
+		chains: () => chains,
 		state: store.state,
 		logger,
 		onRedeemed: (redemption) => redeemed.push(redemption),
-		now: () => 1_796_800_000_000,
+		now: () => Number(NOW) * 1000,
 	})
 	return { instance, redeemed, store }
 }
 
+const commitment = (id: string) => `0x${id.padStart(64, "c")}`
+
 describe("EscrowRedemptionPoller", () => {
 	afterEach(() => vi.restoreAllMocks())
 
-	it("starts at the current time on a first start, and keeps that cursor", async () => {
-		const reads = indexer([])
-		const { instance, store } = poller()
+	it("starts each chain at the current time on a first start, and keeps that cursor", async () => {
+		const { reads } = indexer(release("1", "1796799999"))
+		const { instance, redeemed, store } = poller()
 		await instance.poll()
-		expect(reads).toEqual(["1796800000"])
-		expect((await store.state.get()).escrowRedemptionCursor).toBe("1796800000")
+		expect(reads).toEqual([{ chain: "56", timestamp: NOW, id: "" }])
+		expect(redeemed).toEqual([])
+		expect((await store.state.get()).escrowRedemptionCursors).toEqual({ "56": { timestamp: NOW, id: "" } })
 	})
 
-	it("reports every release with its tokens, same-chain or cross-chain, and moves the cursor", async () => {
-		indexer([release("1", "1796800005"), release("2", "1796800009")])
+	it("reports every release with its tokens, and moves the cursor to the last one", async () => {
+		indexer(release("1", "1796800005"), release("2", "1796800009"))
 		const { instance, redeemed, store } = poller()
 		await instance.poll()
 		const tokens = [{ token: `0x${"55".repeat(32)}`, amount: 829585000000000000000n }]
 		expect(redeemed).toEqual([
-			{ commitment: `0x${"1".padStart(64, "c")}`, chainId: 56, tokens, txHash: `0x${"1".padStart(64, "0")}` },
-			{ commitment: `0x${"2".padStart(64, "c")}`, chainId: 56, tokens, txHash: `0x${"2".padStart(64, "0")}` },
+			{ commitment: commitment("1"), chainId: 56, tokens, txHash: `0x${"1".padStart(64, "0")}` },
+			{ commitment: commitment("2"), chainId: 56, tokens, txHash: `0x${"2".padStart(64, "0")}` },
 		])
-		expect((await store.state.get()).escrowRedemptionCursor).toBe("1796800009")
+		expect((await store.state.get()).escrowRedemptionCursors).toEqual({
+			"56": { timestamp: "1796800009", id: "2" },
+		})
 	})
 
-	it("does not report a release twice when the inclusive read returns it again", async () => {
-		const reads = indexer([release("1", "1796800005")], [release("1", "1796800005"), release("3", "1796800005")])
+	it("reports a release once, even when later ones land in the same second", async () => {
+		const source = indexer(release("1", "1796800005"))
 		const { instance, redeemed } = poller()
 		await instance.poll()
+		source.add(release("3", "1796800005"))
 		await instance.poll()
-		expect(reads).toEqual(["1796800000", "1796800005"])
-		expect(redeemed).toHaveLength(2)
+		expect(redeemed.map((r) => r.commitment)).toEqual([commitment("1"), commitment("3")])
 	})
 
-	it("resumes from the saved cursor after a restart, so a release while it was down is reported", async () => {
+	it("pages through more than a full page of releases in one second", async () => {
+		const ids = Array.from({ length: 120 }, (_, i) => `r${String(i).padStart(3, "0")}`)
+		indexer(...ids.map((id) => release(id, "1796800005")))
+		const { instance, redeemed } = poller()
+		await instance.poll()
+		expect(redeemed.map((r) => r.commitment)).toEqual(ids.map(commitment))
+	})
+
+	it("keeps a cursor per chain, so a chain indexed late still reports an earlier release", async () => {
+		const source = indexer(release("1", "1796800010", "56"))
+		const { instance, redeemed } = poller(new MemoryDataStore(), [56, 1])
+		await instance.poll()
+		// Ethereum's release is older than BSC's, but is indexed only now.
+		source.add(release("2", "1796800004", "1"))
+		await instance.poll()
+		expect(redeemed.map((r) => [r.commitment, r.chainId])).toEqual([
+			[commitment("1"), 56],
+			[commitment("2"), 1],
+		])
+	})
+
+	it("resumes from the saved cursors after a restart, so a release while it was down is reported", async () => {
 		const store = new MemoryDataStore()
-		await store.state.set({ escrowRedemptionCursor: "1796700000" })
-		const reads = indexer([release("4", "1796750000")])
+		await store.state.set({ escrowRedemptionCursors: { "56": { timestamp: "1796700000", id: "" } } })
+		const { reads } = indexer(release("4", "1796750000"))
 		const { instance, redeemed } = poller(store)
 		await instance.poll()
-		expect(reads).toEqual(["1796700000"])
+		expect(reads[0]).toEqual({ chain: "56", timestamp: "1796700000", id: "" })
 		expect(redeemed).toHaveLength(1)
 	})
 
@@ -86,7 +126,7 @@ describe("EscrowRedemptionPoller", () => {
 		const { instance, redeemed, store } = poller()
 		await instance.poll()
 		expect(redeemed).toHaveLength(0)
-		expect((await store.state.get()).escrowRedemptionCursor).toBe("1796800000")
+		expect((await store.state.get()).escrowRedemptionCursors).toEqual({ "56": { timestamp: NOW, id: "" } })
 		expect(logger.trace).toHaveBeenCalledWith(expect.anything(), expect.stringContaining("trying again next poll"))
 	})
 })

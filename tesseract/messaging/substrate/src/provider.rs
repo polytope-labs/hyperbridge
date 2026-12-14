@@ -887,6 +887,8 @@ where
 		coprocessor: StateMachine,
 	) -> Result<TxResult, anyhow::Error> {
 		let mut futs = vec![];
+		// The messages each extrinsic in `futs` carries, in the same order.
+		let mut sent: Vec<Vec<Message>> = vec![];
 		let is_hyperbridge = self.state_machine == coprocessor;
 		for msg in &mut messages {
 			if let Some(bytes) = encode_message(&msg) {
@@ -919,9 +921,12 @@ where
 			);
 			// We don't compress consensus messages
 			futs.push(send_unsigned_extrinsic(&self.client, extrinsic, false));
+			// A consensus update that fails delivers no message the caller could retry.
+			sent.push(vec![]);
 		}
 
 		for msg in messages.iter().filter(|msg| !matches!(msg, Message::Consensus(_))) {
+			sent.push(vec![msg.clone()]);
 			let extrinsic = subxt::dynamic::tx(
 				"Ismp",
 				"handle_unsigned",
@@ -952,15 +957,8 @@ where
 				futs.push(send_unsigned_extrinsic(&self.client, extrinsic, false))
 			}
 		}
-		let results = futures::future::join_all(futs)
-			.await
-			.into_iter()
-			.collect::<Result<Vec<_>, _>>()?;
-		let receipts = results
-			.into_iter()
-			.filter_map(|val| val.map(|(_, receipts)| receipts))
-			.flatten()
-			.collect::<Vec<_>>();
+		let outcomes = futures::future::join_all(futs).await.into_iter().zip(sent).collect();
+		let (receipts, unsuccessful) = join_submissions(outcomes)?;
 
 		let mut results = vec![];
 		let height = {
@@ -996,7 +994,7 @@ where
 				_ => {},
 			}
 		}
-		Ok(TxResult { receipts: results, ..Default::default() })
+		Ok(TxResult { receipts: results, unsuccessful, ..Default::default() })
 	}
 
 	async fn query_challenge_period(&self, id: StateMachineId) -> Result<Duration, anyhow::Error> {
@@ -1131,9 +1129,39 @@ fn encode_message(msg: &Message) -> Option<[u8; 32]> {
 	};
 }
 
+/// Joins the outcome of every extrinsic `submit` sent with the messages it carried. The receipts of
+/// each extrinsic that landed are kept and the messages of one that failed are returned as
+/// unsuccessful, so one rejected extrinsic doesn't hide the deliveries of the others. Only when
+/// none of them landed is the first error returned.
+fn join_submissions<Hash, Receipt>(
+	outcomes: Vec<(Result<Option<(Hash, Vec<Receipt>)>, Error>, Vec<Message>)>,
+) -> Result<(Vec<Receipt>, Vec<Message>), Error> {
+	let mut receipts = vec![];
+	let mut unsuccessful = vec![];
+	let mut first_error = None;
+	let mut landed = false;
+	for (outcome, sent) in outcomes {
+		match outcome {
+			Ok(result) => {
+				landed = true;
+				receipts.extend(result.into_iter().flat_map(|(_, receipts)| receipts));
+			},
+			Err(err) => {
+				log::warn!(target: crate::LOG_TARGET, "An extrinsic failed, its messages were not delivered: {err:?}");
+				unsuccessful.extend(sent);
+				first_error.get_or_insert(err);
+			},
+		}
+	}
+	match first_error {
+		Some(err) if !landed => Err(err),
+		_ => Ok((receipts, unsuccessful)),
+	}
+}
+
 #[cfg(test)]
 mod tests {
-	use ismp::host::StateMachine;
+	use ismp::{host::StateMachine, messaging::Message};
 	use subxt::{config::Header, ext::subxt_rpcs::rpc_params};
 	use subxt_utils::Hyperbridge;
 	use tesseract_primitives::ProofAccepted;
@@ -1320,5 +1348,52 @@ mod tests {
 			.await
 			.expect("a finalized head within the block time")
 			.expect("a well formed header");
+	}
+
+	fn request(nonce: u64) -> Message {
+		Message::Request(ismp::messaging::RequestMessage {
+			requests: vec![ismp::router::PostRequest {
+				source: StateMachine::Evm(1),
+				dest: StateMachine::Kusama(4009),
+				nonce,
+				from: vec![],
+				to: vec![],
+				timeout_timestamp: 0,
+				body: vec![],
+			}],
+			proof: ismp::messaging::Proof {
+				height: ismp::consensus::StateMachineHeight {
+					id: ismp::consensus::StateMachineId {
+						state_id: StateMachine::Evm(1),
+						consensus_state_id: *b"ETH0",
+					},
+					height: 1,
+				},
+				proof: vec![],
+			},
+			signer: vec![],
+		})
+	}
+
+	#[test]
+	fn a_rejected_extrinsic_keeps_the_receipts_of_the_others() {
+		let outcomes = vec![
+			(Ok(Some(((), vec![1u8, 2]))), vec![request(1)]),
+			(Err(anyhow::anyhow!("pool rejected it")), vec![request(2)]),
+			(Ok(None), vec![]),
+		];
+		let (receipts, unsuccessful) = super::join_submissions(outcomes).unwrap();
+		assert_eq!(receipts, vec![1, 2]);
+		assert_eq!(unsuccessful, vec![request(2)]);
+	}
+
+	#[test]
+	fn a_submission_where_nothing_landed_is_an_error() {
+		let outcomes: Vec<(Result<Option<((), Vec<u8>)>, _>, _)> = vec![
+			(Err(anyhow::anyhow!("first")), vec![request(1)]),
+			(Err(anyhow::anyhow!("second")), vec![request(2)]),
+		];
+		let err = super::join_submissions(outcomes).unwrap_err();
+		assert_eq!(err.to_string(), "first");
 	}
 }

@@ -958,16 +958,21 @@ where
 			}
 		}
 		let outcomes = futures::future::join_all(futs).await.into_iter().zip(sent).collect();
-		let (receipts, unsuccessful) = join_submissions(outcomes)?;
+		let (receipts, unsuccessful, landed_at) = join_submissions(outcomes)?;
 
 		let mut results = vec![];
-		let height = {
-			let block = self
+		// The receipts are recorded at the highest block the extrinsics landed in. Every landed
+		// extrinsic reports its block, so the head is only a fallback, and failing to read it is
+		// the one way a submission that landed still returns an error.
+		let height = match landed_at {
+			Some(number) => number,
+			None => self
 				.rpc
 				.chain_get_header(None)
 				.await?
-				.ok_or_else(|| anyhow!("Failed to get latest height"))?;
-			block.number().into()
+				.ok_or_else(|| anyhow!("Failed to get latest height"))?
+				.number()
+				.into(),
 		};
 		for msg in messages {
 			match msg {
@@ -1132,19 +1137,24 @@ fn encode_message(msg: &Message) -> Option<[u8; 32]> {
 /// Joins the outcome of every extrinsic `submit` sent with the messages it carried. The receipts of
 /// each extrinsic that landed are kept and the messages of one that failed are returned as
 /// unsuccessful, so one rejected extrinsic doesn't hide the deliveries of the others. Only when
-/// none of them landed is the first error returned.
+/// none of them landed is the first error returned. The last element is the highest block any of
+/// them landed in, where every receipt returned exists.
 fn join_submissions<Hash, Receipt>(
-	outcomes: Vec<(Result<Option<(Hash, Vec<Receipt>)>, Error>, Vec<Message>)>,
-) -> Result<(Vec<Receipt>, Vec<Message>), Error> {
+	outcomes: Vec<(Result<Option<(Hash, Vec<Receipt>, u64)>, Error>, Vec<Message>)>,
+) -> Result<(Vec<Receipt>, Vec<Message>, Option<u64>), Error> {
 	let mut receipts = vec![];
 	let mut unsuccessful = vec![];
 	let mut first_error = None;
 	let mut landed = false;
+	let mut landed_at = None;
 	for (outcome, sent) in outcomes {
 		match outcome {
 			Ok(result) => {
 				landed = true;
-				receipts.extend(result.into_iter().flat_map(|(_, receipts)| receipts));
+				if let Some((_, landed_receipts, number)) = result {
+					receipts.extend(landed_receipts);
+					landed_at = landed_at.max(Some(number));
+				}
 			},
 			Err(err) => {
 				log::warn!(target: crate::LOG_TARGET, "An extrinsic failed, its messages were not delivered: {err:?}");
@@ -1155,7 +1165,7 @@ fn join_submissions<Hash, Receipt>(
 	}
 	match first_error {
 		Some(err) if !landed => Err(err),
-		_ => Ok((receipts, unsuccessful)),
+		_ => Ok((receipts, unsuccessful, landed_at)),
 	}
 }
 
@@ -1378,18 +1388,19 @@ mod tests {
 	#[test]
 	fn a_rejected_extrinsic_keeps_the_receipts_of_the_others() {
 		let outcomes = vec![
-			(Ok(Some(((), vec![1u8, 2]))), vec![request(1)]),
+			(Ok(Some(((), vec![1u8, 2], 7))), vec![request(1)]),
 			(Err(anyhow::anyhow!("pool rejected it")), vec![request(2)]),
-			(Ok(None), vec![]),
+			(Ok(Some(((), vec![3], 9))), vec![request(3)]),
 		];
-		let (receipts, unsuccessful) = super::join_submissions(outcomes).unwrap();
-		assert_eq!(receipts, vec![1, 2]);
+		let (receipts, unsuccessful, landed_at) = super::join_submissions(outcomes).unwrap();
+		assert_eq!(receipts, vec![1, 2, 3]);
 		assert_eq!(unsuccessful, vec![request(2)]);
+		assert_eq!(landed_at, Some(9));
 	}
 
 	#[test]
 	fn a_submission_where_nothing_landed_is_an_error() {
-		let outcomes: Vec<(Result<Option<((), Vec<u8>)>, _>, _)> = vec![
+		let outcomes: Vec<(Result<Option<((), Vec<u8>, u64)>, _>, _)> = vec![
 			(Err(anyhow::anyhow!("first")), vec![request(1)]),
 			(Err(anyhow::anyhow!("second")), vec![request(2)]),
 		];

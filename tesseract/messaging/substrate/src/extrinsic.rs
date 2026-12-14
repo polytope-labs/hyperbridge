@@ -71,12 +71,13 @@ impl subxt::events::StaticEvent for ProofAcceptedEvent {
 	const EVENT: &'static str = "ProofAccepted";
 }
 
-/// Send an unsigned extrinsic for ISMP messages.
+/// Send an unsigned extrinsic for ISMP messages. On success it returns the hash and number of the
+/// block the extrinsic landed in, with the commitments of the requests and responses it handled.
 pub async fn send_unsigned_extrinsic<T: subxt::Config, Tx: Payload>(
 	client: &OnlineClient<T>,
 	payload: Tx,
 	wait_for_finalization: bool,
-) -> Result<Option<(HashFor<T>, Vec<H256>)>, anyhow::Error>
+) -> Result<Option<(HashFor<T>, Vec<H256>, u64)>, anyhow::Error>
 where
 	T::Signature: From<MultiSignature> + Send + Sync,
 {
@@ -112,7 +113,8 @@ where
 	let block_hash = extrinsic.block_hash();
 	let block = client.blocks().at(block_hash).await?;
 	let status = if wait_for_finalization { "finalized" } else { "inserted" };
-	log::info!("Unsigned extrinsic successfully {status} at block {}", block.number().into());
+	let number: u64 = block.number().into();
+	log::info!("Unsigned extrinsic successfully {status} at block {number}");
 
 	let (hash, receipts) = match extrinsic.wait_for_success().await {
 		Ok(p) => {
@@ -134,7 +136,7 @@ where
 				.context(format!("Error executing unsigned extrinsic {ext_hash:?}"))?
 		},
 	};
-	Ok(Some((hash, receipts)))
+	Ok(Some((hash, receipts, number)))
 }
 
 pub async fn wait_for_inblock<T: subxt::Config>(

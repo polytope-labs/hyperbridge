@@ -47,6 +47,8 @@ export interface EscrowRedemption {
 	chainId: number
 	tokens: TokenInfo[]
 	txHash: HexString
+	/** The indexer's id for this release. One transaction can release several escrows, so de-duplicate on this. */
+	releaseId: string
 }
 
 /**
@@ -64,12 +66,13 @@ export interface EscrowRedemption {
  * takes that second again and leaves out only the ids already reported. A chain's releases are indexed
  * in block order, so nothing appears in an earlier second.
  *
- * The cursors are kept in the runtime state, so a release that landed while the solver was down is
- * reported once it is back. A cursor is saved after each page, so a stop between reporting a release
- * and saving can report it again: delivery is at-least-once.
+ * The cursors are kept in the runtime state under the solver's address and the chain, so solvers
+ * sharing a store keep their own, and a release that landed while the solver was down is reported once
+ * it is back. A cursor moves only past releases `deliver` says someone received: a release nobody was
+ * listening for is read again on the next poll. A cursor is saved after each page, so a stop between
+ * delivering a release and saving can deliver it again: delivery is at-least-once.
  *
- * Call `start` once listeners are attached: the first poll reports what was released while the solver
- * was down. A stopped poller does not start again.
+ * A stopped poller does not start again.
  */
 export class EscrowRedemptionPoller {
 	private timer?: NodeJS.Timeout
@@ -84,7 +87,8 @@ export class EscrowRedemptionPoller {
 			chains: () => number[]
 			state: StateStore
 			logger: Logger
-			onRedeemed: (redemption: EscrowRedemption) => void
+			/** Hands a release on, and answers whether anyone received it. */
+			deliver: (redemption: EscrowRedemption) => boolean
 			intervalMs?: number
 			now?: () => number
 		},
@@ -114,38 +118,47 @@ export class EscrowRedemptionPoller {
 
 	private async pollChain(chain: string): Promise<void> {
 		const { state, logger } = this.options
+		const key = `${this.options.solver.toLowerCase()}:${chain}`
 		try {
-			let cursor = (await state.get()).escrowRedemptionCursors?.[chain]
+			let cursor = (await state.get()).escrowRedemptionCursors?.[key]
 			if (!cursor) {
 				// A chain seen for the first time begins now: earlier releases belong to fills nobody is waiting on.
 				cursor = { timestamp: String(Math.floor((this.options.now ?? Date.now)() / 1000)), ids: [] }
-				await this.save(chain, cursor)
+				await this.save(key, cursor)
 			}
 			for (;;) {
 				const page = await this.read(chain, cursor)
+				let undelivered = false
 				for (const release of page) {
+					const order = release.order
+					if (order) {
+						logger.info(
+							{ commitment: order.commitment, chain: release.chain },
+							"Escrow released to this solver",
+						)
+						const delivered = this.options.deliver({
+							commitment: order.commitment as HexString,
+							chainId: Number(release.chain),
+							tokens: release.tokens.nodes.map(({ token, amount }) => ({
+								token: token as HexString,
+								amount: BigInt(amount),
+							})),
+							txHash: release.transactionHash as HexString,
+							releaseId: release.id,
+						})
+						// Nobody heard it: leave the cursor before it, so the next poll reads it again.
+						if (!delivered) {
+							undelivered = true
+							break
+						}
+					}
 					cursor =
 						release.timestamp === cursor.timestamp
 							? { timestamp: cursor.timestamp, ids: [...cursor.ids, release.id] }
 							: { timestamp: release.timestamp, ids: [release.id] }
-					const order = release.order
-					if (!order) continue
-					logger.info(
-						{ commitment: order.commitment, chain: release.chain },
-						"Escrow released to this solver",
-					)
-					this.options.onRedeemed({
-						commitment: order.commitment as HexString,
-						chainId: Number(release.chain),
-						tokens: release.tokens.nodes.map(({ token, amount }) => ({
-							token: token as HexString,
-							amount: BigInt(amount),
-						})),
-						txHash: release.transactionHash as HexString,
-					})
 				}
-				if (page.length > 0) await this.save(chain, cursor)
-				if (page.length < PAGE_SIZE) break
+				await this.save(key, cursor)
+				if (undelivered || page.length < PAGE_SIZE) break
 			}
 		} catch (err) {
 			// The next poll reads from the same cursor, so nothing is lost.
@@ -153,9 +166,9 @@ export class EscrowRedemptionPoller {
 		}
 	}
 
-	private async save(chain: string, cursor: EscrowRedemptionCursor): Promise<void> {
+	private async save(key: string, cursor: EscrowRedemptionCursor): Promise<void> {
 		const cursors = (await this.options.state.get()).escrowRedemptionCursors ?? {}
-		await patchRuntimeState(this.options.state, { escrowRedemptionCursors: { ...cursors, [chain]: cursor } })
+		await patchRuntimeState(this.options.state, { escrowRedemptionCursors: { ...cursors, [key]: cursor } })
 	}
 
 	private async read(chain: string, after: EscrowRedemptionCursor): Promise<IndexedRelease[]> {

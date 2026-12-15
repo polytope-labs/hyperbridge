@@ -1,14 +1,15 @@
 import { EventEmitter } from "node:events"
-import { describe, expect, it, vi } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import type { HexString, Order } from "@hyperbridge/sdk"
 import type { FillerRuntime } from "@/core/boot"
+import { MemoryDataStore } from "@/data/memory"
 import { LoggerContext } from "@/services/Logger"
 import { PUBLIC_EVENTS, Simplex } from "@/simplex"
 import { stubOrderScanner } from "./helpers/stub-scanner"
 
 /**
  * The filler's internal events are untyped, so these pin each public payload against an internal one
- * shaped exactly as the filler, the event monitor and the escrow poller emit it.
+ * shaped exactly as the filler and the event monitor emit it.
  */
 const COMMITMENT = `0x${"0c".repeat(32)}` as HexString
 const TX = `0x${"0a".repeat(32)}` as HexString
@@ -58,35 +59,91 @@ describe("public order events", () => {
 		])
 	})
 
-	it("report a redeemed escrow as the inputs released", () => {
-		expect(publish("escrowReleased", { commitment: COMMITMENT, chainId: 1, tokens: legs, txHash: TX })).toEqual([
-			"order:redeemed",
-			{ commitment: COMMITMENT, chainId: 1, txHash: TX, inputs: legs },
-		])
-	})
-
 	it("report a lost order with the solver that won it", () => {
 		const lost = { commitment: COMMITMENT, chainId: 56, filler: "0xRival", txHash: TX }
 		expect(publish("orderLost", lost)).toEqual(["order:lost", lost])
 	})
 })
 
-describe("escrow redemption reads", () => {
-	it("start with the first order:redeemed listener, so the catch-up poll has someone to tell", () => {
-		const escrowRedemptions = { start: vi.fn() }
+describe("order:redeemed", () => {
+	afterEach(() => vi.restoreAllMocks())
+
+	const SOLVER = "0x21426D68a9E5Df153FE75cE0fEd20173EBcb80eF"
+
+	/** A Simplex over a hand-built runtime, and an indexer that serves `releases` to every read. */
+	function build(releases: { id: string; timestamp: string }[], signerless = false) {
+		const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+			const { timestamp, ids } = JSON.parse(String(init?.body)).variables
+			const nodes = releases
+				.filter((r) => BigInt(r.timestamp) >= BigInt(timestamp) && !ids.includes(r.id))
+				.map((r) => ({
+					...r,
+					chain: "56",
+					transactionHash: TX,
+					order: { commitment: COMMITMENT },
+					tokens: { nodes: [{ token: legs[0].token, amount: "5" }] },
+				}))
+			return new Response(JSON.stringify({ data: { iOrderV3EscrowReleases: { nodes } } }))
+		})
+		const data = new MemoryDataStore()
 		const runtime = {
 			loggers: new LoggerContext({}),
 			intentFiller: { monitor: new EventEmitter() },
 			activity: new EventEmitter(),
 			orderScanner: stubOrderScanner(),
-			escrowRedemptions,
+			indexerUrl: "https://indexer.test/",
+			fillerAddress: SOLVER,
+			resolvedChains: [{ chainId: 56 }],
+			data,
+			signerless,
+			shutdown: async () => {},
 		} as unknown as FillerRuntime
 		const simplex = new (Simplex as any)(runtime, {}) as Simplex
+		return { simplex, fetch, data }
+	}
 
+	it("starts reading with the first listener, however it is added, and carries each release's id", async () => {
+		const { simplex, fetch } = build([{ id: `${TX}.7`, timestamp: "4000000000" }])
 		simplex.on("order:bid", () => {})
-		expect(escrowRedemptions.start).not.toHaveBeenCalled()
+		expect(fetch).not.toHaveBeenCalled()
+
+		const redeemed: unknown[] = []
 		// addListener is how rxjs fromEvent subscribes to a Node emitter; it bypasses the typed `on`.
-		simplex.addListener("order:redeemed", () => {})
-		expect(escrowRedemptions.start).toHaveBeenCalledOnce()
+		simplex.addListener("order:redeemed", (event) => redeemed.push(event))
+		await vi.waitFor(() => expect(redeemed).toHaveLength(1))
+		expect(redeemed[0]).toEqual({
+			commitment: COMMITMENT,
+			chainId: 56,
+			txHash: TX,
+			inputs: legs,
+			releaseId: `${TX}.7`,
+		})
+		await simplex.stop()
+	})
+
+	it("keeps a release nobody received unread, so a listener added later still gets it", async () => {
+		const { simplex, fetch } = build([{ id: `${TX}.1`, timestamp: "4000000000" }])
+		const listener = () => {}
+		simplex.on("order:redeemed", listener)
+		simplex.off("order:redeemed", listener)
+		const poller = (simplex as any).escrowRedemptions
+		await vi.waitFor(() => expect(fetch).toHaveBeenCalled())
+		await vi.waitFor(() => expect(poller.polling).toBe(false))
+
+		const redeemed: unknown[] = []
+		simplex.on("order:redeemed", (event) => redeemed.push(event))
+		await poller.poll()
+		expect(redeemed).toEqual([expect.objectContaining({ releaseId: `${TX}.1` })])
+		await simplex.stop()
+	})
+
+	it("reads nothing for a solver without a signer, or once stopped", async () => {
+		const signerless = build([], true)
+		signerless.simplex.on("order:redeemed", () => {})
+		const stopped = build([])
+		await stopped.simplex.stop()
+		;(stopped.simplex as any).startEscrowRedemptions()
+		expect(signerless.fetch).not.toHaveBeenCalled()
+		expect((stopped.simplex as any).escrowRedemptions).toBeUndefined()
 	})
 })

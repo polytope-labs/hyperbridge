@@ -541,6 +541,18 @@ describe("IntentFiller bid retraction", () => {
 			expect(lost).toEqual([{ commitment: COMMITMENT, chainId: 8453, filler: OTHER_FILLER, txHash: "0xfill" }])
 		})
 
+		it("reports the order lost for a bid only the orderbook holds, with nothing to retract", async () => {
+			const { filler, bidStorage, retractBid } = build([])
+			await bidStorage.store({ commitment: COMMITMENT, bid: OUR_BID, success: false, onOrderbook: true })
+			const lost: unknown[] = []
+			;(filler as any).monitor.on("orderLost", (event: unknown) => lost.push(event))
+
+			await observe(filler, true)
+
+			expect(lost).toEqual([{ commitment: COMMITMENT, chainId: 8453, filler: OTHER_FILLER, txHash: "0xfill" }])
+			expect(retractBid).not.toHaveBeenCalled()
+		})
+
 		it("reports no loss after a rival's partial fill, or on an order we never bid on", async () => {
 			const partial = build([])
 			await partial.bidStorage.store({ commitment: COMMITMENT, bid: OUR_BID, success: true })

@@ -304,8 +304,10 @@ simplex.on("order:filled", ({ commitment, chainId, outputs, complete }) => { /* 
 simplex.on("order:lost", ({ commitment, filler }) => { /* … */ })
 // A fill of ours was paid: the order's escrow was released to us on its source chain. Same-chain
 // fills are paid in the fill itself; cross-chain ones when Hyperbridge delivers the redeem message.
-// Read from the Hyperbridge indexer, so it can arrive hours after the fill, or after a restart.
-simplex.on("order:redeemed", ({ commitment, chainId, inputs }) => { /* … */ })
+// Read from the Hyperbridge indexer, so it can arrive hours after the fill. Releases made while the
+// solver was down arrive after a restart only with a persistent `data` store, such as SqliteDataStore.
+// De-duplicate on `releaseId`: one transaction can release several escrows.
+simplex.on("order:redeemed", ({ commitment, chainId, inputs, releaseId }) => { /* … */ })
 simplex.on("order:timing", ({ commitment, phase, durationSec }) => { /* … */ })
 simplex.on("rebalance", ({ success, transferCount, executedCount }) => {
     /* … */

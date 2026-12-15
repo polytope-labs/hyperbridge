@@ -56,6 +56,12 @@ const STOP_DRAIN_TIMEOUT_MS = 5_000
  * budgets allow, so it is stuck somewhere they do not cover.
  */
 const STALL_THRESHOLD_MS = 45_000
+/**
+ * Failed passes in a row before the chain is reported at `warn`. One failed pass is retried on the next
+ * tick and usually heals; three in a row is a chain that is not being scanned, such as an expired RPC
+ * key or endpoints that never reach quorum.
+ */
+const FAILING_PASSES_TO_WARN = 3
 
 /** How often the watchdog repeats itself while one pass stays stuck. */
 const STALL_REPORT_INTERVAL_MS = 60_000
@@ -103,6 +109,8 @@ export class ChainScanner {
 	private stopped = false
 	/** Set while a scan pass holds the mutex, undefined between passes. */
 	private pass?: InFlightPass
+	/** Failed passes since the last good one. */
+	private failedPasses = 0
 	/**
 	 * How far past the cursor the next pass reads, as `toBlock - fromBlock`:
 	 * halved after a failed read, doubled after a good one, between 0 (one block)
@@ -178,19 +186,30 @@ export class ChainScanner {
 				this.pass = { phase: "head", startedAt: Date.now(), reportedAt: 0 }
 				try {
 					await this.scan()
+					if (this.failedPasses >= FAILING_PASSES_TO_WARN) {
+						this.logger.warn(
+							{ chainId: this.target.chainId, failedPasses: this.failedPasses },
+							"Block scanning recovered",
+						)
+					}
+					this.failedPasses = 0
 				} catch (error) {
 					// The cursor and endpoints are what an operator needs to act: the
 					// error alone does not say which range failed or which provider set
-					// produced it. At trace, like every endpoint and quorum failure: the
-					// next tick retries from the same cursor, so a failed pass loses nothing.
-					this.logger.trace(
+					// produced it. The next tick retries from the same cursor, so a failed
+					// pass loses nothing: only a run of them is reported at warn, once.
+					this.failedPasses++
+					this.logger[this.failedPasses === FAILING_PASSES_TO_WARN ? "warn" : "trace"](
 						{
 							chainId: this.target.chainId,
 							cursor: this.cursor?.toString(),
 							rpcUrls: this.target.rpcUrls,
+							failedPasses: this.failedPasses,
 							err: error,
 						},
-						"Error in block scanner",
+						this.failedPasses === FAILING_PASSES_TO_WARN
+							? "Block scanning keeps failing; this chain is not being scanned until it recovers"
+							: "Error in block scanner",
 					)
 					this.errorHandler(error)
 				} finally {

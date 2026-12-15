@@ -155,4 +155,32 @@ describe("ChainScanner stall watchdog", () => {
 		expect(recoveries(lines)).toHaveLength(0)
 		expect(scanner.scannedTo).toBe(120n)
 	})
+
+	it("warns once when passes keep failing, keeps the repeats at trace, and says when scanning recovers", async () => {
+		const { lines, context } = capturingContext()
+		const scanner = new ChainScanner(TARGET, context, TICK_MS)
+		let failing = true
+		// biome-ignore lint/suspicious/noExplicitAny: replacing the private client with a stub
+		;(scanner as any).quorumClient = {
+			getBlockNumber: async () => {
+				if (failing) throw new Error("401 Unauthorized")
+				return 100n
+			},
+			getLogs: async () => [],
+		}
+		const warnings = () => lines.filter((l) => l.level === 40).map((l) => l.msg)
+
+		scanner.start()
+		await vi.advanceTimersByTimeAsync(TICK_MS * 2)
+		expect(warnings()).toEqual([])
+		await vi.advanceTimersByTimeAsync(TICK_MS * 5)
+		expect(warnings()).toEqual(["Block scanning keeps failing; this chain is not being scanned until it recovers"])
+
+		failing = false
+		await vi.advanceTimersByTimeAsync(TICK_MS)
+		expect(warnings()).toEqual([
+			"Block scanning keeps failing; this chain is not being scanned until it recovers",
+			"Block scanning recovered",
+		])
+	})
 })

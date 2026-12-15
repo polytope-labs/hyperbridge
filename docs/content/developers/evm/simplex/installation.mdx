@@ -175,7 +175,8 @@ vault      = "0xa6D12574eFB239FC1D2099732bd8b5dC6306897F"
 threshold  = "5000"
 minBalance = "3000"
 
-# The HyperFX orderbook your limit orders are posted to. Required.
+# The HyperFX orderbook your limit orders are posted to. Optional: without it, Simplex
+# uses the HyperFX orderbook for the network your chains are on.
 # Prices are not configured here: post limit orders from the dashboard.
 [orderbook]
 url = "https://orderbook.hyperfx.finance/mainnet/graphql"

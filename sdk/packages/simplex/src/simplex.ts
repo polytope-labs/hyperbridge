@@ -3,6 +3,7 @@ import type { VaultSweepResult } from "@/funding/vault/VaultFundingPlanner"
 import type { HexString, Order, TokenInfo } from "@hyperbridge/sdk"
 import { bootFiller, type FillerRuntime } from "@/core/boot"
 import { formatChainKey } from "@/config/interpolated-curve"
+import { assertOneNetworkForDefaultOrderbook } from "@/config/defaults"
 import type { AssetDefinition } from "@/config/asset-registry"
 import { assertConfirmationCoverage, validateRebalancingConfig, type VaultToml } from "@/config/filler-toml"
 import type { ChainConfirmationPolicy, FillerTomlConfig, RebalancingConfig } from "@/config/filler-toml"
@@ -15,6 +16,7 @@ import { LoggerContext, type Logger, type LogLevel, type LogSink } from "@/servi
 import type { ActivityEvent, BidStats, LimitOrderFill, SimplexDataStore, StoredBid, WalletTx } from "@/data/types"
 import { patchRuntimeState } from "@/data/state"
 import { MemoryDataStore } from "@/data/memory"
+import { EscrowRedemptionPoller } from "@/data/escrow-redemptions"
 import { OrderScanner as OrderScannerImpl } from "@/scanner/order-scanner"
 import type { OrderScanner } from "@/scanner/types"
 import type { LimitOrder, LimitOrderFilter } from "@/data/types"
@@ -128,7 +130,9 @@ export interface SimplexEvents {
 	/**
 	 * We bid on an order. `success` means Hyperbridge or the orderbook holds the bid, which is an offer the
 	 * swapper's side may or may not take; `order:filled` says when one is. On failure `error` says why,
-	 * including a signer that refused to sign. `volumeUsd` and `profitUsd` are what a placed bid is worth.
+	 * including a signer that refused to sign. `volumeUsd` and `profitUsd` are what the order's placed bids are
+	 * worth. An order priced by several limit orders gets one bid each, and only its first placed bid carries
+	 * them, so summing `order:bid` events counts each order once.
 	 */
 	"order:bid": { commitment: HexString; success: boolean; error?: string; volumeUsd?: number; profitUsd?: number }
 	/** How long one phase of handling an order took. */
@@ -161,11 +165,20 @@ export interface SimplexEvents {
 	 * `inputs` are what was released. For a same-chain fill that is the fill's own transaction. For a
 	 * cross-chain fill it is when Hyperbridge delivered the fill's `RedeemEscrow` message, minutes or hours
 	 * later. A partial fill releases its share, so an order can be redeemed more than once. Read from the
-	 * Hyperbridge indexer every 30 seconds, from a cursor kept in the data store, so a release that landed
-	 * while the solver was down is reported when it is back. Delivery is at-least-once: de-duplicate on
-	 * `txHash` if a repeat matters.
+	 * Hyperbridge indexer every 30 seconds, starting when the first listener is added, from a cursor kept
+	 * in the data store. With a persistent store, a release that landed while the solver was down is
+	 * reported when it is back; with the default in-memory store, each start begins at that moment. A
+	 * release no listener received is read again. Delivery is at-least-once, and one transaction can
+	 * release several escrows: de-duplicate on `releaseId`.
 	 */
-	"order:redeemed": { commitment: HexString; chainId: number; txHash: HexString; inputs: TokenInfo[] }
+	"order:redeemed": {
+		commitment: HexString
+		chainId: number
+		txHash: HexString
+		inputs: TokenInfo[]
+		/** The indexer's id for this release, unique across releases. */
+		releaseId: string
+	}
 	rebalance: { success: boolean; transferCount?: number; executedCount?: number; error?: string }
 	activity: ActivityEvent
 	"limit-order:posted": { order: LimitOrder }
@@ -220,10 +233,6 @@ export const PUBLIC_EVENTS: Record<string, (payload: MonitorPayload) => PublicEv
 	orderLost: (p) => [
 		"order:lost",
 		{ commitment: p.commitment, chainId: p.chainId, filler: p.filler, txHash: p.txHash },
-	],
-	escrowReleased: (p) => [
-		"order:redeemed",
-		{ commitment: p.commitment, chainId: p.chainId, txHash: p.txHash, inputs: p.tokens },
 	],
 	rebalanceExecuted: (p) => ["rebalance", p],
 }
@@ -486,6 +495,12 @@ export class ChainController {
 			if (configService.getConfiguredChainIds().includes(chainId)) {
 				throw new Error(`Chain ${chainId} is already configured`)
 			}
+			// Boot refuses the same mix, so a chain added here would otherwise post to the wrong
+			// orderbook now and stop the solver from starting next time.
+			assertOneNetworkForDefaultOrderbook(
+				[...configService.getConfiguredChainIds(), chainId],
+				config.orderbook?.url,
+			)
 
 			const confirmationPolicies = { ...(config.confirmationPolicies ?? {}) }
 			if (chain.confirmationPolicy) confirmationPolicies[String(chainId)] = chain.confirmationPolicy
@@ -940,6 +955,9 @@ export class Simplex extends EventEmitter {
 
 	private logger: Logger
 	private stopped = false
+	private escrowRedemptions?: EscrowRedemptionPoller
+	/** Set once `stop` begins, so a listener added while it runs cannot start a poller nobody stops. */
+	private escrowRedemptionsClosed = false
 
 	private constructor(
 		private runtime: FillerRuntime,
@@ -957,13 +975,38 @@ export class Simplex extends EventEmitter {
 		this.rebalancing = new RebalanceController(runtime, persist)
 		this.limitOrders = new LimitOrderController(runtime, (event, payload) => this.emit(event, payload))
 		this.forwardEvents()
-		// Escrow releases are read from the first `order:redeemed` listener on, however it is added. The
-		// first poll reports what was released while the solver was down and saves the cursors past it,
-		// so started any earlier it would report those releases to nobody. Nothing else reads them. The
-		// poller refuses to start again once shutdown has stopped it.
+		// However the listener is added: `on`, `once`, `addListener`, `prepend*`, or rxjs `fromEvent`.
 		super.on("newListener", (event: string | symbol) => {
-			if (event === "order:redeemed") runtime.escrowRedemptions?.start()
+			if (event === "order:redeemed") this.startEscrowRedemptions()
 		})
+	}
+
+	/**
+	 * Starts reading escrow releases for `order:redeemed`. Nothing else reads them, so they are read only
+	 * once a host listens, and a release is counted as read only when a listener was there to receive it.
+	 * A solver without a signer runs on a throwaway key that nothing is released to.
+	 */
+	private startEscrowRedemptions(): void {
+		if (this.escrowRedemptions || this.escrowRedemptionsClosed || this.runtime.signerless) return
+		this.escrowRedemptions = new EscrowRedemptionPoller({
+			indexerUrl: this.runtime.indexerUrl,
+			solver: this.runtime.fillerAddress,
+			chains: () => this.runtime.resolvedChains.map((chain) => chain.chainId),
+			state: this.runtime.data.state,
+			logger: this.runtime.loggers.get("escrow-redemptions"),
+			deliver: (release) => {
+				if (this.listenerCount("order:redeemed") === 0) return false
+				const { commitment, chainId, txHash, tokens, releaseId } = release
+				try {
+					this.emit("order:redeemed", { commitment, chainId, txHash, inputs: tokens, releaseId })
+				} catch (err) {
+					// A listener heard it and threw. Reading the release again would throw again.
+					this.logger.error({ err, event: "order:redeemed" }, "Event listener threw; continuing")
+				}
+				return true
+			},
+		})
+		this.escrowRedemptions.start()
 	}
 
 	/**
@@ -1121,6 +1164,8 @@ export class Simplex extends EventEmitter {
 			}
 		}
 
+		this.escrowRedemptionsClosed = true
+		this.escrowRedemptions?.stop()
 		await attempt(() => this.runtime.shutdown("Simplex.stop"))
 		// Only scanners this filler built. One handed in by the caller keeps running
 		// for whoever else is reading it.
@@ -1215,8 +1260,10 @@ export class Simplex extends EventEmitter {
 		return super.off(event, listener)
 	}
 
-	emit<E extends keyof SimplexEvents>(event: E, payload: SimplexEvents[E]): boolean {
-		return super.emit(event, payload)
+	emit<E extends keyof SimplexEvents>(event: E, payload: SimplexEvents[E]): boolean
+	// EventEmitter emits `newListener` and `removeListener` through here with two arguments.
+	emit(event: string | symbol, ...args: unknown[]): boolean {
+		return super.emit(event, ...args)
 	}
 
 	// ─── Internals ──────────────────────────────────────────────────────────

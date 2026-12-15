@@ -22,6 +22,8 @@ import {
 import { assertConfirmationCoverage, validateConfig, type FillerTomlConfig, type VaultToml } from "@/config/filler-toml"
 import type { ConfirmationPolicy } from "@/config/interpolated-curve"
 import {
+	assertOneNetworkForDefaultOrderbook,
+	chainNetwork,
 	DEFAULT_MAX_CONCURRENT_ORDERS,
 	DEFAULT_ORDERBOOK_TIMEOUT_MS,
 	DEFAULT_ORDERBOOK_URLS,
@@ -44,9 +46,7 @@ import { BalanceProvider } from "@/services/BalanceProvider"
 import { ActivityRecorder, type TokenDescriber } from "@/data/recorder"
 import { backfillOrderSummaries, DEFAULT_INDEXER_URLS } from "@/data/backfill"
 import { backfillVaultLedger } from "@/data/ledger-backfill"
-import { EscrowRedemptionPoller } from "@/data/escrow-redemptions"
 import { InventoryRecorder } from "@/data/inventory"
-import { chainByChainId } from "@/cli/init/chains"
 import type { SimplexDataStore } from "@/data/types"
 import type { OrderScanner } from "@/scanner/types"
 import type { BinanceCexConfig } from "@/services/rebalancers/index"
@@ -127,11 +127,6 @@ export interface FillerRuntime {
 	fillerAddress: HexString
 	/** The indexer this filler reads history from: order details, and what it held at past moments. */
 	indexerUrl: string
-	/**
-	 * Reports escrow releases to the monitor's `escrowReleased`. Not started by boot: its first poll
-	 * reports what was released while the solver was down, so it starts once listeners are attached.
-	 */
-	escrowRedemptions?: EscrowRedemptionPoller
 	/** A token's registry symbol and on-chain decimals, where either can be had. */
 	describeToken: TokenDescriber
 	watchOnly?: Record<number, boolean>
@@ -221,14 +216,10 @@ export async function bootFiller(config: FillerTomlConfig, options: BootOptions)
 	}
 	logger.info({ chains: resolvedChains.map((c) => c.chainId) }, "Chain IDs resolved")
 
-	// The default decides where limit orders and bids go, so a config whose chains span both networks
-	// has to say which orderbook it means. A chain simplex does not list counts as neither.
-	const chainNetworks = new Set(resolvedChains.map((chain) => chainByChainId(chain.chainId)?.network).filter(Boolean))
-	if (!config.orderbook?.url && chainNetworks.size > 1) {
-		throw new Error(
-			"The configured chains are on both mainnet and testnet; set [orderbook] url to the orderbook to post to",
-		)
-	}
+	assertOneNetworkForDefaultOrderbook(
+		resolvedChains.map((chain) => chain.chainId),
+		config.orderbook?.url,
+	)
 
 	const fillerConfigForService: FillerServiceConfig = {
 		maxConcurrentOrders: config.simplex.maxConcurrentOrders ?? DEFAULT_MAX_CONCURRENT_ORDERS,
@@ -439,9 +430,7 @@ export async function bootFiller(config: FillerTomlConfig, options: BootOptions)
 	// service exists whether or not any order has been created yet.
 	// The [orderbook] section is optional: without a url, the filler uses the HyperFX
 	// orderbook for the network its chains are on.
-	const network = resolvedChains.some((chain) => chainByChainId(chain.chainId)?.network === "testnet")
-		? "testnet"
-		: "mainnet"
+	const network = resolvedChains.some((chain) => chainNetwork(chain.chainId) === "testnet") ? "testnet" : "mainnet"
 	const orderbook = config.orderbook ?? {}
 	const orderbookClient = new OrderbookClient(
 		orderbook.url ?? DEFAULT_ORDERBOOK_URLS[network],
@@ -628,7 +617,6 @@ export async function bootFiller(config: FillerTomlConfig, options: BootOptions)
 
 	// What the solver holds, about once a day: the inventory profit is measured against. A
 	// signerless observer runs on a throwaway key that holds nothing worth recording.
-	let escrowRedemptions: EscrowRedemptionPoller | undefined
 	if (options.signer) {
 		const inventoryRecorder = new InventoryRecorder(
 			options.data.inventory,
@@ -637,18 +625,6 @@ export async function bootFiller(config: FillerTomlConfig, options: BootOptions)
 		)
 		started.push(() => inventoryRecorder.stop())
 		inventoryRecorder.start()
-
-		// A cross-chain fill settles when its escrow is released on the source chain, often hours later.
-		escrowRedemptions = new EscrowRedemptionPoller({
-			indexerUrl,
-			solver: runtimeSigner.address,
-			chains: () => resolvedChains.map((chain) => chain.chainId),
-			state: options.data.state,
-			logger: moduleLogger(options.loggers, "escrow-redemptions"),
-			onRedeemed: (redemption) => intentFiller.monitor.emit("escrowReleased", redemption),
-		})
-		const poller = escrowRedemptions
-		started.push(() => poller.stop())
 	}
 
 	const watchOnlyChains = watchOnlyConfig
@@ -674,8 +650,6 @@ export async function bootFiller(config: FillerTomlConfig, options: BootOptions)
 		stopping = true
 		logger.warn(`Shutting down intent filler (${signal})...`)
 		balanceProvider.stop()
-		// Its timer would otherwise keep the process alive after the stop.
-		escrowRedemptions?.stop()
 		vaultVenue?.stopSweeping()
 		// Before the filler: an expiry tick queues retractions, and one landing after the
 		// filler's drain would find Hyperbridge disconnected.
@@ -756,7 +730,6 @@ export async function bootFiller(config: FillerTomlConfig, options: BootOptions)
 		resolvedChains,
 		fillerAddress: runtimeSigner.address as HexString,
 		indexerUrl,
-		escrowRedemptions,
 		describeToken,
 		watchOnly: watchOnlyConfig,
 		config,

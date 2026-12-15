@@ -236,8 +236,14 @@ describe("validateConfig [orderbook]", () => {
 		).not.toThrow()
 	})
 
-	it("refuses an empty url, rather than reading it as the default", () => {
+	it("refuses an empty or non-string url, rather than reading it as the default", () => {
 		expect(() => validateConfig(withOrderbook({ url: "" }))).toThrow(/orderbook.url is empty/)
+		expect(() => validateConfig(withOrderbook({ url: 123 as unknown as string }))).toThrow(
+			/orderbook.url must be a string/,
+		)
+		expect(() => validateConfig(withOrderbook({ url: null as unknown as string }))).toThrow(
+			/orderbook.url must be a string/,
+		)
 	})
 
 	it("refuses a ttl below the orderbook's own floor", () => {

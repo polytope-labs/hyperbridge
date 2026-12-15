@@ -550,7 +550,7 @@ export interface RuntimeState {
 	notifications?: NotificationRuntimeState
 	/** The latest BRIDGE top-up, kept so an open order is resumed or reclaimed after a restart. */
 	bridgeTopUp?: StoredBridgeTopUp
-	/** Per source chain id, the last escrow release reported, so none is missed across a restart. */
+	/** Per `solver:chainId` (lower-case address), where escrow releases are read from, so none is missed across a restart. */
 	escrowRedemptionCursors?: Record<string, EscrowRedemptionCursor>
 }
 

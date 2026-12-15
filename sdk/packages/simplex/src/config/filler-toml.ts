@@ -333,6 +333,9 @@ function describeValue(value: unknown): string {
  * `TTL_TOO_SHORT` nobody sees until they try.
  */
 function validateOrderbookConfig(orderbook: OrderbookConfig): void {
+	if (orderbook.url !== undefined && typeof orderbook.url !== "string") {
+		throw new Error("orderbook.url must be a string; leave it out to use the HyperFX orderbook for your network")
+	}
 	// An empty string is a typo, not a request for the default: say so rather than guess.
 	if (orderbook.url !== undefined && !orderbook.url.trim()) {
 		throw new Error("orderbook.url is empty; leave it out to use the HyperFX orderbook for your network")

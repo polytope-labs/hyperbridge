@@ -59,11 +59,11 @@ describe("the gas estimate a bid is signed from", () => {
 		})
 		const contract = service(estimateFillOrder)
 		// The service's logger is private.
-		const warn = vi.spyOn((contract as any).logger, "warn")
+		const trace = vi.spyOn((contract as any).logger, "trace")
 
 		await contract.estimateGasFillPost(order)
 
-		expect(warn).toHaveBeenCalledWith(
+		expect(trace).toHaveBeenCalledWith(
 			{ orderId: order.id, attempt: 1, maxAttempts: 3, delayMs: 250, err: error },
 			"Bundler gas estimate failed transiently, retrying",
 		)

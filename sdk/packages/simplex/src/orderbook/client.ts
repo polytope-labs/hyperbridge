@@ -222,6 +222,26 @@ export class OrderbookRequestError extends Error {}
  */
 export class OrderbookGraphqlError extends OrderbookRequestError {}
 
+/**
+ * No answer came from the orderbook: the request failed or timed out, or a gateway in front of it
+ * said it is down or slow (HTTP 502, 503 or 504). Any other status, or a body that is not the
+ * orderbook's, is an answer, and is not this.
+ */
+export class OrderbookUnreachableError extends OrderbookRequestError {}
+
+/** Statuses a gateway answers with when the orderbook behind it is down or slow. */
+const UNREACHABLE_STATUSES = new Set([502, 503, 504])
+
+/**
+ * The level for a failed orderbook request that the next tick retries: trace when no answer came
+ * back, since an unreachable or slow orderbook recovers on its own, and warn for anything else,
+ * such as a GraphQL error, an HTTP 403 or 404, or a result simplex does not know, which sending the
+ * same request again will not fix.
+ */
+export function retriedFailureLevel(err: unknown): "trace" | "warn" {
+	return err instanceof OrderbookUnreachableError ? "trace" : "warn"
+}
+
 /** An error's message, or the value itself as a string. */
 export function describeError(err: unknown): string {
 	return err instanceof Error ? err.message : String(err)
@@ -555,15 +575,16 @@ export class OrderbookClient {
 				signal: controller.signal,
 			})
 		} catch (err) {
-			throw new OrderbookRequestError(`Could not reach the orderbook at ${this.url}: ${describeError(err)}`)
+			throw new OrderbookUnreachableError(`Could not reach the orderbook at ${this.url}: ${describeError(err)}`)
 		} finally {
 			clearTimeout(timer)
 		}
 
 		if (!response.ok) {
-			throw new OrderbookRequestError(
-				`Orderbook at ${this.url} returned HTTP ${response.status} ${response.statusText}`,
-			)
+			const Failure = UNREACHABLE_STATUSES.has(response.status)
+				? OrderbookUnreachableError
+				: OrderbookRequestError
+			throw new Failure(`Orderbook at ${this.url} returned HTTP ${response.status} ${response.statusText}`)
 		}
 
 		return (await response.json().catch((err) => {

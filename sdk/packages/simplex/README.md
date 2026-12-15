@@ -37,7 +37,6 @@ const config: SimplexConfig = {
         hyperbridgeWsUrl: "wss://nexus.rpc.polytope.technology",
     },
     chains: [{ rpcUrls: ["https://base.example"] }, { rpcUrls: ["https://ethereum.example"] }],
-    orderbook: { url: "https://orderbook.hyperfx.finance/mainnet/graphql" },
 }
 
 const simplex = await Simplex.start({
@@ -57,8 +56,8 @@ await simplex.limitOrders.create({
     acceptedSources: ["EVM-1", "EVM-8453"],
 })
 
-simplex.on("order:filled", ({ orderId, profitUsd }) => {
-    console.log(`filled ${orderId} for $${profitUsd}`)
+simplex.on("order:filled", ({ commitment, chainId }) => {
+    console.log(`filled ${commitment} on chain ${chainId}`)
 })
 
 // When you are done:

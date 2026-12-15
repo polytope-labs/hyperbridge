@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
 import { allChainsWatchOnly, bootFiller, type FillerRuntime } from "@/core/boot"
+import { assertOneNetworkForDefaultOrderbook, chainNetwork } from "@/config/defaults"
 import type { FillerTomlConfig } from "@/config/filler-toml"
 import type { ResolvedChainConfig } from "@/services/FillerConfigService"
 import { ChainController } from "@/simplex"
@@ -65,6 +66,25 @@ describe("boot signer requirement", () => {
 		await expect(bootFiller(config({ watchOnly: { "EVM-1": true } }), bootOptions())).rejects.toThrow(
 			/A signer is required/,
 		)
+	})
+})
+
+describe("default orderbook", () => {
+	it("refuses chains on both networks without an orderbook url, since it would not know where to post", async () => {
+		const { orderbook: _, ...withoutOrderbook } = config()
+		const resolvedChains = [56, 97].map((chainId) => ({ chainId, rpcUrls: [rpc.url] }) as ResolvedChainConfig)
+		await expect(bootFiller(withoutOrderbook, { ...bootOptions(), resolvedChains })).rejects.toThrow(
+			/both mainnet and testnet; set \[orderbook\] url/,
+		)
+	})
+
+	it("classes chains by the SDK's testnet list, so Gnosis Chiado is a testnet beside Gnosis mainnet", () => {
+		expect(chainNetwork(10200)).toBe("testnet")
+		expect(chainNetwork(3448148188)).toBe("testnet")
+		expect(chainNetwork(100)).toBe("mainnet")
+		expect(() => assertOneNetworkForDefaultOrderbook([100, 10200], undefined)).toThrow(/both mainnet and testnet/)
+		expect(() => assertOneNetworkForDefaultOrderbook([100, 10200], "https://orderbook.example")).not.toThrow()
+		expect(() => assertOneNetworkForDefaultOrderbook([10200, 97], undefined)).not.toThrow()
 	})
 })
 

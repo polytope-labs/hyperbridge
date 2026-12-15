@@ -795,7 +795,7 @@ export class FXFiller implements FillerStrategy {
 						? partialEdgeUsd.toNumber()
 						: Number.parseFloat(formatUnits(feeProfit + realizedSpreadProfit, feeTokenDecimals))
 
-					this.logger.info(
+					this.logger.trace(
 						{
 							orderId: order.id,
 							sourceChain,

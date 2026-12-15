@@ -176,7 +176,7 @@ export class BalanceProvider extends EventEmitter {
 					} catch (err) {
 						unavailableVaultChains.add(chainId)
 						issues.push({ chainId, source: "vault", message: errorMessage(err) })
-						this.logger.warn({ err, chainId }, "Failed to refresh vault balances")
+						this.logger.trace({ err, chainId }, "Failed to refresh vault balances")
 					}
 				}),
 			)
@@ -187,7 +187,7 @@ export class BalanceProvider extends EventEmitter {
 		try {
 			tokens = await this.options.tokens()
 		} catch (err) {
-			this.logger.warn({ err }, "Could not read the orderbook's books; reading USDC and USDT balances only")
+			this.logger.trace({ err }, "Could not read the orderbook's books; reading USDC and USDT balances only")
 		}
 
 		const fxExoticByChain = new Map<number, string[]>()
@@ -440,7 +440,7 @@ export class BalanceProvider extends EventEmitter {
 
 			this.snapshot = { ...this.snapshot, hyperbridge: { address: hyperbridge.address, free, reserved } }
 		} catch (err) {
-			this.logger.warn({ err }, "Failed to fetch Hyperbridge balance")
+			this.logger.trace({ err }, "Failed to fetch Hyperbridge balance")
 		}
 	}
 

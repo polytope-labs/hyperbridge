@@ -1,3 +1,5 @@
+import { TESTNET_CHAINS } from "@hyperbridge/sdk"
+
 /** Orders the engine evaluates concurrently when the config does not say. */
 export const DEFAULT_MAX_CONCURRENT_ORDERS = 5
 
@@ -9,6 +11,20 @@ export const DEFAULT_ORDERBOOK_URLS = {
 	mainnet: "https://orderbook.hyperfx.finance/mainnet/graphql",
 	testnet: "https://orderbook.hyperfx.finance/testnet/graphql",
 } as const
+
+/** The network a chain is on, as the SDK classes it. A chain the SDK does not list as a testnet is mainnet. */
+export function chainNetwork(chainId: number): "mainnet" | "testnet" {
+	return TESTNET_CHAINS.has(`EVM-${chainId}`) ? "testnet" : "mainnet"
+}
+
+/**
+ * Refuses to pick the default orderbook for chains on both networks: the default decides where
+ * limit orders and bids go, so such a config has to name its orderbook.
+ */
+export function assertOneNetworkForDefaultOrderbook(chainIds: number[], orderbookUrl: string | undefined): void {
+	if (orderbookUrl || new Set(chainIds.map(chainNetwork)).size < 2) return
+	throw new Error("The chains are on both mainnet and testnet; set [orderbook] url to the orderbook to post to")
+}
 
 /** Defaults earlier releases wrote, which no longer serve an orderbook. The wizard replaces them. */
 export const RETIRED_ORDERBOOK_URLS: readonly string[] = ["https://orderbook.hyperbridge.network/graphql"]

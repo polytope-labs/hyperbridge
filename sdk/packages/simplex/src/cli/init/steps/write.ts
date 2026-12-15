@@ -146,7 +146,7 @@ export function assembleConfig(state: WizardState): FillerConfigFile {
  */
 function orderbookFor(state: WizardState, current: FillerConfigFile["orderbook"]): FillerConfigFile["orderbook"] {
 	const builtIn = [...Object.values(DEFAULT_ORDERBOOK_URLS), ...RETIRED_ORDERBOOK_URLS]
-	if (current && !builtIn.includes(current.url)) return current
+	if (current?.url && !builtIn.includes(current.url)) return current
 	return { ...current, url: DEFAULT_ORDERBOOK_URLS[state.network] }
 }
 

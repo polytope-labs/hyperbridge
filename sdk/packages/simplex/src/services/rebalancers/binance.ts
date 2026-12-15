@@ -462,7 +462,7 @@ export class BinanceRebalancer {
 				if (error instanceof Error && error.message.includes("failed with status")) {
 					throw error
 				}
-				this.logger.warn({ error }, "Error polling standard withdrawal status, retrying...")
+				this.logger.trace({ error }, "Error polling standard withdrawal status, retrying...")
 			}
 
 			await this.sleep(this.pollIntervalMs)
@@ -541,7 +541,7 @@ export class BinanceRebalancer {
 				) {
 					throw error
 				}
-				this.logger.warn({ error }, "Error polling travel rule withdrawal status, retrying...")
+				this.logger.trace({ error }, "Error polling travel rule withdrawal status, retrying...")
 			}
 
 			await this.sleep(this.pollIntervalMs)
@@ -660,7 +660,7 @@ export class BinanceRebalancer {
 					this.logger.debug("Deposit not yet visible in Binance history")
 				}
 			} catch (error) {
-				this.logger.warn({ error }, "Error polling deposit status, retrying...")
+				this.logger.trace({ error }, "Error polling deposit status, retrying...")
 			}
 
 			await this.sleep(this.pollIntervalMs)

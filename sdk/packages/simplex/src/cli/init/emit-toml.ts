@@ -1,4 +1,4 @@
-import { DEFAULT_MAX_CONCURRENT_ORDERS, DEFAULT_ORDERBOOK_URLS } from "@/config/defaults"
+import { DEFAULT_MAX_CONCURRENT_ORDERS } from "@/config/defaults"
 import { chmodSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
 import { dirname, join, basename } from "node:path"
 import { randomBytes } from "node:crypto"
@@ -117,20 +117,20 @@ export function emitFillerToml(config: FillerConfigFile, options: EmitOptions = 
 		push()
 	}
 
-	// Simplex prices every fill from the operator's limit orders, and those live on
-	// the orderbook, so the section is written whether or not an order exists yet.
-	push("# The orderbook simplex posts the operator's limit orders to.")
-	push("[orderbook]")
-	push(kv("url", config.orderbook?.url ?? DEFAULT_ORDERBOOK_URLS.mainnet))
-	if (config.orderbook?.defaultTtlSecs !== undefined) push(kv("defaultTtlSecs", config.orderbook.defaultTtlSecs))
-	if (config.orderbook?.reconcileIntervalSecs !== undefined) {
-		push(kv("reconcileIntervalSecs", config.orderbook.reconcileIntervalSecs))
+	// Written only when the config has one. Without it, boot picks the HyperFX orderbook for the
+	// network the chains are on, and writing that choice back would pin it: a testnet config saved
+	// with the mainnet url would post its orders to the mainnet orderbook after the next restart.
+	if (config.orderbook) {
+		const { url, defaultTtlSecs, reconcileIntervalSecs, requestTimeoutMs, delegateHeartbeats } = config.orderbook
+		push("# The orderbook simplex posts the operator's limit orders to.")
+		push("[orderbook]")
+		if (url !== undefined) push(kv("url", url))
+		if (defaultTtlSecs !== undefined) push(kv("defaultTtlSecs", defaultTtlSecs))
+		if (reconcileIntervalSecs !== undefined) push(kv("reconcileIntervalSecs", reconcileIntervalSecs))
+		if (requestTimeoutMs !== undefined) push(kv("requestTimeoutMs", requestTimeoutMs))
+		if (delegateHeartbeats !== undefined) push(kv("delegateHeartbeats", delegateHeartbeats))
+		push()
 	}
-	if (config.orderbook?.requestTimeoutMs !== undefined) push(kv("requestTimeoutMs", config.orderbook.requestTimeoutMs))
-	if (config.orderbook?.delegateHeartbeats !== undefined) {
-		push(kv("delegateHeartbeats", config.orderbook.delegateHeartbeats))
-	}
-	push()
 
 	if (config.rebalancing) {
 		push("# Rebalancing: triggers when a balance falls to (1 - triggerPercentage) * baseBalance.")

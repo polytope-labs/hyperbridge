@@ -346,12 +346,12 @@ export class IntentFiller {
 				})
 		})
 
-		this.monitor.on("orderFillObserved", ({ commitment, filler, chainId, ours, complete }) => {
+		this.monitor.on("orderFillObserved", ({ commitment, filler, chainId, txHash, ours, complete }) => {
 			if (ours || !complete) return
 			// Ahead of the queue for the same reason as our own complete fill above.
 			this.markCompleted(commitment)
 			this.settlementQueue
-				.add(() => this.handleRivalCompletion(commitment as HexString, filler, chainId))
+				.add(() => this.handleRivalCompletion(commitment as HexString, filler, chainId, txHash))
 				.catch((err) => {
 					// The retraction sweep still picks this bid up once it goes stale.
 					this.logger.error({ commitment, err }, "Failed to handle a rival's completed fill")
@@ -790,7 +790,7 @@ export class IntentFiller {
 		// minutes, so the 5-minute tick fires while the last pass is still running.
 		// Two passes plan the same deficit twice, moving the money twice.
 		if (this.activeRebalances.size > 0) {
-			this.logger.info("Previous rebalance still running; skipping this tick")
+			this.logger.trace("Previous rebalance still running; skipping this tick")
 			return Promise.resolve()
 		}
 		const task = this.checkAndRebalance().catch((error) => {
@@ -1536,7 +1536,7 @@ export class IntentFiller {
 			return null
 		}
 
-		this.logger.info(
+		this.logger.trace(
 			{
 				orderId: order.id,
 				strategy: validStrategies[0].strategy.name,
@@ -1646,7 +1646,7 @@ export class IntentFiller {
 				profitUsd = evaluation.profitability
 			}
 
-			this.logger.info(
+			this.logger.trace(
 				{ orderId: order.id, strategy: bestStrategy.name, chain: order.destination },
 				"Executing order",
 			)
@@ -1659,6 +1659,9 @@ export class IntentFiller {
 			// cap, in the same calldata as the fill.
 			const plans = this.limitOrders && order.id ? cache.getBidPlans(order.id) : []
 			let lastResult: FillResult | undefined
+			// The order's volume and profit are for the order, not for one plan's bid, so the first
+			// placed bid carries them and the rest do not.
+			let valued = false
 			// Each bid's nonce key binds its own calldata, so every bid is the first
 			// sequence of a key no other bid shares and executes on its own: none waits
 			// on another, and one that is never selected strands nothing. The plans come
@@ -1714,7 +1717,7 @@ export class IntentFiller {
 						phase: "execution",
 						durationSec: execDurationSec,
 					})
-					this.logger.info({ orderId: order.id, result }, "Order execution completed")
+					this.logger.trace({ orderId: order.id, result }, "Order execution completed")
 
 					// Persist the bid FIRST, before any telemetry. By this point the bid is
 					// already on Hyperbridge holding a deposit, and the only way to reclaim
@@ -1795,7 +1798,10 @@ export class IntentFiller {
 						strategy: bestStrategy.name,
 						commitment: result.commitment,
 						error: placed ? undefined : result.error,
+						// What the order's placed bids are worth if a swapper takes them.
+						...(placed && !valued ? { volumeUsd: inputUsdValue.toNumber(), profitUsd } : {}),
 					})
+					if (placed) valued = true
 
 					lastResult = result
 					continue
@@ -1924,9 +1930,17 @@ export class IntentFiller {
 	 * Orders we never bid on are the common case and end here without touching
 	 * the deferral set, which would otherwise keep one entry per rival fill.
 	 */
-	private async handleRivalCompletion(commitment: HexString, filler: string, chainId: number): Promise<void> {
+	private async handleRivalCompletion(
+		commitment: HexString,
+		filler: string,
+		chainId: number,
+		txHash?: string,
+	): Promise<void> {
 		if (!this.bidStorage) return
 		const rows = await this.bidStorage.byCommitments([commitment])
+		// A bid only the orderbook holds is lost too, though it has nothing to retract.
+		if (!rows.some((row) => isLiveBid(row) || isOrderbookOnly(row))) return
+		this.monitor.emit("orderLost", { commitment, chainId, filler, txHash })
 		if (!rows.some(isLiveBid)) return
 		this.logger.info({ commitment, filler, chainId }, "A rival completed an order we bid on, retracting our bids")
 		await this.handleOrderFilledOnChain(commitment, filler, chainId)

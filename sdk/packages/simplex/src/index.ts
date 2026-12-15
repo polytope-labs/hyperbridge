@@ -11,8 +11,8 @@
  *   data: new SqliteDataStore("./simplex-data"),
  * })
  *
- * simplex.on("order:filled", ({ orderId, profitUsd }) => {
- *   console.log(`filled ${orderId} for $${profitUsd}`)
+ * simplex.on("order:bid", ({ commitment, success, profitUsd }) => {
+ *   if (success) console.log(`bid on ${commitment}, worth $${profitUsd} if taken`)
  * })
  *
  * await simplex.limitOrders.create({

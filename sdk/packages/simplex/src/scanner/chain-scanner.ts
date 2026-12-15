@@ -56,6 +56,12 @@ const STOP_DRAIN_TIMEOUT_MS = 5_000
  * budgets allow, so it is stuck somewhere they do not cover.
  */
 const STALL_THRESHOLD_MS = 45_000
+/**
+ * Failed passes in a row before the chain is reported at `warn`. One failed pass is retried on the next
+ * tick and usually heals; three in a row is a chain that is not being scanned, such as an expired RPC
+ * key or endpoints that never reach quorum.
+ */
+const FAILING_PASSES_TO_WARN = 3
 
 /** How often the watchdog repeats itself while one pass stays stuck. */
 const STALL_REPORT_INTERVAL_MS = 60_000
@@ -103,6 +109,8 @@ export class ChainScanner {
 	private stopped = false
 	/** Set while a scan pass holds the mutex, undefined between passes. */
 	private pass?: InFlightPass
+	/** Failed passes since the last good one. */
+	private failedPasses = 0
 	/**
 	 * How far past the cursor the next pass reads, as `toBlock - fromBlock`:
 	 * halved after a failed read, doubled after a good one, between 0 (one block)
@@ -178,18 +186,30 @@ export class ChainScanner {
 				this.pass = { phase: "head", startedAt: Date.now(), reportedAt: 0 }
 				try {
 					await this.scan()
+					if (this.failedPasses >= FAILING_PASSES_TO_WARN) {
+						this.logger.warn(
+							{ chainId: this.target.chainId, failedPasses: this.failedPasses },
+							"Block scanning recovered",
+						)
+					}
+					this.failedPasses = 0
 				} catch (error) {
 					// The cursor and endpoints are what an operator needs to act: the
 					// error alone does not say which range failed or which provider set
-					// produced it.
-					this.logger.error(
+					// produced it. The next tick retries from the same cursor, so a failed
+					// pass loses nothing: only a run of them is reported at warn, once.
+					this.failedPasses++
+					this.logger[this.failedPasses === FAILING_PASSES_TO_WARN ? "warn" : "trace"](
 						{
 							chainId: this.target.chainId,
 							cursor: this.cursor?.toString(),
 							rpcUrls: this.target.rpcUrls,
+							failedPasses: this.failedPasses,
 							err: error,
 						},
-						"Error in block scanner",
+						this.failedPasses === FAILING_PASSES_TO_WARN
+							? "Block scanning keeps failing; this chain is not being scanned until it recovers"
+							: "Error in block scanner",
 					)
 					this.errorHandler(error)
 				} finally {
@@ -278,14 +298,9 @@ export class ChainScanner {
 		})
 	}
 
-	/**
-	 * Where `retryPromise` records its attempts. It logs at `trace`, which the
-	 * default `info` level hides — and a retry here is not a curiosity: it holds
-	 * the scan mutex, so the chain is not being scanned while it runs. Lifted to
-	 * `warn` so the operator sees it without running the whole filler at trace.
-	 */
+	/** Where `retryPromise` records its attempts, tagged with the chain. */
 	private get retryLogger(): { trace: (message: string) => void } {
-		return { trace: (message: string) => this.logger.warn({ chainId: this.target.chainId }, message) }
+		return { trace: (message: string) => this.logger.trace({ chainId: this.target.chainId }, message) }
 	}
 
 	private async scan(): Promise<void> {
@@ -333,8 +348,7 @@ export class ChainScanner {
 					}),
 				{
 					// One retry, unlike the head read: a range the cursor is waiting on
-					// is worth a second attempt before the tick ends, and the retry line
-					// says so at `warn`.
+					// is worth a second attempt before the tick ends.
 					maxRetries: 2,
 					backoffMs: 250,
 					logMessage: `Failed to get gateway event logs on chain ${this.target.chainId} for ${fromBlock}..${toBlock}`,
@@ -355,7 +369,7 @@ export class ChainScanner {
 		const filled = logs.filter((log) => log.eventName === "OrderFilled" || log.eventName === "PartialFill")
 
 		if (placed.length > 0) {
-			this.logger.info(
+			this.logger.trace(
 				{ chainId: this.target.chainId, fromBlock, toBlock, eventCount: placed.length },
 				"Found OrderPlaced events in block scan",
 			)
@@ -364,7 +378,7 @@ export class ChainScanner {
 		}
 
 		if (filled.length > 0) {
-			this.logger.info(
+			this.logger.trace(
 				{ chainId: this.target.chainId, fromBlock, toBlock, eventCount: filled.length },
 				"Found OrderFilled events in block scan",
 			)
@@ -392,7 +406,7 @@ export class ChainScanner {
 		const next = attempted / 2n
 		if (next >= this.span) return
 		this.span = next
-		this.logger.warn(
+		this.logger.trace(
 			{ chainId: this.target.chainId, span: Number(next) },
 			"Narrowing the block scan range after a failed read",
 		)
@@ -404,7 +418,7 @@ export class ChainScanner {
 		const next = this.span === 0n ? 1n : this.span * 2n
 		this.span = next > MAX_BLOCK_RANGE ? MAX_BLOCK_RANGE : next
 		if (this.span === MAX_BLOCK_RANGE) {
-			this.logger.info({ chainId: this.target.chainId }, "Block scan range back to full")
+			this.logger.trace({ chainId: this.target.chainId }, "Block scan range back to full")
 		}
 	}
 
@@ -415,7 +429,7 @@ export class ChainScanner {
 
 		let published = 0
 		for (const entry of rebuilt) {
-			this.logger.info({ orderId: entry.order.id, txHash: entry.transactionHash }, "New order detected")
+			this.logger.trace({ orderId: entry.order.id, txHash: entry.transactionHash }, "New order detected")
 			this.orderHandler({ ...entry, chain: this.target.chain, chainId: this.target.chainId })
 			if (++published % PUBLISH_CHUNK === 0) {
 				await yieldToConsumers()

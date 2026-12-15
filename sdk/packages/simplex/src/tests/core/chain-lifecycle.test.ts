@@ -428,6 +428,19 @@ describe("ChainController bundler EntryPoint check", () => {
 		} as unknown as FillerRuntime
 	}
 
+	it("refuses a chain on the other network without an orderbook url, which boot would then refuse", async () => {
+		// BSC Chapel, a testnet; the added chain resolves to Base mainnet.
+		const service = configService(97)
+		const scanner = emptyScanner()
+		const controller = new ChainController(runtimeFor(service), async () => {}, scanner, true)
+
+		await expect(controller.add({ rpcUrls: ["https://base.example"] })).rejects.toThrow(
+			/both mainnet and testnet; set \[orderbook\] url/,
+		)
+		expect(service.getConfiguredChainIds()).toEqual([97])
+		expect(scanner.addChain).not.toHaveBeenCalled()
+	})
+
 	it("refuses to add a chain whose bundler lacks its EntryPoint, mutating nothing", async () => {
 		stubV07Bundler()
 		const service = configService()

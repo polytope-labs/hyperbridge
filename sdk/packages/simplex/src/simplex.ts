@@ -1,8 +1,9 @@
 import { EventEmitter } from "node:events"
 import type { VaultSweepResult } from "@/funding/vault/VaultFundingPlanner"
-import type { HexString, Order } from "@hyperbridge/sdk"
+import type { HexString, Order, TokenInfo } from "@hyperbridge/sdk"
 import { bootFiller, type FillerRuntime } from "@/core/boot"
 import { formatChainKey } from "@/config/interpolated-curve"
+import { assertOneNetworkForDefaultOrderbook } from "@/config/defaults"
 import type { AssetDefinition } from "@/config/asset-registry"
 import { assertConfirmationCoverage, validateRebalancingConfig, type VaultToml } from "@/config/filler-toml"
 import type { ChainConfirmationPolicy, FillerTomlConfig, RebalancingConfig } from "@/config/filler-toml"
@@ -15,6 +16,7 @@ import { LoggerContext, type Logger, type LogLevel, type LogSink } from "@/servi
 import type { ActivityEvent, BidStats, LimitOrderFill, SimplexDataStore, StoredBid, WalletTx } from "@/data/types"
 import { patchRuntimeState } from "@/data/state"
 import { MemoryDataStore } from "@/data/memory"
+import { EscrowRedemptionPoller } from "@/data/escrow-redemptions"
 import { OrderScanner as OrderScannerImpl } from "@/scanner/order-scanner"
 import type { OrderScanner } from "@/scanner/types"
 import type { LimitOrder, LimitOrderFilter } from "@/data/types"
@@ -113,37 +115,70 @@ export interface SimplexOptions {
 	onConfigChange?(config: SimplexConfig): void | Promise<void>
 }
 
-/** Events a running filler emits. */
+/**
+ * Events a running filler emits. Every order event names the order by its `commitment`, the hash the
+ * gateway and the indexer know it by, and every transaction hash is `txHash`.
+ */
 export interface SimplexEvents {
 	/**
-	 * `blockHash` is the block the scanner read the placement from; a cross-chain
-	 * order is only filled while a quorum still places its transaction there.
+	 * An order was placed on a chain this filler runs. `blockHash` is the block the scanner read the
+	 * placement from; a cross-chain order is only filled while a quorum still places its transaction there.
 	 */
-	"order:detected": { order: Order; transactionHash: string; blockHash: string }
-	"order:skipped": { orderId: string; reason: string }
-	"order:filled": {
-		orderId: string
-		txHash?: HexString
-		chainId?: number
-		volumeUsd?: number
-		profitUsd?: number
-	}
-	"order:executed": {
-		orderId: string
-		success: boolean
-		strategy?: string
-		commitment?: HexString
-		txHash?: HexString
-		error?: string
-	}
+	"order:detected": { commitment: HexString; order: Order; txHash: string; blockHash: string }
+	/** The filler passed on an order, and why. */
+	"order:skipped": { commitment: HexString; reason: string }
+	/**
+	 * We bid on an order. `success` means Hyperbridge or the orderbook holds the bid, which is an offer the
+	 * swapper's side may or may not take; `order:filled` says when one is. On failure `error` says why,
+	 * including a signer that refused to sign. `volumeUsd` and `profitUsd` are what the order's placed bids are
+	 * worth. An order priced by several limit orders gets one bid each, and only its first placed bid carries
+	 * them, so summing `order:bid` events counts each order once.
+	 */
+	"order:bid": { commitment: HexString; success: boolean; error?: string; volumeUsd?: number; profitUsd?: number }
+	/** How long one phase of handling an order took. */
 	"order:timing": {
-		orderId: string
+		commitment: HexString
 		phase: "evaluation" | "confirmation" | "queue_wait" | "execution"
 		durationSec: number
 	}
-	"order:filled-onchain": { commitment: HexString; filler: string; chainId: number }
-	/** Every OrderFilled seen on a configured chain; `ours` says whether this filler won it. */
-	"order:fill-observed": { commitment: HexString; filler: string; chainId: number; txHash?: string; ours: boolean }
+	/**
+	 * One of our bids executed: the destination chain's gateway recorded a fill credited to this solver.
+	 * `outputs` is what we paid on `chainId`, and `inputs` is the order's escrow the fill claims. `complete`
+	 * is false for a partial fill. The escrow itself is reported by `order:redeemed`.
+	 */
+	"order:filled": {
+		commitment: HexString
+		chainId: number
+		txHash?: HexString
+		outputs: TokenInfo[]
+		inputs: TokenInfo[]
+		complete: boolean
+	}
+	/**
+	 * Another solver completed an order we had a live bid on, so our bids on it can no longer execute and
+	 * are being retracted. `filler` is the solver that won. A rival's partial fill leaves the order open,
+	 * so it is not a loss.
+	 */
+	"order:lost": { commitment: HexString; chainId: number; filler: string; txHash?: HexString }
+	/**
+	 * A fill of ours was paid: the order's escrow was released to this solver on its source chain, and
+	 * `inputs` are what was released. For a same-chain fill that is the fill's own transaction. For a
+	 * cross-chain fill it is when Hyperbridge delivered the fill's `RedeemEscrow` message, minutes or hours
+	 * later. A partial fill releases its share, so an order can be redeemed more than once. Read from the
+	 * Hyperbridge indexer every 30 seconds, starting when the first listener is added, from a cursor kept
+	 * in the data store. With a persistent store, a release that landed while the solver was down is
+	 * reported when it is back; with the default in-memory store, each start begins at that moment. A
+	 * release no listener received is read again. Delivery is at-least-once, and one transaction can
+	 * release several escrows: de-duplicate on `releaseId`.
+	 */
+	"order:redeemed": {
+		commitment: HexString
+		chainId: number
+		txHash: HexString
+		inputs: TokenInfo[]
+		/** The indexer's id for this release, unique across releases. */
+		releaseId: string
+	}
 	rebalance: { success: boolean; transferCount?: number; executedCount?: number; error?: string }
 	activity: ActivityEvent
 	"limit-order:posted": { order: LimitOrder }
@@ -163,16 +198,43 @@ export interface SimplexEvents {
 	"limit-order:filled": { order: LimitOrder }
 }
 
-/** Internal monitor event name to public event name. */
-const EVENT_MAP: Record<string, keyof SimplexEvents> = {
-	newOrder: "order:detected",
-	orderSkipped: "order:skipped",
-	orderFilled: "order:filled",
-	orderExecuted: "order:executed",
-	orderTiming: "order:timing",
-	orderFilledOnChain: "order:filled-onchain",
-	orderFillObserved: "order:fill-observed",
-	rebalanceExecuted: "rebalance",
+/** One public event and its payload, as a pair the compiler keeps together. */
+type PublicEvent = { [E in keyof SimplexEvents]: [E, SimplexEvents[E]] }[keyof SimplexEvents]
+
+// biome-ignore lint/suspicious/noExplicitAny: the filler's internal monitor events carry untyped payloads
+type MonitorPayload = any
+
+/**
+ * Each internal monitor event and the public event it becomes. The internal names and payloads are
+ * the activity feed's too, so they stay as they are; only what a host sees is shaped here.
+ */
+export const PUBLIC_EVENTS: Record<string, (payload: MonitorPayload) => PublicEvent> = {
+	newOrder: (p) => [
+		"order:detected",
+		{ commitment: p.order.id, order: p.order, txHash: p.transactionHash, blockHash: p.blockHash },
+	],
+	orderSkipped: (p) => ["order:skipped", { commitment: p.orderId, reason: p.reason }],
+	orderTiming: (p) => ["order:timing", { commitment: p.orderId, phase: p.phase, durationSec: p.durationSec }],
+	orderExecuted: (p) => [
+		"order:bid",
+		{ commitment: p.orderId, success: p.success, error: p.error, volumeUsd: p.volumeUsd, profitUsd: p.profitUsd },
+	],
+	orderFilledOnChain: (p) => [
+		"order:filled",
+		{
+			commitment: p.commitment,
+			chainId: p.chainId,
+			txHash: p.transactionHash,
+			outputs: p.outputs,
+			inputs: p.inputs,
+			complete: p.complete,
+		},
+	],
+	orderLost: (p) => [
+		"order:lost",
+		{ commitment: p.commitment, chainId: p.chainId, filler: p.filler, txHash: p.txHash },
+	],
+	rebalanceExecuted: (p) => ["rebalance", p],
 }
 
 // ===========================================================================
@@ -217,8 +279,8 @@ export interface SimplexStatus {
  * The operator's limit orders: what simplex offers to pay, and what the
  * orderbook advertises on its behalf.
  *
- * Every method rejects when the filler was started without `[orderbook]`
- * enabled, rather than quietly doing nothing.
+ * They are posted to the configured `[orderbook] url`, or without one to the
+ * HyperFX orderbook for the network the chains are on.
  */
 export class LimitOrderController {
 	private indexed?: IndexerInventory
@@ -231,7 +293,7 @@ export class LimitOrderController {
 	private get service(): LimitOrderService {
 		const service = this.runtime.limitOrders
 		if (!service) {
-			throw new Error("No orderbook is configured — set [orderbook] url to use limit orders")
+			throw new Error("Limit orders are unavailable: this filler has no limit order service")
 		}
 		return service
 	}
@@ -433,6 +495,12 @@ export class ChainController {
 			if (configService.getConfiguredChainIds().includes(chainId)) {
 				throw new Error(`Chain ${chainId} is already configured`)
 			}
+			// Boot refuses the same mix, so a chain added here would otherwise post to the wrong
+			// orderbook now and stop the solver from starting next time.
+			assertOneNetworkForDefaultOrderbook(
+				[...configService.getConfiguredChainIds(), chainId],
+				config.orderbook?.url,
+			)
 
 			const confirmationPolicies = { ...(config.confirmationPolicies ?? {}) }
 			if (chain.confirmationPolicy) confirmationPolicies[String(chainId)] = chain.confirmationPolicy
@@ -887,6 +955,9 @@ export class Simplex extends EventEmitter {
 
 	private logger: Logger
 	private stopped = false
+	private escrowRedemptions?: EscrowRedemptionPoller
+	/** Set once `stop` begins, so a listener added while it runs cannot start a poller nobody stops. */
+	private escrowRedemptionsClosed = false
 
 	private constructor(
 		private runtime: FillerRuntime,
@@ -904,6 +975,38 @@ export class Simplex extends EventEmitter {
 		this.rebalancing = new RebalanceController(runtime, persist)
 		this.limitOrders = new LimitOrderController(runtime, (event, payload) => this.emit(event, payload))
 		this.forwardEvents()
+		// However the listener is added: `on`, `once`, `addListener`, `prepend*`, or rxjs `fromEvent`.
+		super.on("newListener", (event: string | symbol) => {
+			if (event === "order:redeemed") this.startEscrowRedemptions()
+		})
+	}
+
+	/**
+	 * Starts reading escrow releases for `order:redeemed`. Nothing else reads them, so they are read only
+	 * once a host listens, and a release is counted as read only when a listener was there to receive it.
+	 * A solver without a signer runs on a throwaway key that nothing is released to.
+	 */
+	private startEscrowRedemptions(): void {
+		if (this.escrowRedemptions || this.escrowRedemptionsClosed || this.runtime.signerless) return
+		this.escrowRedemptions = new EscrowRedemptionPoller({
+			indexerUrl: this.runtime.indexerUrl,
+			solver: this.runtime.fillerAddress,
+			chains: () => this.runtime.resolvedChains.map((chain) => chain.chainId),
+			state: this.runtime.data.state,
+			logger: this.runtime.loggers.get("escrow-redemptions"),
+			deliver: (release) => {
+				if (this.listenerCount("order:redeemed") === 0) return false
+				const { commitment, chainId, txHash, tokens, releaseId } = release
+				try {
+					this.emit("order:redeemed", { commitment, chainId, txHash, inputs: tokens, releaseId })
+				} catch (err) {
+					// A listener heard it and threw. Reading the release again would throw again.
+					this.logger.error({ err, event: "order:redeemed" }, "Event listener threw; continuing")
+				}
+				return true
+			},
+		})
+		this.escrowRedemptions.start()
 	}
 
 	/**
@@ -981,15 +1084,17 @@ export class Simplex extends EventEmitter {
 
 	/** Re-emits the filler's internal events under their public names. */
 	private forwardEvents(): void {
-		for (const [internal, published] of Object.entries(EVENT_MAP)) {
-			this.runtime.intentFiller.monitor.on(internal, (payload: Record<string, unknown>) => {
+		for (const [internal, publish] of Object.entries(PUBLIC_EVENTS)) {
+			this.runtime.intentFiller.monitor.on(internal, (payload: MonitorPayload) => {
 				// Isolated: emit is synchronous, and these events are relayed from inside
 				// the fill path. A host listener that throws would otherwise unwind into
 				// it and abort a fill mid-flight.
+				const [event, shaped] = publish(payload)
 				try {
-					this.emit(published, this.normalizePayload(published, payload))
+					// A PublicEvent pairs each name with its own payload; the cast only restates that.
+					this.emit(event, shaped as never)
 				} catch (err) {
-					this.logger.error({ err, event: published }, "Event listener threw; continuing")
+					this.logger.error({ err, event }, "Event listener threw; continuing")
 				}
 			})
 		}
@@ -1018,15 +1123,6 @@ export class Simplex extends EventEmitter {
 				void this.runtime.intentFiller.retractBidsForLimitOrder(event.order.id)
 			}
 		})
-	}
-
-	/** Renames the couple of internal payload keys that differ from the public shape. */
-	private normalizePayload(event: keyof SimplexEvents, payload: Record<string, unknown>): unknown {
-		if (event === "order:filled") {
-			const { hash, ...rest } = payload
-			return { ...rest, txHash: hash }
-		}
-		return payload
 	}
 
 	// ─── Lifecycle ──────────────────────────────────────────────────────────
@@ -1068,6 +1164,8 @@ export class Simplex extends EventEmitter {
 			}
 		}
 
+		this.escrowRedemptionsClosed = true
+		this.escrowRedemptions?.stop()
 		await attempt(() => this.runtime.shutdown("Simplex.stop"))
 		// Only scanners this filler built. One handed in by the caller keeps running
 		// for whoever else is reading it.
@@ -1147,23 +1245,25 @@ export class Simplex extends EventEmitter {
 	}
 
 	// ─── Typed events ───────────────────────────────────────────────────────
+	// Only the names in SimplexEvents are accepted, so a misspelled event is a compile error, and
+	// each listener's payload is typed from the name.
 
-	on<E extends keyof SimplexEvents>(event: E, listener: (payload: SimplexEvents[E]) => void): this
-	on(event: string, listener: (...args: never[]) => void): this
-	on(event: string, listener: (...args: never[]) => void): this {
-		return super.on(event, listener as (...args: unknown[]) => void)
+	on<E extends keyof SimplexEvents>(event: E, listener: (payload: SimplexEvents[E]) => void): this {
+		return super.on(event, listener)
 	}
 
-	once<E extends keyof SimplexEvents>(event: E, listener: (payload: SimplexEvents[E]) => void): this
-	once(event: string, listener: (...args: never[]) => void): this
-	once(event: string, listener: (...args: never[]) => void): this {
-		return super.once(event, listener as (...args: unknown[]) => void)
+	once<E extends keyof SimplexEvents>(event: E, listener: (payload: SimplexEvents[E]) => void): this {
+		return super.once(event, listener)
 	}
 
-	off<E extends keyof SimplexEvents>(event: E, listener: (payload: SimplexEvents[E]) => void): this
-	off(event: string, listener: (...args: never[]) => void): this
-	off(event: string, listener: (...args: never[]) => void): this {
-		return super.off(event, listener as (...args: unknown[]) => void)
+	off<E extends keyof SimplexEvents>(event: E, listener: (payload: SimplexEvents[E]) => void): this {
+		return super.off(event, listener)
+	}
+
+	emit<E extends keyof SimplexEvents>(event: E, payload: SimplexEvents[E]): boolean
+	// EventEmitter emits `newListener` and `removeListener` through here with two arguments.
+	emit(event: string | symbol, ...args: unknown[]): boolean {
+		return super.emit(event, ...args)
 	}
 
 	// ─── Internals ──────────────────────────────────────────────────────────

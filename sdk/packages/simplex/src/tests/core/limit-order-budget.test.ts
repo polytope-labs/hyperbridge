@@ -114,6 +114,8 @@ describe("a bid's limit order budget", () => {
 
 		expect(seen).toEqual([second, first])
 		expect(executed).toHaveLength(2)
+		// The order's volume and profit ride on its first placed bid only, so summing bids counts them once.
+		expect(executed.map((event) => "volumeUsd" in event)).toEqual([true, false])
 		expect((await bids.byCommitments([COMMITMENT])).map((row) => [row.bid, row.pricedBy?.limitOrderId])).toEqual([
 			["0x2", FIRST],
 			["0x1", SECOND],

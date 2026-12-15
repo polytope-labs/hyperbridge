@@ -19,7 +19,7 @@ import {
 	toHuman,
 	toScaled,
 } from "./amounts"
-import { OrderbookClient, OrderbookRequestError } from "./client"
+import { OrderbookClient, OrderbookRequestError, retriedFailureLevel } from "./client"
 import { limitOrderLegs } from "./matching"
 import {
 	HEARTBEAT_SIGNER_RENEWAL_TICKS,
@@ -458,7 +458,10 @@ export class LimitOrderService {
 			// A stale read still describes the server's limits better than nothing,
 			// and the posting itself is about to find out whether it is still right.
 			if (cached) {
-				this.logger.warn({ err }, "Could not refresh the orderbook's limits; using the last read")
+				this.logger[retriedFailureLevel(err)](
+					{ err },
+					"Could not refresh the orderbook's limits; using the last read",
+				)
 				return cached.limits
 			}
 			throw err
@@ -1070,7 +1073,7 @@ export class LimitOrderService {
 			// read. The clamp only ever lowers, so one read at the latest block is safe: the
 			// tally never shrinks, and an endpoint still behind the fill leaves the row where it
 			// is for the periodic pass.
-			this.logger.info(
+			this.logger.trace(
 				{ id: order.id, blockNumber: blockNumber.toString() },
 				"Could not read the limit order's tally at the fill's block; reading the latest block",
 			)
@@ -1202,7 +1205,7 @@ export class LimitOrderService {
 				.then((until) => {
 					this.heartbeatSignerUntil = until
 				})
-				.catch((err) => this.logger.warn({ err }, "Could not authorise the heartbeat key"))
+				.catch((err) => this.logger[retriedFailureLevel(err)]({ err }, "Could not authorise the heartbeat key"))
 		}
 		return this.sendHeartbeat(this.signer, timestamp)
 	}
@@ -1232,7 +1235,7 @@ export class LimitOrderService {
 				if ((this.heartbeatSignerUntil ?? 0) - Date.now() > marginMs) return
 				this.heartbeatSignerUntil = await this.renewHeartbeatSigner(delegated)
 			})
-			.catch((err) => this.logger.warn({ err }, "Could not renew the heartbeat key"))
+			.catch((err) => this.logger[retriedFailureLevel(err)]({ err }, "Could not renew the heartbeat key"))
 	}
 
 	/**

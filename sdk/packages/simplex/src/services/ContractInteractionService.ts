@@ -420,8 +420,8 @@ export class ContractInteractionService {
 				onBundlerRetry: this.logBundlerRetry(order),
 			})
 
-			this.logger.info({ orderId: order.id }, "Caching gas estimate")
-			this.logger.info({ estimate }, "Estimate")
+			this.logger.trace({ orderId: order.id }, "Caching gas estimate")
+			this.logger.trace({ estimate }, "Estimate")
 
 			// Cached without any funding bump. The estimate is shared by every bid on the
 			// order, and each bid carries its own funding calls, so the bump is added when
@@ -456,7 +456,7 @@ export class ContractInteractionService {
 	 */
 	private logBundlerRetry(order: Order): (retry: BundlerRetryEvent) => void {
 		return ({ attempt, maxAttempts, delayMs, error }) =>
-			this.logger.warn(
+			this.logger.trace(
 				{ orderId: order.id, attempt, maxAttempts, delayMs, err: error },
 				"Bundler gas estimate failed transiently, retrying",
 			)
@@ -995,7 +995,7 @@ export class ContractInteractionService {
 		})
 		const paymasterAndData = pmResult.paymasterAndData
 		if (pmResult.type !== "none") {
-			this.logger.info({ paymaster: pmResult.address, type: pmResult.type }, "Using paymaster for bid UserOp")
+			this.logger.trace({ paymaster: pmResult.address, type: pmResult.type }, "Using paymaster for bid UserOp")
 		} else {
 			this.logger.warn({ reason: pmResult.reason }, "No paymaster for bid UserOp; relying on EntryPoint deposit")
 		}
@@ -1048,7 +1048,7 @@ export class ContractInteractionService {
 		// Encode the UserOp as bytes for submission to Hyperbridge
 		const encodedUserOp = encodeUserOpScale(userOp)
 
-		this.logger.info(
+		this.logger.trace(
 			{
 				commitment,
 				solverAccount: solverAccountAddress,

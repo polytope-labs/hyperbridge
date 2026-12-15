@@ -87,7 +87,7 @@ export class EventMonitor extends EventEmitter {
 				this.handleFill(event)
 			},
 			onError: (error, chainId) =>
-				this.logger.error({ chainId, err: error }, "Order scanner reported a scan failure"),
+				this.logger.trace({ chainId, err: error }, "Order scanner reported a scan failure"),
 		})
 		this.logger.info({ chains: [...this.chains] }, "Subscribed to the order scanner")
 	}

@@ -277,6 +277,7 @@ impl pallet_assets::Config for Runtime {
 	type Freezer = ();
 	type WeightInfo = weights::pallet_assets::WeightInfo<Runtime>;
 	type CallbackHandle = ();
+	type AssetIdAllocator = ();
 	type Extra = ();
 	type RemoveItemsLimit = ConstU32<5>;
 	type Holder = ();

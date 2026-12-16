@@ -440,3 +440,5 @@ tree_hash_derive = { git = "https://github.com/polytope-labs/tree_hash", rev = "
 ssz_types = { git = "https://github.com/polytope-labs/ssz_types", rev = "b7ee3e6941921a2a54ee41ab3d7a64da6a9a6072" }
 ethereum_serde_utils = { git = "https://github.com/polytope-labs/ethereum_serde_utils", rev = "bcb95c68ee907bed5c954d7920d57d3e9113d756" }
 ethereum_hashing = { git = "https://github.com/polytope-labs/ethereum_hashing", rev = "eac8922709d164b48f1717dabb1b702be7682f01" }
+sc-simnode = { git = "https://github.com/polytope-labs/sc-simnode", rev = "15f1b81b35c5af4d4845925acddfcb48723f4440" }
+simnode-runtime-api = { git = "https://github.com/polytope-labs/sc-simnode", rev = "15f1b81b35c5af4d4845925acddfcb48723f4440" }

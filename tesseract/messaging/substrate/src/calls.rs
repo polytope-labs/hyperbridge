@@ -32,7 +32,7 @@ use std::{
 };
 use subxt::{
 	backend::legacy::LegacyRpcMethods,
-	config::{ExtrinsicParams, HashFor, Header},
+	config::{ExtrinsicParams, HashFor},
 	ext::{
 		scale_value::value,
 		subxt_rpcs::{methods::legacy::DryRunResult, rpc_params},
@@ -457,16 +457,9 @@ where
 
 	// Wait for finalization so we still get the correct block with the post request event even
 	// if a reorg happens
-	let (hash, _) = send_unsigned_extrinsic(&client.client, tx, true)
+	let (_, _, block_number) = send_unsigned_extrinsic(&client.client, tx, true)
 		.await?
 		.ok_or_else(|| anyhow!("Transaction submission failed"))?;
-	let block_number = client
-		.rpc
-		.chain_get_header(Some(hash))
-		.await?
-		.ok_or_else(|| anyhow!("Header should exists"))?
-		.number()
-		.into();
 	let mock_state_update = StateMachineUpdated {
 		state_machine_id: counterparty.state_machine_id(),
 		latest_height: block_number,

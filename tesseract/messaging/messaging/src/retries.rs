@@ -16,11 +16,13 @@ use tesseract_primitives::{
 	config::RelayerConfig, ConsensusProofSource, Hasher, IsmpProvider, ProofKey, Query,
 	SimulationFailure, TxResult, BEEFY_CONSENSUS_STATE_ID,
 };
+use tesseract_substrate::{config::KeccakSubstrateChain, SubstrateClient};
 use tokio_stream::StreamExt;
 use transaction_fees::{ParkedMessage, RetryState, TransactionPayment};
 
 use crate::{
 	events::{chunk_size, is_retry_module, return_successful_queries, was_delivered},
+	outbound::{forward_request_delivery_claims, incentivized_modules},
 	record_deliveries, FeeAccSender,
 };
 
@@ -42,6 +44,10 @@ pub struct RetryContext {
 	pub dest: Arc<dyn IsmpProvider>,
 	/// Where the requests came from, and where their proofs are read from.
 	pub hyperbridge: Arc<dyn IsmpProvider>,
+	/// Reads hyperbridge's reward allowlist, so a retried request only gets a delivery claim when
+	/// its module earns a reward. `None` claims every hyperbridge originated request, as the
+	/// fan-out does when the allowlist can't be read.
+	pub hyperbridge_sub: Option<SubstrateClient<KeccakSubstrateChain>>,
 	/// Supplies the beefy proof that carries a destination up to the height a
 	/// parked request needs.
 	pub proof_source: Arc<dyn ConsensusProofSource>,
@@ -183,6 +189,10 @@ async fn retry_once(ctx: &RetryContext) -> Result<(), anyhow::Error> {
 
 	let dest_height =
 		ctx.dest.query_latest_height(ctx.hyperbridge.state_machine_id()).await? as u64;
+	let incentivized = match &ctx.hyperbridge_sub {
+		Some(hyperbridge) => incentivized_modules(hyperbridge).await,
+		None => None,
+	};
 
 	// Each entry says whether this re-park was a failed delivery attempt, which
 	// is what counts toward the attempt and age caps.
@@ -266,6 +276,19 @@ async fn retry_once(ctx: &RetryContext) -> Result<(), anyhow::Error> {
 		let batch = prelude.into_iter().chain(outgoing.iter().cloned()).collect::<Vec<_>>();
 		match ctx.dest.submit(batch, ctx.coprocessor).await {
 			Ok(TxResult { receipts, unsuccessful, new_epochs: _ }) => {
+				// record_deliveries leaves out hyperbridge's own requests, whose reward is
+				// claimed from these rows instead.
+				let delivered = profitable.iter().map(|(post, _)| post.clone()).collect::<Vec<_>>();
+				forward_request_delivery_claims(
+					&ctx.dest.name(),
+					dest_state_machine,
+					ctx.coprocessor,
+					&delivered,
+					&receipts,
+					incentivized.as_deref(),
+					&Some(ctx.tx_payment.clone()),
+				)
+				.await;
 				record_deliveries(&ctx.tx_payment, &ctx.fee_acc_sender, receipts, ctx.coprocessor)
 					.await;
 				retriable.extend(unsuccessful.into_iter().map(|message| (message, true)));
@@ -677,6 +700,7 @@ mod tests {
 		let ctx = RetryContext {
 			dest: Arc::new(MockHost::new((), 0, DEST)),
 			hyperbridge: Arc::new(MockHost::new((), 0, HB)),
+			hyperbridge_sub: None,
 			proof_source: Arc::new(NoProof),
 			client_map: HashMap::new(),
 			tx_payment: tx_payment.clone(),
@@ -690,6 +714,50 @@ mod tests {
 		let remaining = tx_payment.unprofitable_messages(&DEST).await.unwrap();
 		assert_eq!(remaining.len(), 1);
 		assert_eq!(remaining[0].state.attempts, 0);
+
+		let _ = std::fs::remove_file(&path);
+		let _ = std::fs::remove_file(format!("{path}-journal"));
+	}
+
+	/// A hyperbridge request the retry task delivers gets a reward claim row, just like one the
+	/// fan-out delivers, and leaves the parked table.
+	#[tokio::test]
+	async fn a_retried_delivery_is_claimed() {
+		let path = temp_db_path("claims");
+		let tx_payment = Arc::new(TransactionPayment::initialize(&path).await.unwrap());
+		let now = transaction_fees::unix_now();
+		let state = RetryState { attempts: 0, created_at: now, next_attempt_at: 0 };
+		tx_payment
+			.store_unprofitable_messages(vec![parked(1, state)], DEST)
+			.await
+			.unwrap();
+
+		let dest = MockHost::new((), 5, DEST).with_submit_receipts();
+		let hyperbridge: Arc<dyn IsmpProvider> = Arc::new(MockHost::new((), 5, HB));
+		let ctx = RetryContext {
+			dest: Arc::new(dest.clone()),
+			hyperbridge: hyperbridge.clone(),
+			hyperbridge_sub: None,
+			proof_source: Arc::new(NoProof),
+			client_map: HashMap::from([(HB, hyperbridge)]),
+			tx_payment: tx_payment.clone(),
+			config: RelayerConfig {
+				retry_modules: Some(vec![hex::encode(post(1, 0).to)]),
+				..Default::default()
+			},
+			coprocessor: HB,
+			fee_acc_sender: None,
+		};
+
+		retry_once(&ctx).await.unwrap();
+
+		assert_eq!(dest.submissions().len(), 1);
+		assert!(tx_payment.unprofitable_messages(&DEST).await.unwrap().is_empty());
+		let claims = tx_payment.list_pending_request_claims().await.unwrap();
+		assert_eq!(claims.len(), 1);
+		assert_eq!(claims[0].dest, DEST.to_string());
+		assert_eq!(claims[0].commitment, hex::encode(commitment(&post(1, 0)).0));
+		assert_eq!(claims[0].delivery_height, 5);
 
 		let _ = std::fs::remove_file(&path);
 		let _ = std::fs::remove_file(format!("{path}-journal"));

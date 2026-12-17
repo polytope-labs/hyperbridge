@@ -44,7 +44,7 @@ transaction-fees = { workspace = true }
 [dependencies.polkadot-sdk]
 workspace = true
 default-features = true
-features = ["sc-service"]
+features = ["sc-service", "substrate-prometheus-endpoint"]
 
 [dev-dependencies]
 tesseract-primitives = { workspace = true, features = ["testing"] }

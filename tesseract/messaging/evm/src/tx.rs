@@ -613,7 +613,7 @@ pub async fn submit_batch_messages(
 	messages: Vec<Message>,
 ) -> anyhow::Result<SubmitOutcome> {
 	if messages.is_empty() {
-		return Ok((BTreeSet::new(), Vec::new(), Vec::new()));
+		return Ok((BTreeSet::new(), Vec::new(), Vec::new(), None));
 	}
 
 	let handler_addr = Address::from_slice(&client.handler().await?.0);
@@ -686,7 +686,7 @@ pub async fn submit_batch_messages(
 	};
 
 	let tx_hash = H256::from_slice(pending.tx_hash().as_slice());
-	let (events, new_epochs) = match wait_for_success(client, tx_hash).await? {
+	let (events, new_epochs, block) = match wait_for_success(client, tx_hash).await? {
 		Some(evs) => evs,
 		None => {
 			cancel_transaction(client, from, nonce, gas_price, tx_hash).await;
@@ -704,13 +704,13 @@ pub async fn submit_batch_messages(
 	// The inner calls are atomic, but the host swallows a module callback that reverts, so a
 	// mined batch can still leave some of its messages undelivered.
 	let unsuccessful = undelivered(&messages, &events);
-	Ok((events, unsuccessful, new_epochs))
+	Ok((events, unsuccessful, new_epochs, block))
 }
 
 /// Result of a single transaction submission: which message commitments
-/// fired, which messages didn't, and any `NewEpoch` logs the relayer
-/// should claim on Hyperbridge.
-type SubmitOutcome = (BTreeSet<H256>, Vec<Message>, Vec<NewEpochEvent>);
+/// fired, which messages didn't, any `NewEpoch` logs the relayer
+/// should claim on Hyperbridge, and the block the last transaction was mined in.
+type SubmitOutcome = (BTreeSet<H256>, Vec<Message>, Vec<NewEpochEvent>, Option<u64>);
 
 /// Send a zero-value self-transfer at 10× gas to evict a stuck transaction from the mempool.
 #[tracing::instrument(skip_all, fields(chain = ?client.state_machine))]
@@ -756,6 +756,7 @@ pub async fn submit_messages(
 	let mut events = BTreeSet::new();
 	let mut unsuccessful = Vec::new();
 	let mut new_epochs: Vec<NewEpochEvent> = Vec::new();
+	let mut block = None;
 
 	let from = Address::from_slice(&client.address);
 
@@ -784,7 +785,7 @@ pub async fn submit_messages(
 
 		let tx_hash = H256::from_slice(pending.tx_hash().as_slice());
 
-		let (evs, epochs) = match wait_for_success(client, tx_hash).await? {
+		let (evs, epochs, mined_in) = match wait_for_success(client, tx_hash).await? {
 			Some(evs) => evs,
 			None => {
 				cancel_transaction(client, from, nonce, gas_price, tx_hash).await;
@@ -795,6 +796,7 @@ pub async fn submit_messages(
 		unsuccessful.extend(undelivered(std::slice::from_ref(&messages[idx]), &evs));
 		events.extend(evs);
 		new_epochs.extend(epochs);
+		block = block.max(mined_in);
 	}
 
 	if !events.is_empty() {
@@ -805,12 +807,13 @@ pub async fn submit_messages(
 		);
 	}
 
-	Ok((events, unsuccessful, new_epochs))
+	Ok((events, unsuccessful, new_epochs, block))
 }
 
 /// Wait for a transaction to be mined and verify it succeeded.
 ///
-/// Returns `Some((commitments, new_epochs))` on success — `commitments`
+/// Returns `Some((commitments, new_epochs, block))` on success, `block` being
+/// the block the transaction was mined in. `commitments` come
 /// from `PostRequestHandled` and `GetRequestHandled` logs, `new_epochs` from
 /// every `EvmHost::NewEpoch(set_id, relayer)` log that names this
 /// client as the relayer (empty when no such logs are present, multiple
@@ -823,14 +826,14 @@ pub async fn submit_messages(
 pub async fn wait_for_success(
 	client: &EvmClient,
 	tx_hash: H256,
-) -> anyhow::Result<Option<(BTreeSet<H256>, Vec<NewEpochEvent>)>> {
+) -> anyhow::Result<Option<(BTreeSet<H256>, Vec<NewEpochEvent>, Option<u64>)>> {
 	match wait_for_transaction_receipt(tx_hash, client).await? {
 		Some(receipt) =>
 			if receipt.inner.status_or_post_state() == Eip658Value::Eip658(true) {
 				tracing::info!(target: crate::LOG_TARGET, "Tx for {:?} succeeded", client.state_machine);
 				let commitments = extract_event_commitments(&receipt);
 				let new_epochs = extract_new_epochs_for_self(&receipt, &client.address);
-				Ok(Some((commitments, new_epochs)))
+				Ok(Some((commitments, new_epochs, receipt.block_number)))
 			} else {
 				tracing::info!(
 					target: crate::LOG_TARGET, "Tx {:?} for {:?} reverted",
@@ -902,12 +905,18 @@ pub async fn handle_message_submission(
 		return Ok(TxResult::default());
 	}
 
-	let (receipts, unsuccessful, new_epochs) = if messages.len() == 1 {
+	let (receipts, unsuccessful, new_epochs, block) = if messages.len() == 1 {
 		submit_messages(client, messages.clone()).await?
 	} else {
 		submit_batch_messages(client, messages.clone()).await?
 	};
-	let height = client.client.get_block_number().await?;
+	// The receipts are recorded at the block that mined them. Every mined receipt carries its
+	// block number, so the head is only a fallback, and failing to read it is the one way a
+	// submission that landed still returns an error.
+	let height = match block {
+		Some(block) => block,
+		None => client.client.get_block_number().await?,
+	};
 	Ok(build_tx_receipts(receipts, unsuccessful, messages, height, new_epochs))
 }
 

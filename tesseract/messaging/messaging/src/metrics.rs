@@ -155,19 +155,35 @@ mod tests {
 	};
 	use tesseract_primitives::{Query, TxReceipt};
 
-	fn value(registry: &Registry, name: &str) -> f64 {
+	/// Reads the series of `name` whose labels include every pair in `labels`.
+	fn value(registry: &Registry, name: &str, labels: &[(&str, &str)]) -> f64 {
 		registry
 			.gather()
 			.into_iter()
 			.find(|family| family.get_name() == name)
-			.and_then(|family| family.get_metric().first().cloned())
+			.and_then(|family| {
+				family
+					.get_metric()
+					.iter()
+					.find(|metric| {
+						labels.iter().all(|(key, value)| {
+							metric
+								.get_label()
+								.iter()
+								.any(|pair| pair.get_name() == *key && pair.get_value() == *value)
+						})
+					})
+					.cloned()
+			})
 			.map(|metric| metric.get_counter().get_value() + metric.get_gauge().get_value())
 			.unwrap_or_default()
 	}
 
 	#[test]
 	fn records_submissions_once_registered() {
-		let (source, dest) = (StateMachine::Kusama(4009), StateMachine::Evm(1));
+		// The metrics are process-wide, and other tests in this crate record deliveries to them
+		// while this one runs. This test uses a route no other test uses and reads only its series.
+		let (source, dest) = (StateMachine::Polkadot(3367), StateMachine::Evm(56));
 		// Nothing is recorded, and nothing panics, before registration.
 		submitted(source, dest, Err(&anyhow::anyhow!("unregistered")));
 
@@ -210,9 +226,11 @@ mod tests {
 		submitted(source, dest, Err(&anyhow::anyhow!("rpc down")));
 		proof_accepted(42);
 
-		assert_eq!(value(&registry, "tesseract_messages_delivered_total"), 2.0);
-		assert_eq!(value(&registry, "tesseract_messages_cancelled_total"), 3.0);
-		assert_eq!(value(&registry, "tesseract_submission_failures_total"), 1.0);
-		assert_eq!(value(&registry, "tesseract_proof_accepted_height"), 42.0);
+		let (source, dest) = (source.to_string(), dest.to_string());
+		let route = [("source", source.as_str()), ("dest", dest.as_str())];
+		assert_eq!(value(&registry, "tesseract_messages_delivered_total", &route), 2.0);
+		assert_eq!(value(&registry, "tesseract_messages_cancelled_total", &route), 3.0);
+		assert_eq!(value(&registry, "tesseract_submission_failures_total", &route), 1.0);
+		assert_eq!(value(&registry, "tesseract_proof_accepted_height", &[]), 42.0);
 	}
 }

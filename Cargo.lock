@@ -26458,7 +26458,8 @@ dependencies = [
 [[package]]
 name = "sc-simnode"
 version = "2609.0.0"
-source = "git+https://github.com/polytope-labs/sc-simnode?rev=15f1b81b35c5af4d4845925acddfcb48723f4440#15f1b81b35c5af4d4845925acddfcb48723f4440"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "54ecdd38452428d7d7d34dbbc67a0d8046a17347f42bcc69ec0b41cdb91519ef"
 dependencies = [
  "async-trait",
  "clap",
@@ -27878,7 +27879,8 @@ checksum = "bbbb5d9659141646ae647b42fe094daf6c6192d1620870b449d9557f748b2daa"
 [[package]]
 name = "simnode-runtime-api"
 version = "2609.0.0"
-source = "git+https://github.com/polytope-labs/sc-simnode?rev=15f1b81b35c5af4d4845925acddfcb48723f4440#15f1b81b35c5af4d4845925acddfcb48723f4440"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e4e391c9c5eb5994449bc6871ac4ef4443f1c6489934781ea02f533a6d14f41b"
 dependencies = [
  "parity-scale-codec",
  "polkadot-sdk",

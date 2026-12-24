@@ -74,13 +74,17 @@ const BEHIND_RANGE: &[&str] = &["extends beyond current head", "is beyond finali
  * node a block or two behind catches up within these. */
 const QUIET_BEHIND_RETRIES: u32 = 2;
 
-/** Wordings of an RPC that limits the blocks one `eth_getLogs` may span. */
+/** Wordings of an RPC that limits the blocks one `eth_getLogs` may span, or the logs one
+ * answer may hold, as Dwellir's, geth's and Alchemy's caps. */
 const RANGE_LIMITS: &[&str] = &[
 	"this block range should work",
 	"try with this block range",
 	"block range is too wide",
 	"limited to a",
 	"block range too large",
+	"exceeds max results",
+	"query returned more than",
+	"log response size exceeded",
 ];
 
 /**
@@ -292,6 +296,8 @@ impl AllTopicsProvider {
 	/**
 	 * The logs `addresses` have from `from` to `to`. A short range an RPC says is too long is
 	 * fetched in halves: handed back to rindexer, it could stop the stream (see [`is_short`]).
+	 * A single block with more logs than the RPC returns at once is asked for half the
+	 * addresses at a time.
 	 */
 	async fn range_logs(
 		&self,
@@ -301,17 +307,23 @@ impl AllTopicsProvider {
 		short: bool,
 		window: &[Arc<AnyRpcBlock>],
 	) -> Result<Vec<Log>, ProviderError> {
-		let mut ranges = vec![(from, to)];
+		let mut ranges = vec![(addresses, from, to)];
 		let mut logs = vec![];
-		while let Some((from, to)) = ranges.pop() {
+		while let Some((addresses, from, to)) = ranges.pop() {
 			match self.request_logs(addresses, from, to, short, window).await {
 				Ok(found) => logs.extend(found),
-				Err(err) if short && from < to && limits_the_range(&err) => {
+				Err(err) if short && splittable(addresses, from, to) && limits_the_range(&err) => {
 					self.hint_range_limit(from, to, &err);
 					self.retry_all("eth_getLogs");
-					let middle = from + (to - from) / 2;
-					ranges.push((middle + 1, to));
-					ranges.push((from, middle));
+					if from < to {
+						let middle = from + (to - from) / 2;
+						ranges.push((addresses, middle + 1, to));
+						ranges.push((addresses, from, middle));
+					} else {
+						let (first, second) = addresses.split_at(addresses.len() / 2);
+						ranges.push((second, from, to));
+						ranges.push((first, from, to));
+					}
 				},
 				Err(err) => {
 					if limits_the_range(&err) {
@@ -326,7 +338,7 @@ impl AllTopicsProvider {
 
 	/**
 	 * One request's logs. On a short range, errors are retried here instead of returned, after
-	 * 1 s, doubling up to 16 s, except a range limit that halving can still meet. An RPC that
+	 * 1 s, doubling up to 16 s, except a range limit that splitting can still meet. An RPC that
 	 * hasn't reached the range's last block is waited for the same way on any range: handed
 	 * back, rindexer would shrink a range that was never too long.
 	 *
@@ -437,7 +449,9 @@ impl AllTopicsProvider {
 					}
 					tokio::time::sleep(delay).await;
 				},
-				Err(err) if short && !(from < to && limits_the_range(&err)) => {
+				Err(err)
+					if short && !(splittable(addresses, from, to) && limits_the_range(&err)) =>
+				{
 					self.retry_all("eth_getLogs");
 					errors += 1;
 					let delay = retry_delay(errors);
@@ -652,7 +666,12 @@ fn is_short(from: u64, to: u64, reorg_safe_distance: u64) -> bool {
 	to.saturating_sub(from) < 2 * (reorg_safe_distance + 2)
 }
 
-/** Whether an `eth_getLogs` error says the request spans too many blocks. */
+/** Whether a request over a range limit can still be split, by blocks or else by addresses. */
+fn splittable(addresses: &[Address], from: u64, to: u64) -> bool {
+	from < to || addresses.len() > 1
+}
+
+/** Whether an `eth_getLogs` error says the request spans too many blocks or logs. */
 fn limits_the_range(err: &ProviderError) -> bool {
 	let text = error_text(err);
 	RANGE_LIMITS.iter().any(|limit| text.contains(limit))
@@ -969,6 +988,24 @@ mod tests {
 	}
 
 	/**
+	 * An RPC that caps the logs of one answer, as Dwellir's 20,000, gets a short range in
+	 * halves and then a block over the cap half its addresses at a time.
+	 */
+	#[tokio::test]
+	async fn a_short_range_over_an_rpcs_result_cap_is_split_until_it_fits() {
+		let capped = MockRpc::start(Reply::ResultsWithin(1)).await;
+		let provider = AllTopicsProvider::new(vec![client(&capped.url).await], vec![], 4);
+		let addresses = [Address::repeat_byte(0x11), Address::repeat_byte(0x22)];
+		let logs = tokio::time::timeout(
+			Duration::from_secs(10),
+			provider.range_logs(&addresses, 100, 109, true, &[]),
+		)
+		.await
+		.expect("splitting meets the cap");
+		assert!(logs.unwrap().is_empty());
+	}
+
+	/**
 	 * An RPC behind a range's last block, as a load balancer's trailing backend answers, is
 	 * asked again until it has caught up, on a range of any length. rindexer would shrink it.
 	 */
@@ -1224,6 +1261,11 @@ mod tests {
 		assert!(custom("this block range should work: [0x100, 0x109]"));
 		assert!(custom("eth_getLogs is limited to a 10,000 block range"));
 		assert!(custom("block range too large"));
+		assert!(custom(
+			"query exceeds max results 20000, retry with the range 141076998-141077007"
+		));
+		assert!(custom("query returned more than 10000 results"));
+		assert!(custom("Log response size exceeded. You can make eth_getLogs requests with up to a 2K block range"));
 		assert!(!custom("rate limit exceeded"));
 		assert!(!custom("error sending request for url: connection refused"));
 		// A hint carried in the answer's data.

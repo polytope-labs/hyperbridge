@@ -119,7 +119,6 @@ jobs:
                         - '.github/workflows/ci.yml'
                       omniplex:
                         - 'omniplex/**'
-                        - 'governance/api/**'
                         - 'modules/ismp/core/**'
                         - 'modules/utils/serde/**'
                         - 'modules/utils/substrate-eth-rpc/**'

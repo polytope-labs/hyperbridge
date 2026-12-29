@@ -1,7 +1,7 @@
 # 2026-11-03 — omniplex: rindexer handlers for every SubQuery handler
 
 Omniplex (`omniplex/`) is a Rust indexer built on rindexer v0.43.4. It replaces the SubQuery
-handlers in `sdk/packages/indexer` (polytope-labs/hyperbridge#1439). It writes the same Postgres
+handlers (polytope-labs/hyperbridge#1439). It writes the same Postgres
 `app` tables, and GraphQL stays on omnihedron, so the SDK and simplex queries are unchanged.
 Substrate chains are read through `modules/utils/substrate-eth-rpc`.
 

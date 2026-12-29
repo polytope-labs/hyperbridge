@@ -19,8 +19,15 @@ The Simplex UI follows the HyperFX website's visual language.
 - **Desktop passkey page**: `simplex-desktop/src/security/passkey-page.ts` carries the same brand line,
   card surface and corners inline, since it is served on its own under a nonce-only CSP.
 
-`ui/index.html` references `./favicon.ico` (the Hyperbridge mark, a copy of `docs/public/favicon.ico`);
-Vite copies `ui/public/favicon.ico` into `dist/ui`, `ui/public/sw.js` precaches it under a versioned
-cache name that must be bumped whenever a precached static asset changes, and
-`src/services/server/static.ts` serves the favicon, bundled images and the `.woff2`/`.ttf` fonts with
+- **Icon**: the "FX" of the wordmark in the brand gradient on a `#131417` tile.
+  `ui/public/icons/mobile-logo.svg` is the square the dashboard installs with and shows in its
+  install guide. `ui/public/icons/favicon.svg` is the tab icon: the same tile with rounded corners
+  and the mark larger, so it reads at 16 pixels. `ui/public/favicon.ico` is that cut at 16, 32 and 48
+  pixels, for a browser that asks for `/favicon.ico`. The desktop app's icons under
+  `simplex-desktop/resources` are drawn from the same mark.
+
+`ui/index.html` links `./icons/favicon.svg` as the tab icon and `./icons/mobile-logo.svg` as the
+install icon. Vite copies `ui/public` into `dist/ui`, `ui/public/sw.js` precaches both SVGs under a
+versioned cache name that must be bumped whenever a precached static asset changes, and
+`src/services/server/static.ts` serves the icons, bundled images and the `.woff2`/`.ttf` fonts with
 their MIME types.

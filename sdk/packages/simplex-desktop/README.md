@@ -129,11 +129,15 @@ app-only quit leaves the detached solver running.
 
 ## Tray and operating-system integration
 
-The installed application icon is the current PWA `mobile-logo.svg` mark. The checked-in platform
-set is `resources/icon.icns` for macOS, `resources/icon.ico` for Windows, and the standard Linux PNG
-sizes under `resources/icons/`; `resources/tray/app.png` is the same 512px source for development
-windows.
-The stateful tray glyphs remain rasterized from the PWA's `mobile-logo.svg` and add status markers.
+The installed application icon is the FX mark on a dark rounded tile, the mark the PWA's
+`mobile-logo.svg` carries. The checked-in platform set is `resources/icon.icns` for macOS,
+`resources/icon.ico` for Windows, and the standard Linux PNG sizes under `resources/icons/`;
+`resources/tray/app.png` is the 512px picture for the macOS Dock and for development windows. The
+macOS pictures keep the margin macOS icons have around the tile; the others fill the canvas, and
+sizes of 32px and under draw the mark larger.
+The stateful tray glyphs add a status marker to that icon: Windows and Linux get the tile with a
+coloured badge in its corner, and the macOS `Template` images are the mark with the state's shape
+under it.
 They appear in the macOS menu bar, the Windows notification area, and Linux's
 StatusNotifierItem/Gtk status-icon implementation. GNOME normally requires an AppIndicator
 extension. Because Linux click activation is inconsistent, every command—including Show, Pause,

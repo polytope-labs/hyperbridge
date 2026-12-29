@@ -1,11 +1,10 @@
-const CACHE_NAME = "simplex-shell-v7"
+const CACHE_NAME = "simplex-shell-v8"
 const PRECACHE_URLS = [
 	"./",
 	"./index.html",
 	"./manifest.webmanifest",
 	"./icons/mobile-logo.svg",
-	"./icons/simplex-192.png",
-	"./icons/simplex-512.png",
+	"./icons/favicon.svg",
 ]
 
 self.addEventListener("install", (event) => {

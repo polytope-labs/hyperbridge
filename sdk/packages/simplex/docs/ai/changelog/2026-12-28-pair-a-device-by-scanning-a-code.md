@@ -7,13 +7,12 @@ Remote access pairs a device in one of two ways, and in both the device makes it
   typed or copied.
 - **SSH client**, for a separate SSH client. The operator pastes the client's public key with a name.
 
-Simplex no longer generates a device's key pair. No route makes, returns or shows a device's private
-key.
+Simplex never makes a device's key pair. No route makes, returns or shows a device's private key.
 
 ## Routes
 
-All three are refused with `403` from a tunnelled connection, by the existing `/api/tunnel*` guard, so
-a paired device cannot pair another.
+The `POST` and `DELETE` routes are refused with `403` from a tunnelled connection, by the
+`/api/tunnel*` guard, so a paired device cannot pair another.
 
 - `POST /api/tunnel/pairing` takes no body and answers `201` with `TunnelPairingCodeDto`:
   `{ expiresAt, code }`. It answers `409` unless the tunnel is `connected`, because the code names the
@@ -21,7 +20,8 @@ a paired device cannot pair another.
 - `DELETE /api/tunnel/pairing` withdraws the outstanding code and answers `{ cancelled: true }`.
 - `GET /api/tunnel` carries `pairing: { expiresAt }` while a code is outstanding. No `GET` returns the
   code or its token.
-- `POST /api/tunnel/devices` requires `label` and `publicKey` and answers `400` without either.
+- `POST /api/tunnel/devices` requires `label` and `publicKey`. It answers `400` without either, and
+  for a key of a kind a device may not use (`ACCEPTED_DEVICE_KEYS` in `services/tunnel/keys.ts`).
   `TunnelNewDeviceDto` is `{ device, publicKey, connection }`; it has no `privateKey`.
 
 ## The code
@@ -40,7 +40,8 @@ a paired device cannot pair another.
 
 - It lasts five minutes (`PAIRING_CODE_TTL_MS`) and pairs one device.
 - Issuing a code replaces the one before it.
-- It is withdrawn when the tunnel disconnects or is turned off, and does not survive a restart.
+- It is withdrawn by `DELETE /api/tunnel/pairing`, when the tunnel disconnects or is turned off, and
+  when a device that is already paired presents it. It does not survive a restart.
 - The token is never logged.
 
 ## Redeeming it
@@ -52,42 +53,54 @@ percent-encoded. In `EmbeddedSshServer`:
 - A key that is not in `authorized_keys` is considered only when its user name carries the
   outstanding token (`pairing.accepts`). Anything else is a failed login and counts toward the
   per-connection and per-source limits, so a wrong guess does not spend the code.
+- Three failed logins end a connection. A source with ten in ten minutes is still read: each of its
+  connections gets one attempt, and ten seconds to log in instead of thirty. A login that succeeds
+  clears the source's count.
+- A source is an IPv4 address, or the first 64 bits of an IPv6 address; an IPv4 address written as
+  `::ffff:a.b.c.d` counts as that IPv4 address.
 - Once the signature verifies, `pairing.redeem` spends the code and `TunnelKeyStore.addDevice`
   authorizes the key under the device's name. The same login then continues as a paired device.
 - A public-key signature covers the user name, so the token, the name and the key are proved
   together. Only the holder of the private key can spend a code on it.
-- A key that is already paired logs in as usual, whatever its user name, and spends nothing.
+- A key that is already paired logs in as usual, whatever its user name. If it presents the
+  outstanding code, the code is withdrawn once its signature is checked (`pairing.withdraw`), and
+  nothing is paired or renamed.
 
 `pairingLoginOf` reads the name: control characters become spaces, at most 64 characters are kept,
 and a login that sends `pair:<token>` alone, or a name that cannot be decoded, is listed as
-`unnamed device`. The name never decides whether a device pairs.
+`unnamed device`. When a paired device already has that name, the new one is listed with the next
+free number (`My phone 2`), cut to fit 64 characters (`TunnelService.unusedLabel`). A key pasted
+under "SSH client" keeps the label the operator typed. The name never decides whether a device pairs.
 
 ## Dashboard
 
 "Pair a device" in `RemoteAccess.tsx` has two tabs.
 
-- **Pair device** is the default. Once the tunnel is connected it asks for a code and shows the QR,
-  a countdown and "Copy code" with nothing to fill in. A device that pairs appears in "Paired
-  devices". A code that was used or has lapsed is replaced only by "Show a new code", and leaving
-  the tab or the sheet withdraws the code.
+- **Pair device** is the default. Once the tunnel is connected it asks for a code and shows the QR
+  and a countdown, with nothing to fill in. "Copy code" is drawn in development builds only. A
+  device that pairs appears in "Paired devices". A code that was used or has lapsed is replaced
+  only by "Show a new code", and leaving the tab or the sheet, hiding the page or closing it
+  withdraws the code; a code taken off the screen by hiding is replaced when the page is seen again.
 - **SSH client** holds the device name and public key fields, the `ssh` command, and the connection
   details (host, port, username, host key fingerprint, local port forward).
 
 ## Desktop app
 
-The desktop app starts the solver with `--remote-access-default-on`, a hidden `run` flag, so a phone
+The desktop app starts the solver with `--remote-access-default-on`, a hidden `run` flag, so a device
 can be paired without a setting to turn on first.
 
 - `TunnelServiceOptions.enabledByDefault` is what `[simplex.tunnel] enabled` means when the config
   leaves it out. An `enabled = false` already in the config keeps the tunnel off.
 - `GET /api/tunnel` then carries `enabledByDefault: true`.
 - With that field set and the tunnel on, `RemoteAccess.tsx` shows no switch, and its first card
-  appears only for a tunnel problem. A tunnel the config turned off keeps its switch, which is the
-  way to turn it back on.
-- Under the CLI nothing changes: the tunnel is off unless `enabled = true`, and the switch shows.
+  appears only for a tunnel problem, or on a paired device, where it says "Managed from the machine
+  running Simplex." A tunnel the config turned off keeps its switch, which is the way to turn it
+  back on.
+- Under the CLI the tunnel is off unless `enabled = true`, and the switch shows.
 
 ## Constraints
 
 - A paired key opens the whole dashboard, however it was paired.
 - Whoever scans the code first is paired. The tab says so beside the code.
-- A code is live for as long as the "Pair device" tab is open and connected, up to five minutes.
+- A code is live while the "Pair device" tab is open, connected and on a page the operator can see,
+  up to five minutes.

@@ -445,10 +445,12 @@ describe("setup API", () => {
 	it("rejects invalid configs before writing anything", async () => {
 		const { base, configPath, onSaveAndStart } = await startInitServer()
 		const config = minimalConfig("http://127.0.0.1:1")
-		config.simplex.substratePrivateKey = ""
+		// A Hyperbridge key with no endpoint to send its bids to.
+		config.simplex.hyperbridgeWsUrl = undefined
 
 		const res = await post(base, "save-and-start", { config })
 		expect(res.status).toBe(400)
+		expect((await res.json()).error).toContain("hyperbridgeWsUrl is required")
 		expect(existsSync(configPath)).toBe(false)
 		expect(onSaveAndStart).not.toHaveBeenCalled()
 	})

@@ -271,6 +271,62 @@ describe("BalanceProvider", () => {
 		expect(snapshot.issues.some((issue) => issue.asset === "USDT")).toBe(false)
 	})
 
+	it("runs one read at a time and queues a single fresh read for everyone who asks meanwhile", async () => {
+		// The native balance read is answered by hand, so a read stays in flight for as long as the case needs.
+		const client = fakeClient()
+		const answers: Array<(wei: bigint) => void> = []
+		client.getBalance.mockImplementation(() => new Promise<bigint>((resolve) => answers.push(resolve)))
+		const provider = makeProvider(client)
+		const snapshots = vi.fn()
+		provider.on("snapshot", snapshots)
+
+		const first = provider.refresh()
+		await vi.waitFor(() => expect(answers).toHaveLength(1))
+		// Three callers arrive while that read is running. They share one read, and it has not started.
+		const later = [provider.refresh(), provider.refresh(), provider.refresh()]
+		expect(later[1]).toBe(later[0])
+		expect(later[2]).toBe(later[0])
+		await new Promise((resolve) => setImmediate(resolve))
+		expect(answers).toHaveLength(1)
+
+		answers[0](1_000_000_000_000_000_000n)
+		const before = await first
+		expect(before.chains[0].native?.amount).toBe(1)
+
+		// It starts once the first has finished and reads the chain again, so they see what changed since.
+		await vi.waitFor(() => expect(answers).toHaveLength(2))
+		answers[1](3_000_000_000_000_000_000n)
+		const after = await Promise.all(later)
+		expect(after.map((snapshot) => snapshot.chains[0].native?.amount)).toEqual([3, 3, 3])
+		expect(client.getBalance).toHaveBeenCalledTimes(2)
+		expect(snapshots).toHaveBeenCalledTimes(2)
+
+		// Nothing stays queued: the next caller starts a read of its own.
+		const next = provider.refresh()
+		await vi.waitFor(() => expect(answers).toHaveLength(3))
+		answers[2](2_000_000_000_000_000_000n)
+		expect((await next).chains[0].native?.amount).toBe(2)
+	})
+
+	it("still runs the read queued behind one that fails", async () => {
+		const getConfiguredChainIds = vi
+			.fn()
+			.mockImplementationOnce(() => {
+				throw new Error("config unavailable")
+			})
+			.mockReturnValue([8453])
+		const provider = makeProvider(fakeClient(), undefined, {
+			getConfiguredChainIds: getConfiguredChainIds as FillerConfigService["getConfiguredChainIds"],
+		})
+
+		const failing = provider.refresh()
+		const queued = provider.refresh()
+		await expect(failing).rejects.toThrow("config unavailable")
+		expect((await queued).status).toBe("fresh")
+		expect((await provider.refresh()).status).toBe("fresh")
+		expect(getConfiguredChainIds).toHaveBeenCalledTimes(3)
+	})
+
 	it("start()/stop() own the refresh timers", async () => {
 		vi.useFakeTimers()
 		try {

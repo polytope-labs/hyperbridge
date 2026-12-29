@@ -1,7 +1,12 @@
 import { describe, expect, it, vi } from "vitest"
 import type { HexString } from "@hyperbridge/sdk"
 import { OrderbookRequestError } from "@/orderbook/client"
-import { initialOrderNonce, LimitOrderValidationError, type CreateLimitOrderRequest } from "@/orderbook/limit-orders"
+import {
+	initialOrderNonce,
+	LimitOrderValidationError,
+	orderStoredBefore,
+	type CreateLimitOrderRequest,
+} from "@/orderbook/limit-orders"
 import type { CancelOrderResult } from "@/orderbook/types"
 import type { DelegationService } from "@/services/DelegationService"
 import {
@@ -228,6 +233,95 @@ describe("LimitOrderService.create validation", () => {
 		await rejects({ amountIn: "0" }, /amountIn must be greater than zero/)
 		await rejects({ amountOut: "1.5e3" }, /amountOut must be an amount in whole tokens/)
 		await rejects({ amountOut: "0.0000000000000000001" }, /more than 18 decimal places/)
+	})
+})
+
+describe("what a create that fails leaves behind", () => {
+	/** Lets a test take the fill chain's EntryPoint away, or break the op builder. */
+	function internalsOf(service: unknown) {
+		return service as {
+			configService: { getEntryPointAddress: () => HexString | undefined }
+			contractService: { prepareLimitOrderUserOp: () => Promise<never> }
+		}
+	}
+
+	it("refuses a fill chain with no EntryPoint before anything is stored or delegated", async () => {
+		// The posting is signed for the EntryPoint, so this is found out when the order is
+		// posted at the latest. Refused there, the operator is told no and the order exists.
+		const client = fakeClient([])
+		const setupDelegation = vi.fn(async () => true)
+		const { service, store } = makeService(client, undefined, {}, undefined, undefined, {
+			isDelegated: async () => true,
+			setupDelegation,
+		} as unknown as DelegationService)
+		internalsOf(service).configService.getEntryPointAddress = () => undefined
+
+		const refusal = await service.create(REQUEST).catch((err: unknown) => err)
+
+		expect(refusal).toBeInstanceOf(LimitOrderValidationError)
+		expect((refusal as Error).message).toBe(`No EntryPoint is configured for ${CHAIN}`)
+		expect(await store.list()).toEqual([])
+		expect(client.submitted).toEqual([])
+		expect(setupDelegation).not.toHaveBeenCalled()
+		expect(orderStoredBefore(refusal)).toBeUndefined()
+	})
+
+	it("still stores a same-asset order there, which is never posted and signs for none", async () => {
+		const { service } = makeService(fakeClient([]))
+		internalsOf(service).configService.getEntryPointAddress = () => undefined
+
+		const { order, result } = await service.create({ ...REQUEST, tokenOut: "USDC", amountOut: "999" })
+
+		expect(result).toEqual({ kind: "unposted" })
+		expect(order.status).toBe("open")
+	})
+
+	it("refuses amounts whose rate rounds to zero before anything is stored", async () => {
+		// 1,000 cNGN for 10^22 USDC is a tenth of the smallest rate there is. The op
+		// builder refuses a zero rate, which is after the row would have been written.
+		const client = fakeClient([])
+		const { service, store } = makeService(client)
+
+		const refusal = await service
+			.create({ ...REQUEST, amountIn: `1${"0".repeat(22)}`, amountOut: "1000" })
+			.catch((err: unknown) => err)
+
+		expect(refusal).toBeInstanceOf(LimitOrderValidationError)
+		expect((refusal as Error).message).toMatch(/rate they imply rounds to zero/)
+		expect(await store.list()).toEqual([])
+		expect(client.submitted).toEqual([])
+
+		// A same-asset order is never signed, but no fill can be priced at a zero rate either.
+		const unpriceable = await service
+			.create({ ...REQUEST, tokenOut: "USDC", amountIn: `1${"0".repeat(22)}`, amountOut: "1000" })
+			.catch((err: unknown) => err)
+
+		expect(unpriceable).toBeInstanceOf(LimitOrderValidationError)
+		expect((unpriceable as Error).message).toMatch(/rate they imply rounds to zero/)
+		expect(await store.list()).toEqual([])
+	})
+
+	it("marks a failure that comes after the row is written with the order it left", async () => {
+		// Nothing refuses a request once its row exists, but the posting can still fail:
+		// a signer that does not answer. The order stays to be posted again, and whoever
+		// would send the request again can read that off the error.
+		const client = fakeClient([])
+		const { service, store } = makeService(client)
+		const unanswered = new Error("the signer did not answer")
+		internalsOf(service).contractService.prepareLimitOrderUserOp = async () => {
+			throw unanswered
+		}
+
+		const failure = await service.create(REQUEST).catch((err: unknown) => err)
+
+		expect(failure).toBe(unanswered)
+		const left = await store.list()
+		expect(left).toHaveLength(1)
+		expect(left[0]).toMatchObject({ status: "open", commitment: null })
+		expect(orderStoredBefore(failure)).toEqual(left[0])
+		// An error from anywhere else says nothing of the kind.
+		expect(orderStoredBefore(new Error("the signer did not answer"))).toBeUndefined()
+		expect(orderStoredBefore("the signer did not answer")).toBeUndefined()
 	})
 })
 

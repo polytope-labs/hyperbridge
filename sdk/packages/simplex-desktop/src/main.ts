@@ -17,7 +17,7 @@ import {
 	Tray,
 } from "electron"
 import electronUpdater from "electron-updater"
-import { ensureDaemon, probeHealth, type DaemonLaunch } from "./daemon"
+import { ensureDaemon, probeHealth, type DaemonLaunch, type SolverEndpoint } from "./daemon"
 import { installSessionSecurity, installWebContentsSecurity, rendererWebPreferences } from "./desktop-security"
 import {
 	flushDesktopErrorReports,
@@ -358,7 +358,7 @@ async function restartBundledSolver(): Promise<void> {
 			await sendSolverAction(daemonLaunch.socketPath, "stop")
 			const exited = await waitForSolverExit({
 				pid: status.pid,
-				probe: () => probeHealth(daemonLaunch!.socketPath),
+				probe: () => probeHealth(daemonLaunch!),
 			})
 			if (!exited) throw new Error("The old solver did not finish its graceful shutdown")
 		} catch (error) {
@@ -415,16 +415,16 @@ async function stopAndQuit(): Promise<void> {
 }
 
 /** The profile must not be deleted under a solver that is still using it. */
-async function stopSolverBeforeReset(socketPath: string): Promise<void> {
+async function stopSolverBeforeReset(endpoint: SolverEndpoint): Promise<void> {
 	if (startPromise) await startPromise.catch(() => false)
-	const health = await probeHealth(socketPath)
+	const health = await probeHealth(endpoint)
 	if (health.state === "spawnable") return
 	if (!("mode" in health)) throw new Error(`The solver could not be reached to stop it (${health.detail})`)
 	// Without it, a closed socket is all that says the solver is gone, and the socket closes first.
 	if (!health.pid) throw new Error("The solver did not report its process id, so Simplex cannot tell when it has stopped")
 	intentionalStop = true
-	if (health.state !== "stopping") await sendSolverAction(socketPath, "stop")
-	if (!(await waitForSolverExit({ pid: health.pid, probe: () => probeHealth(socketPath) }))) {
+	if (health.state !== "stopping") await sendSolverAction(endpoint.socketPath, "stop")
+	if (!(await waitForSolverExit({ pid: health.pid, probe: () => probeHealth(endpoint) }))) {
 		throw new Error("The solver has not finished stopping. Try again once it has drained its orders.")
 	}
 }
@@ -470,7 +470,8 @@ async function abandonReset(error: unknown, resume?: { socketPath: string }): Pr
  */
 async function resetConfiguration(): Promise<void> {
 	if (!daemonLaunch || !resetAvailable(resetState())) return
-	const { socketPath } = daemonLaunch
+	const endpoint: SolverEndpoint = { socketPath: daemonLaunch.socketPath, dataDir: daemonLaunch.dataDir }
+	const { socketPath } = endpoint
 	const userData = app.getPath("userData")
 	// Before anything is paused or stopped: a directory the reset refuses is refused here.
 	try {
@@ -498,7 +499,7 @@ async function resetConfiguration(): Promise<void> {
 	refreshNativeUi()
 	// The solver kept bidding while the dialog was open, so what it said about deposits may be out
 	// of date. Bidding is paused before the count is read again, so it cannot rise once more.
-	const settled = await settleBidsHoldingDeposits(socketPath)
+	const settled = await settleBidsHoldingDeposits(endpoint)
 	if (depositsNeedConfirming(shown, settled.count)) {
 		const again = await confirm({
 			...choices,
@@ -522,7 +523,7 @@ async function resetConfiguration(): Promise<void> {
 		}
 	}
 	try {
-		await stopSolverBeforeReset(socketPath)
+		await stopSolverBeforeReset(endpoint)
 	} catch (error) {
 		return abandonReset(error, settled.paused ? { socketPath } : undefined)
 	}
@@ -660,6 +661,8 @@ function createTray(): void {
 async function prepareDesktop(): Promise<void> {
 	dataDirectory = app.getPath("userData")
 	const socketPath = socketPathFor(dataDirectory)
+	// The solver keeps its data in this directory, and with it the secret every health probe checks.
+	const endpoint: SolverEndpoint = { socketPath, dataDir: dataDirectory }
 	const resources = resourcePaths({
 		isPackaged: app.isPackaged,
 		resourcesPath: process.resourcesPath,
@@ -686,10 +689,9 @@ async function prepareDesktop(): Promise<void> {
 	}
 	if (process.platform === "darwin") app.dock?.setIcon(applicationIconPath)
 	daemonLaunch = {
+		...endpoint,
 		nodePath: resources.node,
 		solverPath: resources.solver,
-		socketPath,
-		dataDir: dataDirectory,
 		diagnosticsPath: resources.diagnostics,
 		diagnosticLog: recordDesktopDiagnostic,
 	}
@@ -714,17 +716,17 @@ async function prepareDesktop(): Promise<void> {
 		needsRestart: async () => {
 			// A slow or foreign listener must not hide the login screen; prepare()
 			// and start() report it once the user has authenticated.
-			const health = await probeHealth(socketPath)
+			const health = await probeHealth(endpoint)
 			return "mode" in health && !health.configEncrypted
 		},
 		prepare: async (restartAllowed) => {
-			const health = await probeHealth(socketPath)
+			const health = await probeHealth(endpoint)
 			if (health.state === "spawnable" || ("mode" in health && health.configEncrypted)) return
 			if (!("mode" in health)) throw new Error(health.detail)
 			if (!restartAllowed) throw new Error("Confirm the solver restart to protect your existing config")
 			intentionalStop = true
 			if (health.state !== "stopping") await sendSolverAction(socketPath, "stop")
-			if (!(await waitForSolverExit({ pid: health.pid, probe: () => probeHealth(socketPath) }))) {
+			if (!(await waitForSolverExit({ pid: health.pid, probe: () => probeHealth(endpoint) }))) {
 				throw new Error("The solver has not finished stopping. Retry once it has drained its orders.")
 			}
 		},
@@ -766,6 +768,7 @@ async function prepareDesktop(): Promise<void> {
 			onSolverStop: () => {
 				intentionalStop = true
 			},
+			solverUnproven: () => supervisor?.endpointUnproven ?? false,
 		}),
 	)
 	installSessionSecurity(session.defaultSession, rendererReportingOrigin())
@@ -778,7 +781,7 @@ async function prepareDesktop(): Promise<void> {
 	const openedAtLogin = loginItem.wasOpenedAtLogin()
 	if (openedAtLogin && process.platform === "darwin") app.dock?.hide()
 	supervisor = new SolverSupervisor({
-		socketPath,
+		endpoint,
 		intervalMs: STATUS_POLL_INTERVAL_MS,
 		onChange: onSolverStatusChanged,
 	})
@@ -821,7 +824,7 @@ async function prepareDesktop(): Promise<void> {
 				await waitForSolverExit({
 					pid,
 					timeoutMs: Number.POSITIVE_INFINITY,
-					probe: () => probeHealth(socketPath),
+					probe: () => probeHealth(endpoint),
 				})
 			},
 			onChange: (next) => {

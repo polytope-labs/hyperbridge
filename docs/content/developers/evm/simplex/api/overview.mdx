@@ -33,19 +33,20 @@ curl -s --unix-socket "$HOME/.simplex-runtime/ui.sock" http://localhost/api/stat
 
 ## Rules for every call
 
-- A request with any method other than `GET` or `HEAD` must carry the header `X-Simplex-UI: 1`. Without it, the server answers `403`. A web page in your browser cannot add this header to a cross-origin request, so it cannot call the API behind your back.
-- Over TCP, the `Host` header must be an IP address or `localhost`. When the API is bound to loopback, it must be a loopback address. A DNS name is refused with `403`, which blocks DNS rebinding. curl sends an acceptable `Host` when the URL uses the IP address.
+- A request with any method other than `GET` or `HEAD` must carry the header `X-Simplex-UI: 1`. Without it, the server answers `403`. A web page on another origin cannot add this header, so it cannot change anything behind your back.
+- Over TCP and through the tunnel, a request under `/api/` whose `Sec-Fetch-Site` header is anything but `same-origin` or `none` answers `403` with `Cross-site requests are not allowed`. A browser sends that header to say where a request comes from, so this refuses the reads a page on another origin makes your browser send. Such a page cannot see the answer in any case, because the API sends no CORS headers. A client that sends no `Sec-Fetch-Site`, such as curl, is unaffected.
+- Over TCP and through the tunnel, the `Host` header must be an IP address or `localhost`. When the API is bound to loopback, it must be a loopback address. A DNS name is refused with `403`, which blocks DNS rebinding. curl sends an acceptable `Host` when the URL uses the IP address.
 - Request bodies are JSON, up to 1 MiB.
-- Responses are JSON and are never cached, except for the three [streams](#streams).
+- Responses are JSON, except for the two [streams](#streams), and are never cached.
 - Errors are JSON in the form `{ "error": "..." }`. The message says what went wrong.
 
 ## Setup mode and operator mode
 
-The server runs in one of two modes. When `simplex run` finds no config, it opens the [setup wizard](/developers/evm/simplex/api/setup), and the server is in setup mode. When the wizard starts the filler, the server switches to operator mode on the same address. With a config, it starts in operator mode.
+The server runs in one of two modes. When `simplex run` finds no config, it opens the [setup wizard](/developers/evm/simplex/api/setup), and the server is in setup mode. When the wizard starts the filler, the server switches to operator mode on the same address. With a config, it is in operator mode once the filler has started.
 
 In setup mode, only `/health`, `/api/status`, `/api/stop` and the setup routes answer. Every other route answers `409` with `Filler is not running`.
 
-In operator mode, the setup routes answer `410`. The exceptions are the four [validation probes](/developers/evm/simplex/api/setup#validation-probes), which the dashboard's forms still use.
+In operator mode, the setup routes answer `410`. The exceptions are the three [validation probes](/developers/evm/simplex/api/setup#validation-probes) and [`GET /api/setup/start-status`](/developers/evm/simplex/api/setup#get-apisetupstart-status).
 
 [`GET /api/status`](/developers/evm/simplex/api/status#get-apistatus) and [`GET /health`](/developers/evm/simplex/api/status#get-health) report the mode. They call setup mode `init`.
 
@@ -54,10 +55,10 @@ In operator mode, the setup routes answer `410`. The exceptions are the four [va
 | Code | Meaning |
 |---|---|
 | `200` | Done. |
-| `201` | A device was paired for remote access. |
+| `201` | A device was paired for remote access, or a pairing code was issued. |
 | `202` | Accepted and still in progress: a stop, or the wizard starting the filler. |
 | `400` | The request was refused. The message says why. |
-| `403` | The `X-Simplex-UI` header is missing, the `Host` header is not allowed, or remote access was changed through the tunnel. |
+| `403` | The `X-Simplex-UI` header is missing, the `Host` header is not allowed, the request is cross-site, or a device on the tunnel tried to change remote access. |
 | `404` | No such route, order or device. |
 | `405` | The route exists, but not with this method. |
 | `409` | The filler is not running, or a feature the route needs is not configured. |
@@ -144,7 +145,9 @@ curl -sN $SIMPLEX/api/events
 |---|---|---|
 | `GET` | [`/api/tunnel`](/developers/evm/simplex/api/remote-access#get-apitunnel) | Tunnel state, connection details and paired devices |
 | `PUT` | [`/api/tunnel`](/developers/evm/simplex/api/remote-access#put-apitunnel) | Turn the tunnel on or off, or change the relay |
-| `POST` | [`/api/tunnel/devices`](/developers/evm/simplex/api/remote-access#post-apitunneldevices) | Pair a device |
+| `POST` | [`/api/tunnel/devices`](/developers/evm/simplex/api/remote-access#post-apitunneldevices) | Pair a device by its public key |
+| `POST` | [`/api/tunnel/pairing`](/developers/evm/simplex/api/remote-access#post-apitunnelpairing) | Issue a pairing code for a device to scan |
+| `DELETE` | [`/api/tunnel/pairing`](/developers/evm/simplex/api/remote-access#delete-apitunnelpairing) | Withdraw the pairing code |
 | `POST` | [`/api/tunnel/devices/revoke`](/developers/evm/simplex/api/remote-access#post-apitunneldevicesrevoke) | Revoke a device |
 
 ### [Setup wizard](/developers/evm/simplex/api/setup)

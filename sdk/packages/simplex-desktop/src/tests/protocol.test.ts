@@ -139,6 +139,40 @@ describe("simplex protocol proxy", () => {
 		expect(requests).toBe(1)
 	})
 
+	it("forwards nothing to an endpoint that has not proved it is the solver, and rejects instead of answering", async () => {
+		let requests = 0
+		const socketPath = await listen((_request, response) => {
+			requests++
+			response.end("{}")
+		})
+		let unproven = true
+		let unlocked = true
+		const options = {
+			socketPath,
+			uiDistDir: uiFixture(),
+			solverUnproven: () => unproven,
+			access: { isUnlocked: () => unlocked, handle: async () => new Response('{"mode":"unlock"}') },
+		}
+		const call = (path: string, method = "GET") =>
+			handleSimplexProtocol(new Request(`simplex://local${path}`, { method }), options)
+
+		// A rejection, as for a socket that is not there: an HTTP status would end an EventSource.
+		for (const path of ["/api/status", "/api/events", "/health"]) {
+			await expect(call(path)).rejects.toThrow(/has not proved it is this profile's solver/)
+		}
+		await expect(call("/api/stop", "POST")).rejects.toThrow(/has not proved/)
+		expect((await call("/")).status).toBe(200)
+		expect(await (await call("/api/desktop/security")).json()).toEqual({ mode: "unlock" })
+		unlocked = false
+		expect((await call("/api/status")).status).toBe(423)
+		expect(requests).toBe(0)
+
+		unlocked = true
+		unproven = false
+		expect((await call("/api/status")).status).toBe(200)
+		expect(requests).toBe(1)
+	})
+
 	it("reports the update state and installs only for an unlocked dashboard request", async () => {
 		let unlocked = false
 		let outcome: Error | undefined

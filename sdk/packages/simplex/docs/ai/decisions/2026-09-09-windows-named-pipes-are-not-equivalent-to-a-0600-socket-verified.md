@@ -16,13 +16,17 @@ control, in a machine-global namespace (`\\.\pipe\`) rather than a directory the
 Practically, driving the HTTP API needs write access to send a request, which Everyone does not get, so
 a non-administrator local user cannot reach `/api/send` over the pipe. Administrators can — but an
 administrator already reads `filler-config.toml` and takes the signing key without touching any API, so
-that is not a boundary this could have held. libuv also passes `FILE_FLAG_FIRST_PIPE_INSTANCE`, so a
-hostile process cannot pre-create the name and impersonate the daemon; our bind fails loudly instead.
+that is not a boundary this could have held. libuv also passes `FILE_FLAG_FIRST_PIPE_INSTANCE`, so
+when another process already holds the name our bind fails loudly instead of sharing it. That says
+nothing about which process a client reaches on the name: the solver proves itself with
+`ui-socket.key` on `GET /health?nonce=`, and the desktop shell never attaches to a pipe that sends
+no proof.
 
 The gap cannot be closed from Node. The only pipe-ACL control Node surfaces is `listen({ readableAll,
 writableAll })`, which reaches `uv_pipe_chmod`; that sets an ACE for the Everyone SID and Node invokes
 it only when one of those flags is set, so the single knob available *widens* access and none narrows
-it. `restrictSocketToOwner` therefore returns early on win32 rather than pretending.
+it. `listenPrivate` therefore sets no umask on win32, and `assertSocketIsPrivate` returns early there,
+rather than pretending.
 
 Stated plainly so it is not papered over: on Unix the kernel is the access control; on Windows the
 claim is weaker — read-open by any local user, full control for administrators — and an embedder that

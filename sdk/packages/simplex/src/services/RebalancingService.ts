@@ -125,6 +125,10 @@ export class RebalancingService {
 
 	private readonly logger: Logger
 
+	/** The trigger check in progress and the one waiting behind it; see {@link checkRebalanceTriggers}. */
+	private checking?: Promise<TriggerCheckResult>
+	private queuedCheck?: Promise<TriggerCheckResult>
+
 	constructor(
 		chainClientManager: ChainClientManager,
 		configService: FillerConfigService,
@@ -226,8 +230,36 @@ export class RebalancingService {
 
 	/**
 	 * Check if any chains/assets have triggered portfolio rebalancing thresholds.
+	 *
+	 * One check runs at a time, however many callers ask. A caller that arrives while
+	 * one is running waits for a single check queued behind it, shared with everyone
+	 * else who arrived meanwhile. It is not handed the running check: a rebalancing
+	 * pass plans its transfers from this answer, so the balances behind it have to be
+	 * read after the pass asked.
 	 */
-	async checkRebalanceTriggers(): Promise<TriggerCheckResult> {
+	checkRebalanceTriggers(): Promise<TriggerCheckResult> {
+		if (!this.checking) return this.beginTriggerCheck()
+		// The queued check follows the running one whether that one succeeds or fails.
+		this.queuedCheck ??= this.checking.then(
+			() => this.beginTriggerCheck(),
+			() => this.beginTriggerCheck(),
+		)
+		return this.queuedCheck
+	}
+
+	private beginTriggerCheck(): Promise<TriggerCheckResult> {
+		this.queuedCheck = undefined
+		const check = this.readRebalanceTriggers()
+		this.checking = check
+		const settled = () => {
+			// A check queued behind this one takes the slot over when it starts.
+			if (!this.queuedCheck) this.checking = undefined
+		}
+		check.then(settled, settled)
+		return check
+	}
+
+	private async readRebalanceTriggers(): Promise<TriggerCheckResult> {
 		const rebalancingConfig = this.configService.getRebalancingConfig()
 		if (!rebalancingConfig) {
 			this.logger.debug("Rebalancing config not found, skipping trigger check")

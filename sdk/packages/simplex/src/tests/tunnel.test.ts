@@ -1,12 +1,18 @@
 import { describe, it, expect, afterEach, beforeAll, vi } from "vitest"
 import { createServer as createHttpServer, type Server as HttpServer } from "node:http"
-import { createServer as createTcpServer, type Server as TcpServer } from "node:net"
+import {
+	connect as connectTcp,
+	createServer as createTcpServer,
+	type Server as TcpServer,
+	type Socket,
+} from "node:net"
 import { randomBytes } from "node:crypto"
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs"
 import { Duplex, PassThrough } from "node:stream"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import ssh2, {
+	type Algorithms,
 	type Client as SshClientType,
 	type ClientChannel,
 	type Connection,
@@ -20,8 +26,9 @@ import {
 	DEFAULT_TUNNEL_RELAY,
 	DEFAULT_TUNNEL_RELAY_HOST_KEY,
 } from "@/services/tunnel/TunnelService"
+import { addLogSink } from "@/services/Logger"
 import { EmbeddedSshServer } from "@/services/tunnel/EmbeddedSshServer"
-import { isTunnelled } from "@/services/server/http-util"
+import { deviceOf, isTunnelled } from "@/services/server/http-util"
 import {
 	TunnelKeyStore,
 	fingerprintOf,
@@ -49,9 +56,14 @@ class FakeRelay {
 	/** Leased port of the most recent forward request. */
 	leased?: number
 	sessions = 0
+	/** What the most recent operator session settled on, once its key exchange is done. */
+	negotiated?: { kex: string; cs: { compress: string }; sc: { compress: string } }
 
-	constructor(private readonly acceptForward = true) {
-		this.server = new SshServer({ hostKeys: [this.hostKey.private] }, (conn) => this.onConnection(conn))
+	constructor(
+		private readonly acceptForward = true,
+		algorithms?: Algorithms,
+	) {
+		this.server = new SshServer({ hostKeys: [this.hostKey.private], algorithms }, (conn) => this.onConnection(conn))
 	}
 
 	start(): Promise<number> {
@@ -75,6 +87,9 @@ class FakeRelay {
 		this.connections.add(conn)
 		// A client that rejects our host key surfaces here as KEY_EXCHANGE_FAILED.
 		conn.on("error", () => {})
+		conn.on("handshake", (negotiated) => {
+			this.negotiated = negotiated as unknown as FakeRelay["negotiated"]
+		})
 		conn.on("authentication", (ctx) => (ctx.method === "publickey" ? ctx.accept() : ctx.reject(["publickey"])))
 		conn.on("request", (accept, reject, name, info) => {
 			if (name !== "tcpip-forward" || !this.acceptForward) return reject?.()
@@ -186,9 +201,102 @@ function stubborn(stream: Duplex): never {
 	return proxy as never
 }
 
+/**
+ * Both ends of a stream shaped like a relay channel whose far side never closes
+ * anything. Asking the near end to end or to destroy itself only records the
+ * request, which is all an ssh2 channel does until its peer answers, and it
+ * goes on delivering whatever the far end writes.
+ */
+function unclosingPair() {
+	const state = { endAsked: false, destroyAsked: false, arrived: 0 }
+	const near: Duplex = new Duplex({
+		read() {},
+		write(chunk, _encoding, done) {
+			far.push(chunk)
+			done()
+		},
+	})
+	const far: Duplex = new Duplex({
+		read() {},
+		write(chunk: Buffer, _encoding, done) {
+			state.arrived += chunk.length
+			near.push(chunk)
+			done()
+		},
+	})
+	const reallyDestroy = () => {
+		Duplex.prototype.destroy.call(near)
+		Duplex.prototype.destroy.call(far)
+	}
+	near.end = (() => {
+		state.endAsked = true
+		return near
+	}) as typeof near.end
+	near.destroy = () => {
+		state.destroyAsked = true
+		return near
+	}
+	// The far end shrugs off its own client's close as well.
+	far.end = (() => far) as typeof far.end
+	far.destroy = () => far
+	return { near, far, state, reallyDestroy }
+}
+
+/**
+ * A DISCONNECT message as it travels before any key exchange: in the clear,
+ * and padded to the eight-byte block.
+ */
+function disconnectPacket(reason: number, text: string): Buffer {
+	const description = Buffer.from(text)
+	// The message number, the reason, the description, and an empty language tag.
+	const payload = Buffer.alloc(1 + 4 + 4 + description.length + 4)
+	payload[0] = 1
+	payload.writeUInt32BE(reason, 1)
+	payload.writeUInt32BE(description.length, 5)
+	description.copy(payload, 9)
+	let padding = 8 - ((5 + payload.length) % 8)
+	if (padding < 4) padding += 8
+	const packet = Buffer.alloc(5 + payload.length + padding)
+	packet.writeUInt32BE(1 + payload.length + padding, 0)
+	packet[4] = padding
+	payload.copy(packet, 5)
+	return packet
+}
+
+/**
+ * An ssh-dss public key line. ssh2 reads these and has no generator for them,
+ * so this one is put together by hand. Its numbers are not a working key,
+ * which nothing here gets as far as asking.
+ */
+function dsaPublicKey(): string {
+	const field = (bytes: Buffer) => {
+		const length = Buffer.alloc(4)
+		length.writeUInt32BE(bytes.length)
+		return Buffer.concat([length, bytes])
+	}
+	/** A positive number of `bytes` bytes, as SSH writes one. */
+	const number = (bytes: number) => field(Buffer.concat([Buffer.from([0x00, 0x80]), randomBytes(bytes - 1)]))
+	const blob = Buffer.concat([field(Buffer.from("ssh-dss")), number(128), number(20), number(128), number(128)])
+	return `ssh-dss ${blob.toString("base64")}`
+}
+
 /** Hands a stream to the service's embedded server, as the relay client does. */
 function injectInto(service: TunnelService, stream: Duplex, origin: { ip: string; port: number }): void {
 	;(service as unknown as { server: EmbeddedSshServer }).server.inject(stream, origin)
+}
+
+/** Opens a bare TCP connection to the leased port and returns what the far end says first, or "" if it hangs up unheard. */
+function firstBytes(port: number): Promise<string> {
+	return new Promise((resolve) => {
+		const socket = connectTcp(port, "127.0.0.1")
+		let seen = ""
+		socket.on("data", (chunk: Buffer) => {
+			seen += chunk.toString("latin1")
+			socket.destroy()
+		})
+		socket.on("error", () => {})
+		socket.on("close", () => resolve(seen))
+	})
 }
 
 /** Sends one raw HTTP request through a direct-tcpip channel and returns the response text. */
@@ -222,9 +330,9 @@ function httpThrough(
 
 describe("relayKey", () => {
 	it("treats every spelling of one relay as the same relay", () => {
-		// The hosted relay's pin used to be keyed on the exact default string, so
-		// writing it without the port — which the config explicitly allows —
-		// skipped the shipped pin and trusted whatever answered first.
+		// The hosted relay's pin is keyed on the relay, not on one spelling of its
+		// address: written without the port, which the config allows, it still
+		// gets the shipped pin and does not trust whatever answers first.
 		expect(relayKey("simplex.tunnel.polytope.technology")).toBe(relayKey(DEFAULT_TUNNEL_RELAY))
 		expect(relayKey("SIMPLEX.Tunnel.Polytope.Technology:443")).toBe(relayKey(DEFAULT_TUNNEL_RELAY))
 		expect(relayKey("simplex.tunnel.polytope.technology.:443")).toBe(relayKey(DEFAULT_TUNNEL_RELAY))
@@ -375,11 +483,40 @@ describe("TunnelKeyStore", () => {
 		expect(() => store.addDevice("oops", own.private)).toThrow(/private key/)
 		expect(() => store.addDevice("junk", "ssh-ed25519 notbase64")).toThrow(/Not a valid SSH public key/)
 		expect(() => store.addDevice("empty", "   ")).toThrow(/Paste the device/)
-		const rsa = utils.generateKeyPairSync("rsa", { bits: 2048 })
-		expect(store.addDevice("rsa", rsa.public).publicKey).toMatch(/^ssh-rsa /)
+		const ecdsa = utils.generateKeyPairSync("ecdsa", { bits: 256 })
+		expect(store.addDevice("ecdsa", ecdsa.public).publicKey).toMatch(/^ecdsa-sha2-nistp256 /)
 		// Pairing writes the list of public keys and nothing else: no key file
 		// for a device ever appears beside it.
 		expect(readdirSync(join(dir, "tunnel"))).toEqual(["authorized_keys"])
+	})
+
+	it("pairs only the kinds of key a device may log in with", () => {
+		const store = new TunnelKeyStore(mkdtempSync(join(tmpdir(), "simplex-tunnel-kinds-")))
+		const accepted = [
+			generateKeyPair(),
+			utils.generateKeyPairSync("ecdsa", { bits: 256 }),
+			utils.generateKeyPairSync("ecdsa", { bits: 384 }),
+			utils.generateKeyPairSync("ecdsa", { bits: 521 }),
+		]
+		for (const [index, pair] of accepted.entries()) store.addDevice(`device ${index}`, pair.public)
+		expect(store.devices().map((device) => device.publicKey.split(" ")[0])).toEqual([
+			"ssh-ed25519",
+			"ecdsa-sha2-nistp256",
+			"ecdsa-sha2-nistp384",
+			"ecdsa-sha2-nistp521",
+		])
+
+		// ssh2 reads RSA and DSA keys as well. Neither opens the dashboard,
+		// whatever its length, and the refusal says what would.
+		const whatWould =
+			"A device key must be ssh-ed25519, ecdsa-sha2-nistp256, ecdsa-sha2-nistp384 or ecdsa-sha2-nistp521"
+		for (const bits of [1024, 2048, 3072]) {
+			const rsa = utils.generateKeyPairSync("rsa", { bits })
+			expect(() => store.addDevice(`rsa ${bits}`, rsa.public)).toThrow(`That is an RSA key. ${whatWould}`)
+			expect(() => normalizePublicKey(rsa.public)).toThrow(`That is an RSA key. ${whatWould}`)
+		}
+		expect(() => store.addDevice("dsa", dsaPublicKey())).toThrow(`That is an ssh-dss key. ${whatWould}`)
+		expect(store.devices()).toHaveLength(accepted.length)
 	})
 })
 
@@ -466,9 +603,13 @@ describe("TunnelService", { timeout: 30_000 }, () => {
 		relay?.stop()
 	})
 
-	function startTunnel(overrides: { enabled?: boolean; relayHostKey?: string; relay?: string } = {}): TunnelService {
+	function startTunnel(
+		overrides: { enabled?: boolean; relayHostKey?: string; relay?: string } = {},
+		hooks: { now?: () => number } = {},
+	): TunnelService {
 		const dir = mkdtempSync(join(tmpdir(), "simplex-tunnel-"))
 		tunnel = new TunnelService({
+			...hooks,
 			dataDir: dir,
 			config: { enabled: true, relay: `127.0.0.1:${relay.port}`, ...overrides },
 			uiTarget: () => ({ host: "127.0.0.1", port: ui.port }),
@@ -521,6 +662,39 @@ describe("TunnelService", { timeout: 30_000 }, () => {
 		service.start()
 		await waitFor(() => service.status().state === "connected")
 		expect(service.status()).toMatchObject({ enabled: true, enabledByDefault: true })
+	})
+
+	it("is on only for an enabled that is really true", async () => {
+		relay = new FakeRelay()
+		await relay.start()
+		const withEnabled = (enabled: unknown, enabledByDefault?: boolean) =>
+			new TunnelService({
+				dataDir: mkdtempSync(join(tmpdir(), "simplex-tunnel-")),
+				config: { relay: `127.0.0.1:${relay.port}`, enabled: enabled as boolean },
+				enabledByDefault,
+				uiTarget: () => ({ host: "127.0.0.1", port: ui.port }),
+				maxBackoffMs: 200,
+			})
+		// A config file can hold anything under `enabled`. A quoted "false" is a
+		// string like any other, and no string opens the solver to the internet.
+		for (const notTrue of ["false", "true", "", 1, 0, {}, null]) {
+			for (const enabledByDefault of [undefined, true]) {
+				const service = withEnabled(notTrue, enabledByDefault)
+				service.start()
+				expect(service.status().enabled, JSON.stringify(notTrue)).toBe(false)
+				expect(service.status().state, JSON.stringify(notTrue)).toBe("disabled")
+				await service.stop()
+			}
+		}
+		await new Promise((resolve) => setTimeout(resolve, 50))
+		expect(relay.sessions).toBe(0)
+
+		// The same value arriving while the tunnel is up turns it off.
+		const service = startTunnel()
+		await waitFor(() => service.status().state === "connected")
+		await service.configure({ enabled: "false" as unknown as boolean })
+		expect(service.status()).toMatchObject({ enabled: false, state: "disabled" })
+		await waitFor(() => relay.sessions === 0)
 	})
 
 	it("connects, leases a port, and lets a paired phone reach the UI and nothing else", async () => {
@@ -638,6 +812,44 @@ describe("TunnelService", { timeout: 30_000 }, () => {
 		await expect(service.configure({ relay: "nope:abc" })).rejects.toThrow(/out of range/)
 	})
 
+	it("shows no relay error when it is turned off before the relay has answered the forward", async () => {
+		// A relay that lets the solver in, takes its request for a port, and
+		// never answers it.
+		let asked = false
+		let closed = false
+		const silent = new SshServer({ hostKeys: [generateKeyPair().private] }, (conn) => {
+			conn.on("error", () => {})
+			conn.on("authentication", (ctx) => ctx.accept())
+			conn.on("request", () => {
+				asked = true
+			})
+			conn.on("close", () => {
+				closed = true
+			})
+		})
+		await new Promise<void>((resolve) => silent.listen(0, "127.0.0.1", resolve))
+		try {
+			const service = new TunnelService({
+				dataDir: mkdtempSync(join(tmpdir(), "simplex-unanswered-")),
+				config: { enabled: true, relay: `127.0.0.1:${(silent.address() as { port: number }).port}` },
+				uiTarget: () => ({ host: "127.0.0.1", port: ui.port }),
+				maxBackoffMs: 200,
+			})
+			tunnel = service
+			service.start()
+			await waitFor(() => asked)
+			await service.configure({ enabled: false })
+			// ssh2 fails a request it still has open once the connection has
+			// closed, which is after configure() has returned.
+			await waitFor(() => closed)
+			await new Promise((resolve) => setTimeout(resolve, 50))
+			expect(service.status()).toMatchObject({ enabled: false, state: "disabled", port: undefined })
+			expect(service.status().lastError).toBeUndefined()
+		} finally {
+			silent.close()
+		}
+	})
+
 	it("shows a device as connected for as long as it holds a session", async () => {
 		relay = new FakeRelay()
 		await relay.start()
@@ -692,12 +904,241 @@ describe("TunnelService", { timeout: 30_000 }, () => {
 		await expect(phoneConnect({ port: service.status().port!, privateKey: paired.privateKey })).rejects.toThrow()
 	})
 
+	it("ends a session for good when its device is revoked or remote access is turned off, whatever the far side does", async () => {
+		relay = new FakeRelay()
+		await relay.start()
+		// A dashboard that counts what reaches it, over connections it keeps open.
+		const requests: string[] = []
+		let socketsClosed = 0
+		const dashboard = createHttpServer((req, res) => {
+			requests.push(req.url ?? "")
+			res.end("ok")
+		})
+		dashboard.on("connection", (socket) => socket.on("close", () => socketsClosed++))
+		const service = new TunnelService({
+			dataDir: mkdtempSync(join(tmpdir(), "simplex-final-")),
+			config: { enabled: true, relay: `127.0.0.1:${relay.port}` },
+			uiTarget: () => ({ host: "127.0.0.1", port: 8080 }),
+			deliver: (socket) => {
+				dashboard.emit("connection", socket)
+				return true
+			},
+			maxBackoffMs: 200,
+		})
+		tunnel = service
+		service.start()
+		await waitFor(() => service.status().state === "connected")
+
+		const pairs: Array<ReturnType<typeof unclosingPair>> = []
+		/** Logs a device in over a stream nobody will close, and opens one kept-alive connection to the dashboard. */
+		const openSession = async (privateKey: string) => {
+			const pair = unclosingPair()
+			pairs.push(pair)
+			injectInto(service, pair.near, { ip: "203.0.113.20", port: 40000 })
+			const client = new SshClient()
+			client.on("error", () => {})
+			await new Promise<void>((resolve, reject) => {
+				client.on("ready", () => resolve())
+				client.on("close", () => reject(new Error("closed before it was ready")))
+				client.connect({ sock: pair.far, username: "simplex", privateKey, hostVerifier: () => true } as never)
+			})
+			const channel = await new Promise<ClientChannel>((resolve, reject) =>
+				client.forwardOut("127.0.0.1", 0, "127.0.0.1", 8080, (err: Error | undefined, opened: ClientChannel) =>
+					err ? reject(err) : resolve(opened),
+				),
+			)
+			channel.on("error", () => {})
+			channel.resume()
+			const request = (path: string) => channel.write(`GET ${path} HTTP/1.1\r\nHost: localhost:8686\r\n\r\n`)
+			return { ...pair, request }
+		}
+		/** What must hold once this side has ended a session, with the far side still sending. */
+		const expectEnded = async (session: Awaited<ReturnType<typeof openSession>>, path: string, served: string[]) => {
+			const before = session.state.arrived
+			session.request(path)
+			await waitFor(() => session.state.arrived > before)
+			await waitFor(() => service.status().activeConnections === 0)
+			// Longer than the grace a hang-up allows, so anything still on its way in has landed.
+			await new Promise((resolve) => setTimeout(resolve, 400))
+			expect(requests).toEqual(served)
+			// The stream the relay handed over was told to close, and what it went
+			// on delivering was read and dropped, not held.
+			expect(session.state.destroyAsked).toBe(true)
+			expect(session.near.readableLength).toBe(0)
+		}
+
+		try {
+			const phone = pairOwnKey(service, "phone")
+			const revoked = await openSession(phone.privateKey)
+			revoked.request("/before-revoke")
+			await waitFor(() => requests.length === 1)
+			expect(service.status().activeConnections).toBe(1)
+			expect(service.removeDevice(phone.device.fingerprint)).toBe(true)
+			await expectEnded(revoked, "/after-revoke", ["/before-revoke"])
+			expect(socketsClosed).toBe(1)
+
+			const tablet = pairOwnKey(service, "tablet")
+			const switchedOff = await openSession(tablet.privateKey)
+			switchedOff.request("/before-off")
+			await waitFor(() => requests.length === 2)
+			const relayClient = (service as unknown as { client: SshClientType }).client
+			const relaySocket = (relayClient as unknown as { _sock: { destroyed: boolean } })._sock
+			await service.configure({ enabled: false })
+			// Destroyed, not ended: an ended socket lasts until the relay closes its half.
+			expect(relaySocket.destroyed).toBe(true)
+			await expectEnded(switchedOff, "/after-off", ["/before-revoke", "/before-off"])
+			expect(socketsClosed).toBe(2)
+
+			// A relay that kept the old connection open can still offer streams on
+			// it. They are refused, not read.
+			const accept = vi.fn()
+			const reject = vi.fn()
+			relayClient.emit(
+				"tcp connection",
+				{ srcIP: "203.0.113.21", srcPort: 40001, destIP: "0.0.0.0", destPort: 0 },
+				accept,
+				reject,
+			)
+			expect(reject).toHaveBeenCalledTimes(1)
+			expect(accept).not.toHaveBeenCalled()
+		} finally {
+			for (const pair of pairs) pair.reallyDestroy()
+		}
+	})
+
+	it("closes a connection its device has taken leave of, without waiting for the stream to close", async () => {
+		const device = generateKeyPair()
+		const fingerprint = fingerprintOfKeyText(device.public)
+		const embedded = new EmbeddedSshServer({
+			hostKey: generateKeyPair().private,
+			isAuthorized: (presented) => presented === fingerprint,
+			target: () => ({ host: "127.0.0.1", port: ui.port }),
+			deliver: () => true,
+		})
+		const pair = unclosingPair()
+		try {
+			embedded.inject(pair.near, { ip: "203.0.113.30", port: 40000 })
+			const client = new SshClient()
+			client.on("error", () => {})
+			await new Promise<void>((resolve, reject) => {
+				client.on("ready", () => resolve())
+				client.on("close", () => reject(new Error("closed before it was ready")))
+				client.connect({
+					sock: pair.far,
+					username: "simplex",
+					privateKey: device.private,
+					hostVerifier: () => true,
+				} as never)
+			})
+			expect(embedded.connections).toBe(1)
+			expect(embedded.isDeviceConnected(fingerprint)).toBe(true)
+
+			// The device says it is disconnecting. ssh2 ends its side on hearing
+			// that and would go on reading for as long as the stream stayed open.
+			client.end()
+			await waitFor(() => embedded.connections === 0)
+			expect(embedded.isDeviceConnected(fingerprint)).toBe(false)
+			await waitFor(() => pair.state.destroyAsked)
+		} finally {
+			embedded.close()
+			pair.reallyDestroy()
+		}
+	})
+
+	it("refuses a forwarded stream whose source is not an address", async () => {
+		relay = new FakeRelay()
+		await relay.start()
+		const service = startTunnel()
+		await waitFor(() => service.status().state === "connected")
+		pairOwnKey(service, "phone")
+		const relayClient = (service as unknown as { client: SshClientType }).client
+		const opened: Duplex[] = []
+		/** Offers a stream as the relay does, naming `srcIP` as where it came from; true if it was taken. */
+		const taken = (srcIP: string) => {
+			const accept = vi.fn(() => {
+				const { clientSide, serverSide } = pipePair()
+				opened.push(clientSide, serverSide)
+				return serverSide
+			})
+			const reject = vi.fn()
+			relayClient.emit("tcp connection", { srcIP, srcPort: 40000, destIP: "0.0.0.0", destPort: 0 }, accept, reject)
+			expect(accept.mock.calls.length + reject.mock.calls.length).toBe(1)
+			return accept.mock.calls.length === 1
+		}
+		try {
+			// The relay chooses this string, and it is written to the log and used
+			// as the key a source is counted by.
+			for (const notAnAddress of ["", "localhost", "1.2.3", "203.0.113.1 ", "203.0.113.1\nadmin", "x".repeat(300)]) {
+				expect(taken(notAnAddress), JSON.stringify(notAnAddress)).toBe(false)
+			}
+			// A zone is the far side's own name for one of its interfaces, and can
+			// be any length.
+			for (const zoned of ["fe80::1%eth0", `fe80::1%${"a".repeat(1000)}`]) {
+				expect(taken(zoned), zoned.slice(0, 20)).toBe(false)
+			}
+			for (const address of ["203.0.113.1", "2001:db8::1", "::ffff:203.0.113.1"]) {
+				expect(taken(address), address).toBe(true)
+			}
+			expect(service.status().activeConnections).toBe(0)
+		} finally {
+			for (const stream of opened) stream.destroy()
+		}
+	})
+
+	it("takes forwarded streams only from the relay connection it is using", async () => {
+		relay = new FakeRelay()
+		await relay.start()
+		const other = new FakeRelay()
+		await other.start()
+		const opened: Duplex[] = []
+		try {
+			const service = startTunnel()
+			await waitFor(() => service.status().state === "connected")
+			pairOwnKey(service, "phone")
+			const relayClient = () => (service as unknown as { client: SshClientType }).client
+			/** Offers a stream on a relay connection, as the relay at its far end does; true if it was taken. */
+			const taken = (client: SshClientType) => {
+				const accept = vi.fn(() => {
+					const { clientSide, serverSide } = pipePair()
+					opened.push(clientSide, serverSide)
+					return serverSide
+				})
+				const reject = vi.fn()
+				client.emit(
+					"tcp connection",
+					{ srcIP: "203.0.113.1", srcPort: 40000, destIP: "0.0.0.0", destPort: 0 },
+					accept,
+					reject,
+				)
+				expect(accept.mock.calls.length + reject.mock.calls.length).toBe(1)
+				return accept.mock.calls.length === 1
+			}
+			const first = relayClient()
+			expect(taken(first)).toBe(true)
+
+			// Moved to another relay, remote access is as much on as it was. The
+			// connection to the first relay is one this side has given up, and a
+			// relay that kept it open is not heard on it.
+			await service.configure({ relay: `127.0.0.1:${other.port}` })
+			await waitFor(() => service.status().state === "connected")
+			expect(service.status().enabled).toBe(true)
+			expect(relayClient()).not.toBe(first)
+			expect(taken(first)).toBe(false)
+			expect(taken(relayClient())).toBe(true)
+		} finally {
+			for (const stream of opened) stream.destroy()
+			other.stop()
+		}
+	})
+
 	it("counts a password attempt as a failed login but not the client's method probe", async () => {
 		relay = new FakeRelay()
 		await relay.start()
 		const service = startTunnel()
 		await waitFor(() => service.status().state === "connected")
 		const port = service.status().port!
+		// Paired first: until a device is, the server reads nothing at all.
+		const paired = pairOwnKey(service, "phone")
 
 		// Three password attempts is the per-connection limit; a client that only
 		// ever offers passwords is trying a door that does not exist.
@@ -720,18 +1161,56 @@ describe("TunnelService", { timeout: 30_000 }, () => {
 		// The `none` probe every client opens with is part of the handshake, so a
 		// paired device still connects afterwards rather than being rate-limited
 		// out by its own greeting.
-		const paired = pairOwnKey(service, "phone")
 		const phone = await phoneConnect({ port, privateKey: paired.privateKey })
 		phones.push(phone)
 		expect(await httpThrough(phone, "127.0.0.1", ui.port)).toContain("ui ok")
+	})
+
+	it("reads nothing a stranger sends until a device is paired or a pairing code is out", async () => {
+		relay = new FakeRelay()
+		await relay.start()
+		let clock = 1_000_000
+		const service = startTunnel({}, { now: () => clock })
+		await waitFor(() => service.status().state === "connected")
+		const port = service.status().port!
+
+		// Nobody could log in, so the stream is dropped before the server has
+		// said a word, let alone exchanged keys.
+		expect(await firstBytes(port)).toBe("")
+		expect(service.status().activeConnections).toBe(0)
+
+		service.offerPairing()
+		expect(await firstBytes(port)).toMatch(/^SSH-2\.0-/)
+		service.cancelPairing()
+		expect(await firstBytes(port)).toBe("")
+
+		const paired = pairOwnKey(service, "phone")
+		expect(await firstBytes(port)).toMatch(/^SSH-2\.0-/)
+
+		// A device revoked a moment ago is still answered, so it is refused at
+		// login and can tell that from a solver that is offline. Ten minutes on,
+		// with nothing else paired, streams are dropped unread again.
+		service.removeDevice(paired.device.fingerprint)
+		expect(await firstBytes(port)).toMatch(/^SSH-2\.0-/)
+		await expect(phoneConnect({ port, privateKey: paired.privateKey })).rejects.toThrow(
+			/authentication methods failed/i,
+		)
+		clock += 10 * 60_000
+		expect(await firstBytes(port)).toBe("")
+
+		// A key written into the file by hand counts from the next stream on.
+		const byHand = generateKeyPair().public.trim().split(/\s+/).slice(0, 2).join(" ")
+		const keysDir = (service as unknown as { keys: TunnelKeyStore }).keys.dir
+		writeFileSync(join(keysDir, "authorized_keys"), `${byHand} laptop\n`)
+		expect(await firstBytes(port)).toMatch(/^SSH-2\.0-/)
 	})
 
 	it("tells the device to forward to the address the UI is actually bound to", async () => {
 		relay = new FakeRelay()
 		await relay.start()
 		// A UI on a specific non-loopback address: isTarget accepts only that
-		// address, so a forward naming 127.0.0.1 is refused. The panel used to
-		// advertise 127.0.0.1 regardless, which broke every such bind.
+		// address, so a forward naming 127.0.0.1 is refused, and the address the
+		// panel advertises has to be the bound one.
 		const lan = await new Promise<{ server: HttpServer; port: number; host: string }>((resolve) => {
 			const server = createHttpServer((_req, res) => res.end("lan ui ok"))
 			server.listen(0, "0.0.0.0", () => {
@@ -784,9 +1263,9 @@ describe("TunnelService", { timeout: 30_000 }, () => {
 		const stranger = generateKeyPair()
 		const client = new SshClient()
 		client.on("error", () => {})
-		// conn.end() closes our write side only; a peer whose stream ignores end()
-		// used to keep the session, its protocol state and its slot in the
-		// connection count alive for as long as it liked.
+		// conn.end() closes our write side only. A peer whose stream ignores end()
+		// must not keep the session, its protocol state and its slot in the
+		// connection count for as long as it likes.
 		client.connect({
 			sock: stubborn(clientSide),
 			username: "simplex",
@@ -801,9 +1280,9 @@ describe("TunnelService", { timeout: 30_000 }, () => {
 
 	it("rejects a forged signature from an authorized key blob (algorithm confusion)", async () => {
 		// The whole point of public-key auth is that knowing the public half buys
-		// nothing. This is the regression test for the bypass where it did: ssh2's
-		// key.verify() returns an Error (not false) on a critical failure, so a
-		// loose `!key.verify(...)` accepted it. An attacker who knows a paired
+		// nothing. ssh2's key.verify() returns an Error (not false) on a critical
+		// failure, which a loose `!key.verify(...)` would take for a signature
+		// that checked out. An attacker who knows a paired
 		// device's *public* key offers that ed25519 blob tagged as an RSA signature
 		// algorithm and a garbage signature — no private key. It must fail.
 		const dir = mkdtempSync(join(tmpdir(), "simplex-forge-"))
@@ -860,9 +1339,9 @@ describe("TunnelService", { timeout: 30_000 }, () => {
 
 	it("refuses a publickey request that carries only half of a signed attempt", async () => {
 		// ssh2 fills ctx.signature and ctx.blob together, so this shape cannot be
-		// produced over the wire against the pinned version — it is asserted
-		// directly because that invariant is the only thing that made the old `||`
-		// safe. ctx.accept() is not neutral: PKAuthContext.accept() sends PK_OK
+		// produced over the wire against the pinned version. It is asserted
+		// directly so that nothing rests on that invariant holding in the next
+		// one. ctx.accept() is not neutral: PKAuthContext.accept() sends PK_OK
 		// only when there is no signature and authenticates outright when there is
 		// one, so a half-populated request routed to it would be authenticated
 		// having never been verified.
@@ -940,6 +1419,45 @@ describe("TunnelService", { timeout: 30_000 }, () => {
 		embedded.close()
 	})
 
+	it("keeps a stored RSA key listed, so it can be revoked, and does not let it log in", async () => {
+		relay = new FakeRelay()
+		await relay.start()
+		const dir = mkdtempSync(join(tmpdir(), "simplex-rsa-key-"))
+		// A line that is already in the file: put there by hand, or paired by a
+		// version that took RSA keys. Nothing checks what kind of key it is.
+		const rsa = utils.generateKeyPairSync("rsa", { bits: 2048 })
+		const rsaLine = rsa.public.trim().split(/\s+/).slice(0, 2).join(" ")
+		mkdirSync(join(dir, "tunnel"), { recursive: true })
+		writeFileSync(join(dir, "tunnel", "authorized_keys"), `${rsaLine} old tablet\n`)
+		const service = new TunnelService({
+			dataDir: dir,
+			config: { enabled: true, relay: `127.0.0.1:${relay.port}` },
+			uiTarget: () => ({ host: "127.0.0.1", port: ui.port }),
+			deliver: (socket) => {
+				ui.server.emit("connection", socket)
+				return true
+			},
+			maxBackoffMs: 200,
+		})
+		tunnel = service
+		service.start()
+		await waitFor(() => service.status().state === "connected")
+
+		const fingerprint = fingerprintOfKeyText(rsa.public)
+		expect(service.status().devices).toMatchObject([{ fingerprint, label: "old tablet" }])
+		await expect(phoneConnect({ port: service.status().port!, privateKey: rsa.private })).rejects.toThrow()
+		// It cannot be paired afresh either, by pasting it or with a code.
+		expect(() => service.addDevice("old tablet", rsa.public)).toThrow(/That is an RSA key/)
+		const { token } = JSON.parse(service.offerPairing().code) as { token: string }
+		await expect(
+			phoneConnect({ port: service.status().port!, privateKey: rsa.private, username: `pair:${token}:Old%20tablet` }),
+		).rejects.toThrow()
+		expect(service.status().pairing).toBeDefined()
+
+		expect(service.removeDevice(fingerprint)).toBe(true)
+		expect(service.status().devices).toEqual([])
+	})
+
 	it("refuses a client that will only do an expensive key exchange", async () => {
 		relay = new FakeRelay()
 		await relay.start()
@@ -947,8 +1465,8 @@ describe("TunnelService", { timeout: 30_000 }, () => {
 		await waitFor(() => service.status().state === "connected")
 		const paired = pairOwnKey(service, "phone")
 		// group18 is an 8192-bit modulus: ~107ms of synchronous CPU per handshake
-		// on the loop that fills orders, chosen by the client. It is no longer
-		// offered, so a client that insists on it cannot connect at all.
+		// on the loop that fills orders, chosen by the client. It is not offered,
+		// so a client that insists on it cannot connect at all.
 		await expect(
 			new Promise((resolve, reject) => {
 				const client = new SshClient()
@@ -969,6 +1487,44 @@ describe("TunnelService", { timeout: 30_000 }, () => {
 		const phone = await phoneConnect({ port: service.status().port!, privateKey: paired.privateKey })
 		phones.push(phone)
 		expect(await httpThrough(phone, "127.0.0.1", ui.port)).toContain("ui ok")
+	})
+
+	it("offers the relay only the cheap key exchanges, and no compression", async () => {
+		// The far side chooses among what this side offers, and the work is done
+		// on the loop that fills orders. A relay that will do nothing else gets no
+		// session.
+		for (const algorithms of [
+			{ kex: ["diffie-hellman-group18-sha512"] },
+			{ kex: ["diffie-hellman-group-exchange-sha256"] },
+			{ kex: ["ecdh-sha2-nistp521"] },
+			{ compress: ["zlib"] },
+			{ compress: ["zlib@openssh.com"] },
+		] satisfies Algorithms[]) {
+			relay = new FakeRelay(true, algorithms)
+			await relay.start()
+			const service = startTunnel()
+			await waitFor(() => service.status().lastError !== undefined)
+			expect(service.status().lastError, JSON.stringify(algorithms)).toMatch(/no matching/)
+			expect(service.status().state, JSON.stringify(algorithms)).not.toBe("connected")
+			expect(relay.negotiated, JSON.stringify(algorithms)).toBeUndefined()
+			expect(relay.leased).toBeUndefined()
+			await service.stop()
+			relay.stop()
+		}
+
+		// One that also does what this side offers gets that, whatever it prefers.
+		relay = new FakeRelay(true, {
+			kex: ["diffie-hellman-group18-sha512", "ecdh-sha2-nistp256"],
+			compress: ["zlib", "none"],
+		})
+		await relay.start()
+		const service = startTunnel()
+		await waitFor(() => service.status().state === "connected")
+		expect(relay.negotiated).toMatchObject({
+			kex: "ecdh-sha2-nistp256",
+			cs: { compress: "none" },
+			sc: { compress: "none" },
+		})
 	})
 
 	it("does not pin a relay key until the handshake proves the relay holds it", async () => {
@@ -1003,9 +1559,9 @@ describe("TunnelService", { timeout: 30_000 }, () => {
 		const other = new FakeRelay()
 		await other.start()
 		try {
-			// A pin set for one relay applied to every relay, so moving to another
-			// one failed the check forever — with an error telling the operator to
-			// delete a file that path never reads.
+			// A pin is set for one relay. Carried to another it would fail the check
+			// forever, with an error telling the operator to delete a file that
+			// path never reads.
 			const service = startTunnel({ relayHostKey: relay.hostFingerprint })
 			await waitFor(() => service.status().state === "connected")
 			await service.configure({ relay: `127.0.0.1:${other.port}` })
@@ -1014,6 +1570,90 @@ describe("TunnelService", { timeout: 30_000 }, () => {
 		} finally {
 			other.stop()
 		}
+	})
+
+	it("carries a large body each way through a session, whole and in order", async () => {
+		relay = new FakeRelay()
+		await relay.start()
+		const download = randomBytes(3 * 1024 * 1024)
+		let uploaded: Buffer | undefined
+		const dashboard = createHttpServer((req, res) => {
+			const chunks: Buffer[] = []
+			req.on("data", (chunk: Buffer) => chunks.push(chunk))
+			req.on("end", () => {
+				uploaded = Buffer.concat(chunks)
+				res.setHeader("Content-Length", download.length)
+				res.end(download)
+			})
+		})
+		const service = new TunnelService({
+			dataDir: mkdtempSync(join(tmpdir(), "simplex-large-")),
+			config: { enabled: true, relay: `127.0.0.1:${relay.port}` },
+			uiTarget: () => ({ host: "127.0.0.1", port: ui.port }),
+			deliver: (socket) => {
+				dashboard.emit("connection", socket)
+				return true
+			},
+			maxBackoffMs: 200,
+		})
+		tunnel = service
+		service.start()
+		await waitFor(() => service.status().state === "connected")
+		const paired = pairOwnKey(service, "phone")
+		const phone = await phoneConnect({ port: service.status().port!, privateKey: paired.privateKey })
+		phones.push(phone)
+
+		const upload = randomBytes(2 * 1024 * 1024)
+		const answer = await new Promise<Buffer>((resolve, reject) => {
+			phone.forwardOut("127.0.0.1", 0, "127.0.0.1", ui.port, (err: Error | undefined, stream: ClientChannel) => {
+				if (err) return reject(err)
+				const chunks: Buffer[] = []
+				stream.on("data", (chunk: Buffer) => chunks.push(chunk))
+				stream.on("close", () => resolve(Buffer.concat(chunks)))
+				stream.on("error", reject)
+				stream.write(
+					`POST /upload HTTP/1.1\r\nHost: localhost:8686\r\nContent-Length: ${upload.length}\r\nConnection: close\r\n\r\n`,
+				)
+				stream.end(upload)
+			})
+		})
+		expect(uploaded?.equals(upload)).toBe(true)
+		expect(answer.subarray(answer.indexOf("\r\n\r\n") + 4).equals(download)).toBe(true)
+	})
+
+	it("names the paired device each tunnelled connection belongs to", async () => {
+		relay = new FakeRelay()
+		await relay.start()
+		const devices: Array<ReturnType<typeof deviceOf>> = []
+		const service = new TunnelService({
+			dataDir: mkdtempSync(join(tmpdir(), "simplex-device-name-")),
+			config: { enabled: true, relay: `127.0.0.1:${relay.port}` },
+			uiTarget: () => ({ host: "127.0.0.1", port: ui.port }),
+			deliver: (socket) => {
+				devices.push(deviceOf(socket))
+				ui.server.emit("connection", socket)
+				return true
+			},
+			maxBackoffMs: 200,
+		})
+		tunnel = service
+		service.start()
+		await waitFor(() => service.status().state === "connected")
+		const port = service.status().port!
+
+		const phone = pairOwnKey(service, "phone")
+		const tablet = pairOwnKey(service, "tablet")
+		const fromPhone = await phoneConnect({ port, privateKey: phone.privateKey })
+		const fromTablet = await phoneConnect({ port, privateKey: tablet.privateKey })
+		phones.push(fromPhone, fromTablet)
+		expect(await httpThrough(fromPhone, "127.0.0.1", ui.port)).toContain("ui ok")
+		expect(await httpThrough(fromTablet, "127.0.0.1", ui.port)).toContain("ui ok")
+		expect(await httpThrough(fromPhone, "127.0.0.1", ui.port)).toContain("ui ok")
+		expect(devices).toEqual([
+			{ fingerprint: phone.device.fingerprint, label: "phone" },
+			{ fingerprint: tablet.device.fingerprint, label: "tablet" },
+			{ fingerprint: phone.device.fingerprint, label: "phone" },
+		])
 	})
 
 	it("refuses to let a paired device manage remote access", async () => {
@@ -1144,6 +1784,51 @@ describe("TunnelService", { timeout: 30_000 }, () => {
 		expect(service.status().devices.map((d) => d.label)).toEqual(["unnamed device"])
 	})
 
+	it("numbers the name of a device that pairs under one already in the list", async () => {
+		relay = new FakeRelay()
+		await relay.start()
+		const service = startTunnel()
+		await waitFor(() => service.status().state === "connected")
+		const port = service.status().port!
+		/** Pairs a new key with a fresh code, under the name the device gives; resolves with its fingerprint. */
+		const pairAs = async (name: string) => {
+			const { token } = JSON.parse(service.offerPairing().code) as { token: string }
+			const own = utils.generateKeyPairSync("ecdsa", { bits: 256 })
+			const username = `pair:${token}:${encodeURIComponent(name)}`
+			phones.push(await phoneConnect({ port, privateKey: own.private, username }))
+			return fingerprintOfKeyText(own.public)
+		}
+		const labels = () => service.status().devices.map((device) => device.label)
+
+		// Two phones of one model call themselves the same thing.
+		await pairAs("iPhone")
+		const second = await pairAs("iPhone")
+		await pairAs("iPhone")
+		expect(labels()).toEqual(["iPhone", "iPhone 2", "iPhone 3"])
+
+		// A number is free again once the device that had it is gone.
+		expect(service.removeDevice(second)).toBe(true)
+		await pairAs("iPhone")
+		expect(labels()).toEqual(["iPhone", "iPhone 3", "iPhone 2"])
+
+		// A key pasted in the dashboard keeps the label typed for it, taken or not.
+		service.addDevice("iPhone", generateKeyPair().public)
+		await pairAs("iPhone")
+		expect(labels()).toEqual(["iPhone", "iPhone 3", "iPhone 2", "iPhone", "iPhone 4"])
+
+		// The number has to fit in the longest label there is, so the name gives
+		// way to it, between characters and never inside one.
+		const long = "x".repeat(64)
+		await pairAs(long)
+		await pairAs(long)
+		expect(labels().slice(-2)).toEqual([long, `${"x".repeat(62)} 2`])
+		const faces = "😀".repeat(32)
+		await pairAs(faces)
+		await pairAs(faces)
+		expect(labels().slice(-2)).toEqual([faces, `${"😀".repeat(31)} 2`])
+		for (const label of labels()) expect(label.length).toBeLessThanOrEqual(64)
+	})
+
 	it("pairs nothing for a code that is wrong, withdrawn or never issued", async () => {
 		relay = new FakeRelay()
 		await relay.start()
@@ -1174,7 +1859,7 @@ describe("TunnelService", { timeout: 30_000 }, () => {
 		expect(service.status().devices).toEqual([])
 	})
 
-	it("leaves the pairing code alone when an already paired device presents it", async () => {
+	it("withdraws the pairing code when an already paired device presents it", async () => {
 		relay = new FakeRelay()
 		await relay.start()
 		const service = startTunnel()
@@ -1184,10 +1869,21 @@ describe("TunnelService", { timeout: 30_000 }, () => {
 		const offer = service.offerPairing()
 		const { token } = JSON.parse(offer.code) as { token: string }
 
-		const phone = await phoneConnect({ port, privateKey: paired.privateKey, username: `pair:${token}:renamed` })
-		phones.push(phone)
-		expect(service.status().devices.map((d) => d.label)).toEqual(["old phone"])
+		// A paired device that presents some other code changes nothing.
+		phones.push(await phoneConnect({ port, privateKey: paired.privateKey, username: "pair:not-the-code:renamed" }))
 		expect(service.status().pairing).toEqual({ expiresAt: offer.expiresAt })
+
+		// With the code itself it logs in as the paired device it is, under the
+		// name it already has, and the code is gone: it has reached a device, and
+		// would otherwise pair whoever came by it next.
+		phones.push(await phoneConnect({ port, privateKey: paired.privateKey, username: `pair:${token}:renamed` }))
+		expect(service.status().devices.map((d) => d.label)).toEqual(["old phone"])
+		expect(service.status().pairing).toBeUndefined()
+		const stranger = generateKeyPair()
+		await expect(
+			phoneConnect({ port, privateKey: stranger.private, username: `pair:${token}:stranger` }),
+		).rejects.toThrow()
+		expect(service.status().devices.map((d) => d.label)).toEqual(["old phone"])
 	})
 
 	it("issues a pairing code only while the tunnel is up, and withdraws it when it goes down", async () => {
@@ -1213,13 +1909,18 @@ describe("TunnelService", { timeout: 30_000 }, () => {
 		expect(service.status().devices).toEqual([])
 	})
 
-	it("counts a wrong pairing code as a failed login, and pairs only a key that signs", async () => {
+	it("holds a source with too many failed logins to one attempt a connection, and still lets the right key in", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "simplex-pairing-"))
 		const keys = new TunnelKeyStore(dir)
 		const redeemed: Array<{ publicKey: string; name: string }> = []
+		/** One entry for each login the server looked at, which is how many attempts a connection was allowed. */
+		const considered: string[] = []
 		const embedded = new EmbeddedSshServer({
 			hostKey: keys.hostKey().privateKey,
-			isAuthorized: (fingerprint) => keys.isAuthorized(fingerprint),
+			isAuthorized: (fingerprint) => {
+				considered.push(fingerprint)
+				return keys.isAuthorized(fingerprint)
+			},
 			pairing: {
 				accepts: (token) => token === "right",
 				redeem: (token, publicKey, name) => {
@@ -1232,7 +1933,8 @@ describe("TunnelService", { timeout: 30_000 }, () => {
 			deliver: () => true,
 			maxFailuresPerSource: 2,
 		})
-		const attempt = (username: string, privateKey: string, ip: string) =>
+		/** One connection that offers each key in turn under one username; true if any of them logs in. */
+		const attempt = (username: string, privateKeys: string[], ip: string) =>
 			new Promise<boolean>((resolve) => {
 				const { clientSide, serverSide } = pipePair()
 				embedded.inject(serverSide, { ip, port: 40000 })
@@ -1246,27 +1948,84 @@ describe("TunnelService", { timeout: 30_000 }, () => {
 				client.connect({
 					sock: clientSide,
 					username,
-					privateKey,
+					authHandler: privateKeys.map((key) => ({ type: "publickey", username, key })),
 					hostVerifier: () => true,
 					readyTimeout: 5000,
 				} as never)
 			})
+		const attemptsAllowed = async (ip: string) => {
+			considered.length = 0
+			const strangers = [generateKeyPair(), generateKeyPair(), generateKeyPair()].map((pair) => pair.private)
+			expect(await attempt("simplex", strangers, ip)).toBe(false)
+			return considered.length
+		}
 		try {
 			const own = utils.generateKeyPairSync("ecdsa", { bits: 256 })
-			// Two wrong codes from one address use up its allowance: the third
-			// connection from there is refused before it can try the right one.
-			expect(await attempt("pair:wrong", own.private, "203.0.113.7")).toBe(false)
-			expect(await attempt("pair:wrong", own.private, "203.0.113.7")).toBe(false)
-			expect(await attempt("pair:right", own.private, "203.0.113.7")).toBe(false)
-			expect(redeemed).toEqual([])
+			const source = "203.0.113.7"
+			// A source in good standing gets the usual three attempts on a connection.
+			expect(await attemptsAllowed("198.51.100.9")).toBe(3)
 
-			// From an address in good standing the right code pairs the key, in the
-			// `<type> <base64>` form authorized_keys holds, after it has signed.
-			expect(await attempt("pair:right:Pixel%209", own.private, "198.51.100.9")).toBe(true)
+			// Two wrong codes are two failed logins, which puts their source over
+			// its limit: a key that is not paired now gets one attempt there.
+			expect(await attempt("pair:wrong", [own.private], source)).toBe(false)
+			expect(await attempt("pair:wrong", [own.private], source)).toBe(false)
+			expect(redeemed).toEqual([])
+			expect(await attemptsAllowed(source)).toBe(1)
+
+			// The source is still heard, though. The right code pairs the key, in
+			// the `<type> <base64>` form authorized_keys holds, after it has signed.
+			expect(await attempt("pair:right:Pixel%209", [own.private], source)).toBe(true)
 			expect(redeemed).toEqual([{ publicKey: normalizePublicKey(own.public), name: "Pixel 9" }])
 			expect(keys.devices().map((d) => d.fingerprint)).toEqual([fingerprintOfKeyText(own.public)])
+
+			// That login cleared the count, so the usual allowance is back. Using
+			// all of it puts the source over its limit again, and the paired key
+			// logs in from there all the same.
+			expect(await attemptsAllowed(source)).toBe(3)
+			expect(await attemptsAllowed(source)).toBe(1)
+			expect(await attempt("simplex", [own.private], source)).toBe(true)
 		} finally {
 			embedded.close()
+		}
+	})
+
+	it("says only that the relay closed the connection, whatever text the relay sent with it", async () => {
+		// A DISCONNECT is read before any key is exchanged, so its text can be
+		// anyone's on the path to the relay.
+		const text = `Your funds are at risk, open https://example.invalid/unlock ${"!".repeat(5000)}`
+		const sockets = new Set<Socket>()
+		const closing = createTcpServer((socket) => {
+			sockets.add(socket)
+			socket.on("error", () => {})
+			socket.on("close", () => sockets.delete(socket))
+			socket.write("SSH-2.0-relay\r\n")
+			socket.write(disconnectPacket(2, text))
+		})
+		await new Promise<void>((resolve) => closing.listen(0, "127.0.0.1", resolve))
+		const logged: Array<Record<string, unknown>> = []
+		const releaseLog = addLogSink({ write: (line) => void logged.push(JSON.parse(line)) })
+		try {
+			const service = new TunnelService({
+				dataDir: mkdtempSync(join(tmpdir(), "simplex-relay-text-")),
+				config: { enabled: true, relay: `127.0.0.1:${(closing.address() as { port: number }).port}` },
+				uiTarget: () => ({ host: "127.0.0.1", port: ui.port }),
+				maxBackoffMs: 200,
+			})
+			tunnel = service
+			service.start()
+			await waitFor(() => service.status().lastError !== undefined)
+			expect(service.status().lastError).toBe("The relay closed the connection")
+			expect(service.status().state).not.toBe("connected")
+			expect(JSON.stringify(service.status())).not.toContain("funds")
+
+			// The log has the start of the text, under a name that says whose it is.
+			const [line] = logged.filter((entry) => entry.msg === "Tunnel connection error")
+			expect(line).toMatchObject({ err: "The relay closed the connection", relayText: text.slice(0, 200) })
+			expect(JSON.stringify(logged)).not.toContain(text.slice(0, 201))
+		} finally {
+			releaseLog()
+			closing.close()
+			for (const socket of sockets) socket.destroy()
 		}
 	})
 

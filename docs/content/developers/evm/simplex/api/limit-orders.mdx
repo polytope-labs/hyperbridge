@@ -79,6 +79,7 @@ curl -s -X POST $SIMPLEX/api/limit-orders \
 | `amountOut` | yes | Whole tokens paid out, as a decimal string. This is the order's size. |
 | `acceptedSources` | yes | Source chains to accept swaps from. Must be non-empty, with no repeats, and every chain must be served by the orderbook with `tokenIn` registered. |
 | `ttlSecs` | no | The order's lifetime in seconds. Defaults to `[orderbook] defaultTtlSecs`, which is one year. Must meet the orderbook's minimum TTL. |
+| `requestId` | no | An ID of your choosing that makes the create safe to [send again](#sending-a-create-again). 8 to 64 characters, each a letter, a digit, `_` or `-`. Anything else answers `400`. |
 
 `tokenIn` and `tokenOut` together pick the book. When `tokenIn` is the book's base, the order is a **Buy** (a `BID`). When `tokenIn` is the quote, it is a **Sell** (an `ASK`). The rate is always stored as quote per base. It is rounded so that it is never better for the swapper than your two amounts imply.
 
@@ -91,11 +92,13 @@ To go from a rate you have in mind to the two amounts:
 
 Round `amountIn` up if it does not divide exactly. Rounding down would quote a slightly better rate than you meant.
 
-Before storing the order, Simplex runs the same checks as the dashboard form. The pair and chains must be ones the orderbook serves, the payout must be above the dust floor, the wallet and vaults on the fill chain must cover it, and the solver account must be delegated on the fill chain. The [guide](/developers/evm/simplex/limit-orders#post-it) explains each check. If one fails, the route answers `400` and nothing is stored. The message names the problem:
+Before storing the order, Simplex runs the same checks as the dashboard form. The pair and chains must be ones the orderbook serves, the payout must be at least the dust floor, the wallet and vaults on the fill chain must cover it, and the solver account must be delegated on the fill chain. The [guide](/developers/evm/simplex/limit-orders#post-it) explains each check. If one fails, the route answers `400` and nothing is stored. The message names the problem:
 
 ```json lineNumbers
 { "error": "The wallet holds 1000 in the wallet and 200 in vaults USDC on EVM-8453, which cannot pay out 1500" }
 ```
+
+The same goes for two amounts whose rate rounds to zero and, except for a [same-asset order](#same-asset-orders), for a fill chain Simplex has no EntryPoint for.
 
 It answers `502` when the orderbook's books and limits cannot be read, also before anything is stored.
 
@@ -137,6 +140,16 @@ A successful response holds the stored order and what the orderbook did with it:
 | `unposted` | A [same-asset order](#same-asset-orders). It is stored and used for matching, but not advertised. |
 
 An order pays out on one chain. To offer the same size on several chains, send one request per `fillChain`, as the dashboard does.
+
+### Sending a create again
+
+Each create stores an order, so a request sent twice makes two. With a `requestId`, a create is safe to send again when no answer came back:
+
+- A repeat with the same `requestId` and order fields, within ten minutes of the first answer, gets that answer and stores nothing. One that arrives while the first is still being handled waits for it.
+- A create that stored nothing is not remembered, so sending it again runs it again.
+- The same `requestId` with other order fields is another order.
+
+Simplex remembers the last 256 of these in memory, so a restart forgets them.
 
 ## GET /api/limit-orders
 

@@ -1,8 +1,9 @@
-import { lstatSync, unlinkSync, type Stats } from "node:fs"
+import { createHash, createHmac, randomBytes } from "node:crypto"
+import { lstatSync, mkdirSync, readFileSync, unlinkSync, type Stats } from "node:fs"
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http"
 import { connect } from "node:net"
 import { tmpdir } from "node:os"
-import { resolve as resolvePath } from "node:path"
+import { join, resolve as resolvePath } from "node:path"
 import type { Duplex } from "node:stream"
 import { formatChainKey, parseChainKey } from "@/config/interpolated-curve"
 import { hyperbridgeBundlerUrl } from "@/config/bundlers"
@@ -32,7 +33,12 @@ import type {
 	StateStore,
 } from "@/data/types"
 import { OrderbookRequestError } from "@/orderbook/client"
-import { LimitOrderValidationError, type CreateLimitOrderRequest } from "@/orderbook/limit-orders"
+import {
+	LimitOrderValidationError,
+	orderStoredBefore,
+	type CreateLimitOrderRequest,
+	type PostedLimitOrder,
+} from "@/orderbook/limit-orders"
 import { isProfitPeriod } from "@/orderbook/profitability"
 import type { LimitOrderController } from "@/simplex"
 import type { BalanceProvider } from "../BalanceProvider"
@@ -47,6 +53,7 @@ import {
 	isContainerized,
 	hostHeaderAllowed,
 	isTunnelled,
+	deviceOf,
 	markProvenance,
 	provenanceOf,
 	type Provenance,
@@ -303,6 +310,41 @@ Run <code>pnpm ui:build</code> (or a full <code>pnpm build</code>) and restart.<
  */
 const SUN_PATH_MAX_BYTES = process.platform === "darwin" ? 103 : 107
 
+/** The file in the data directory that holds the secret a server on a socket proves itself with. */
+const UI_SOCKET_KEY_FILENAME = "ui-socket.key"
+
+/** Signed ahead of the caller's nonce, so a proof is good for nothing but this question. */
+const UI_SOCKET_PROOF_CONTEXT = "simplex-ui-socket-proof:"
+
+/** What a nonce may be: long enough not to repeat, bounded so that signing one costs nothing. */
+const UI_SOCKET_NONCE = /^[A-Za-z0-9_-]{16,128}$/
+
+/** What the `requestId` of a limit-order create may be: a name the client makes up for one submission. */
+const CREATE_REQUEST_ID = /^[A-Za-z0-9_-]{8,64}$/
+
+/** How long a create that named itself is remembered once it has been answered. */
+const CREATE_MEMORY_MS = 10 * 60 * 1000
+
+/** How many such creates are remembered at once. The oldest is dropped first. */
+const CREATE_MEMORY_MAX = 256
+
+/** One limit-order create that named itself with a `requestId`. */
+interface RememberedCreate {
+	/** What the create came to, shared with every repeat. Pending while it is being handled. */
+	outcome: Promise<PostedLimitOrder>
+	/** When it was answered. Unset while it is being handled. */
+	answeredAt?: number
+}
+
+/** `value` as JSON with each object's keys in order, so the same content reads the same however it was written. */
+function canonicalJson(value: unknown): string {
+	return JSON.stringify(value, (_key, inner: unknown) =>
+		inner !== null && typeof inner === "object" && !Array.isArray(inner)
+			? Object.fromEntries(Object.entries(inner).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
+			: inner,
+	)
+}
+
 /**
  * Windows names a pipe `\\.\pipe\name`, which is not a filesystem path.
  *
@@ -373,6 +415,16 @@ export class UiServer {
 	private listenProvenance: Provenance = "tcp"
 	/** Set while a Unix socket is bound, so shutdown can take the path back down with it. */
 	private socketPath?: string
+	/**
+	 * Limit-order creates that carried a `requestId`, by that id and a digest of
+	 * their order fields: the ones being handled and the ones that stored an
+	 * order. In memory only, so a restart forgets them.
+	 */
+	private readonly creates = new Map<string, RememberedCreate>()
+	/** Where a server started on a socket keeps the secret it proves itself with; absent, it writes none. */
+	private readonly dataDir?: string
+	/** This run's secret and the file it was written to, from just before the socket is bound until it is taken down. */
+	private socketKey?: { secret: Buffer; path: string }
 	private deps: Required<SetupDeps>
 	/**
 	 * Chain ids aligned with `config.chains` rows. The TOML records no chain id
@@ -393,11 +445,19 @@ export class UiServer {
 		operator?: OperatorContext
 		/** Binary version, required by setup mode before an operator context exists. */
 		version?: string
+		/**
+		 * The filler's data directory. Given, a server started on a socket writes a
+		 * fresh secret to `ui-socket.key` there and answers `/health?nonce=` with a
+		 * proof of it, which is how an application attaching to the socket tells this
+		 * process from another one answering on the same path.
+		 */
+		dataDir?: string
 		/** Test injection for the operator-mode network probes (chain editor, token verify). */
 		deps?: SetupDeps
 	}) {
 		this.mode = opts.mode
 		this.configEncrypted = opts.configEncrypted === true
+		this.dataDir = opts.dataDir
 		this.operator = opts.operator
 		this.setup = opts.setup
 		this.uiDistDir = opts.uiDistDir
@@ -468,22 +528,34 @@ export class UiServer {
 			throw new Error("This UI server is already listening; build a second UiServer for a second address")
 		}
 		await this.clearStaleSocket(path)
-		await new Promise<void>((resolve, reject) => {
-			this.server.once("error", reject)
-			this.listenPrivate(path, () => {
-				// Assigned here, not before the bind: these describe how requests on this
-				// server are judged, so they must describe a listener that came up. The
-				// callback runs before the loop can deliver a connection, so nothing is
-				// ever served under the previous values.
-				//
-				// A socket file is reachable by strictly fewer callers than loopback is, so
-				// the loopback branch of the host rule is the right default for anything
-				// that consults it — though `handle` skips that check outright here.
-				this.boundLoopback = true
-				this.listenProvenance = "unix"
-				resolve()
+		// After the check above, so a start that finds another instance serving here
+		// leaves that instance's key alone, and before the bind, so the file is in
+		// place by the time anything can connect.
+		const earlierKey = this.writeSocketKey()
+		try {
+			await new Promise<void>((resolve, reject) => {
+				this.server.once("error", reject)
+				this.listenPrivate(path, () => {
+					// Assigned here, not before the bind: these describe how requests on this
+					// server are judged, so they must describe a listener that came up. The
+					// callback runs before the loop can deliver a connection, so nothing is
+					// ever served under the previous values.
+					//
+					// A socket file is reachable by strictly fewer callers than loopback is, so
+					// the loopback branch of the host rule is the right default for anything
+					// that consults it — though `handle` skips that check outright here.
+					this.boundLoopback = true
+					this.listenProvenance = "unix"
+					resolve()
+				})
 			})
-		})
+		} catch (err) {
+			// The address was not this server's to take. A named pipe is only found to
+			// be held here, by the bind, and its holder wrote the key that was in the
+			// file, so the file goes back to what it held.
+			this.removeSocketKey(earlierKey)
+			throw err
+		}
 		this.socketPath = path
 		try {
 			this.assertSocketIsPrivate(path)
@@ -684,9 +756,11 @@ export class UiServer {
 	 * Removes the socket file on the way out, so the next run has nothing to
 	 * recover. `server.close()` unlinks too, but only once it has drained every
 	 * connection; doing it here frees the path the moment we stop serving and
-	 * covers a close that never completes.
+	 * covers a close that never completes. The key written for the socket goes
+	 * with it.
 	 */
 	private unlinkSocket(): void {
+		this.removeSocketKey()
 		const path = this.socketPath
 		if (!path) return
 		this.socketPath = undefined
@@ -698,6 +772,78 @@ export class UiServer {
 				this.logger.debug({ err, path }, "Could not remove the UI socket")
 			}
 		}
+	}
+
+	/**
+	 * Writes this run's secret to `ui-socket.key` in the data directory, and
+	 * returns what the file held before.
+	 *
+	 * A socket path is an address: whatever binds it first answers on it. An
+	 * application that attaches to the path (the desktop app) reads the secret
+	 * from the data directory and asks `/health` for a proof of it, which only the
+	 * process that wrote the file can give. The file is owner-only and renamed
+	 * into place, so a reader never sees part of one, and a start that cannot
+	 * write it fails rather than serve a socket nobody can check.
+	 */
+	private writeSocketKey(): string | undefined {
+		if (!this.dataDir) return undefined
+		const secret = randomBytes(32)
+		const path = join(this.dataDir, UI_SOCKET_KEY_FILENAME)
+		let earlier: string | undefined
+		try {
+			mkdirSync(this.dataDir, { recursive: true })
+			earlier = readFileSync(path, "utf8")
+		} catch {
+			// No earlier file, or none that can be read: there is nothing to put back.
+		}
+		try {
+			writeConfigFileAtomic(path, `${secret.toString("hex")}\n`)
+		} catch (err) {
+			throw new Error(`Could not write the UI socket key to ${path}: ${err instanceof Error ? err.message : err}`)
+		}
+		this.socketKey = { secret, path }
+		return earlier
+	}
+
+	/**
+	 * Takes the key file down with the socket it spoke for, or puts back what it
+	 * held before when the socket never came up. Best effort, and only while the
+	 * file still holds this run's secret: a run started after this one stopped
+	 * listening has written its own there, and that one stays.
+	 */
+	private removeSocketKey(earlier?: string): void {
+		const key = this.socketKey
+		if (!key) return
+		this.socketKey = undefined
+		try {
+			if (readFileSync(key.path, "utf8").trim() !== key.secret.toString("hex")) return
+			if (earlier === undefined) unlinkSync(key.path)
+			else writeConfigFileAtomic(key.path, earlier)
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+				this.logger.debug({ err, path: key.path }, "Could not remove the UI socket key")
+			}
+		}
+	}
+
+	/**
+	 * `{ proof }` for a `GET /health?nonce=` asked on the socket, and nothing for
+	 * any other request, so every other answer is unchanged.
+	 *
+	 * The proof is an HMAC-SHA256 of the caller's nonce under the secret in the
+	 * data directory. It shows the answer comes from the process that wrote that
+	 * file without putting the secret on a socket some other process may be
+	 * answering. Only on the socket: a port and a paired device have no key file
+	 * to check it against.
+	 */
+	private socketProof(req: IncomingMessage, provenance: Provenance | undefined): { proof?: string } {
+		if (provenance !== "unix" || !this.socketKey || req.method !== "GET") return {}
+		const nonce = new URL(req.url ?? "/", "http://localhost").searchParams.get("nonce")
+		if (nonce === null || !UI_SOCKET_NONCE.test(nonce)) return {}
+		const proof = createHmac("sha256", this.socketKey.secret)
+			.update(`${UI_SOCKET_PROOF_CONTEXT}${nonce}`, "utf8")
+			.digest("hex")
+		return { proof }
 	}
 
 	/** Flips a live init-mode server into operator mode; the listener keeps running. */
@@ -754,6 +900,22 @@ export class UiServer {
 
 		const provenance = provenanceOf(req.socket)
 
+		// A paired device acts with the operator's privileges from somewhere else, so
+		// each change it asks for is logged against it: which device, which route and
+		// how it was answered. Never the body or a header, which carry keys and
+		// recipients. Registered ahead of the guards so a refused request is logged
+		// too, and on `close`, which fires once whether the answer went out or the
+		// channel dropped first (there is no status then).
+		if (provenance === "tunnel" && method !== "GET" && method !== "HEAD") {
+			const device = deviceOf(req.socket)
+			res.once("close", () => {
+				this.logger.info(
+					{ device, method, path, status: res.headersSent ? res.statusCode : undefined },
+					"Change requested from a paired device",
+				)
+			})
+		}
+
 		// DNS-rebinding defense: an attacker page resolving its own domain to
 		// this address becomes same-origin and could drive every endpoint,
 		// including /api/send. A rebound origin always carries its DNS name in
@@ -766,6 +928,28 @@ export class UiServer {
 		// URL's authority), which would make an arbitrary base URL a 403.
 		if (provenance !== "unix" && !hostHeaderAllowed(req.headers.host, this.boundLoopback)) {
 			return sendJson(res, 403, { error: "Host header is not allowed" })
+		}
+
+		// Cross-site defense: a page on another site cannot read this API's answers,
+		// since no CORS headers are ever emitted, but a GET it makes the browser send
+		// still runs here, and some start work: a balance refresh, a trigger check.
+		// A browser says where a request comes from in Sec-Fetch-Site, so on the API
+		// anything other than this UI's own pages (`same-origin`) or the address bar
+		// (`none`) is refused. A client that sends no such header (an app, curl, the
+		// desktop shell) is unaffected.
+		//
+		// Only the API: static paths and /health stay open, or a link to the
+		// dashboard from another site would be refused. And not on a Unix socket,
+		// which no browser can open.
+		const fetchSite = req.headers["sec-fetch-site"]
+		if (
+			provenance !== "unix" &&
+			path.startsWith("/api/") &&
+			fetchSite !== undefined &&
+			fetchSite !== "same-origin" &&
+			fetchSite !== "none"
+		) {
+			return sendJson(res, 403, { error: "Cross-site requests are not allowed" })
 		}
 
 		// CSRF hygiene: a cross-origin page can't set this header without a
@@ -793,6 +977,7 @@ export class UiServer {
 				...(this.configEncrypted ? { configEncrypted: true } : {}),
 				// The web UI reads this before it sends any error report.
 				...(errorReportingDisabled(process.env[ERROR_REPORTING_ENV]) ? { errorReporting: false } : {}),
+				...this.socketProof(req, provenance),
 			})
 		}
 
@@ -1261,7 +1446,7 @@ export class UiServer {
 			}
 			if (!this.operator) return sendJson(res, 409, { error: "Filler is not running" })
 			this.beginStopping()
-			this.logger.warn("Graceful stop requested from the UI")
+			this.logger.warn({ device: deviceOf(req.socket) }, "Graceful stop requested from the UI")
 			sendJson(res, 202, { stopping: true })
 			// Let the response flush before draining the filler and exiting.
 			setTimeout(() => void this.operator!.stop(), 100)
@@ -1335,7 +1520,64 @@ export class UiServer {
 		} catch {
 			return sendJson(res, 400, { error: "Invalid JSON body" })
 		}
-		return this.handleLimitOrders(res, () => this.operator!.limitOrders.create(body))
+		const requestId = (body as { requestId?: unknown } | null)?.requestId
+		if (requestId === undefined) {
+			return this.handleLimitOrders(res, () => this.operator!.limitOrders.create(body))
+		}
+		if (typeof requestId !== "string" || !CREATE_REQUEST_ID.test(requestId)) {
+			return sendJson(res, 400, {
+				error: "requestId must be 8 to 64 characters, each a letter, a digit, '_' or '-'",
+			})
+		}
+		// The id names the request and is no part of the order.
+		const { requestId: _named, ...order } = body as CreateLimitOrderRequest & { requestId: string }
+		return this.handleLimitOrders(res, () => this.createOnce(requestId, order))
+	}
+
+	/**
+	 * Runs one create under its `requestId`, or answers with what the earlier
+	 * create under that id came to.
+	 *
+	 * A create is not safe to send twice: each one stores an order, and both rest
+	 * on the same balance. A client that cannot tell whether its request arrived
+	 * names it and sends it again, and the repeat gets the first one's answer and
+	 * stores nothing. A repeat that arrives while the first is being handled waits
+	 * for it.
+	 *
+	 * A create is remembered when it stored an order, whatever became of the
+	 * posting, and for ten minutes from its answer. One that stored nothing is
+	 * forgotten, so a request that was refused can be corrected and sent again
+	 * under the same id. The id with other order fields is another order: it runs,
+	 * and is remembered beside the first.
+	 */
+	private createOnce(requestId: string, order: CreateLimitOrderRequest): Promise<PostedLimitOrder> {
+		// A digest of the fields, so that what is kept does not grow with the body.
+		const key = `${requestId}:${createHash("sha256").update(canonicalJson(order)).digest("hex")}`
+		const earlier = this.creates.get(key)
+		if (earlier && (earlier.answeredAt === undefined || Date.now() - earlier.answeredAt < CREATE_MEMORY_MS)) {
+			this.logger.info({ requestId }, "Limit order create sent again; answering with the first one's result")
+			return earlier.outcome
+		}
+
+		const outcome = this.operator!.limitOrders.create(order)
+		const remembered: RememberedCreate = { outcome }
+		// Deleted first so that the key moves to the newest end: entries are dropped from the oldest.
+		this.creates.delete(key)
+		this.creates.set(key, remembered)
+		if (this.creates.size > CREATE_MEMORY_MAX) {
+			const oldest = this.creates.keys().next().value
+			if (oldest !== undefined) this.creates.delete(oldest)
+		}
+		const answered = (stored: boolean) => {
+			remembered.answeredAt = Date.now()
+			if (!stored && this.creates.get(key) === remembered) this.creates.delete(key)
+		}
+		outcome.then(
+			() => answered(true),
+			// A create that failed has still stored its order when the failure came after the row was written.
+			(err) => answered(orderStoredBefore(err) !== undefined),
+		)
+		return outcome
 	}
 
 	/**
@@ -1422,7 +1664,7 @@ export class UiServer {
 		} catch (err) {
 			return sendJson(res, 409, { error: err instanceof Error ? err.message : String(err) })
 		}
-		this.logger.info({ chainId }, "Fills enabled by operator")
+		this.logger.info({ chainId, device: deviceOf(req.socket) }, "Fills enabled by operator")
 		return sendJson(res, 200, op.balances.refresh ? await op.balances.refresh() : op.balances.getSnapshot())
 	}
 
@@ -1519,7 +1761,7 @@ export class UiServer {
 		}
 		this.configuredChainIds = chainIds
 		const persisted = this.persistConfig()
-		this.logger.warn({ chains: chainIds, removed }, "Chain set updated by operator")
+		this.logger.warn({ chains: chainIds, removed, device: deviceOf(req.socket) }, "Chain set updated by operator")
 		return sendJson(res, 200, { applied: false, restartNeeded: true, persisted, chains: chainIds, removed })
 	}
 
@@ -1617,7 +1859,7 @@ export class UiServer {
 		this.operator!.setLogLevel(level as LogLevel)
 		this.operator!.config.simplex.logging = level
 		const persisted = this.persistConfig()
-		this.logger.warn({ level }, "Log level changed from the UI")
+		this.logger.warn({ level, device: deviceOf(req.socket) }, "Log level changed from the UI")
 		return sendJson(res, 200, { level, persisted })
 	}
 
@@ -1796,13 +2038,19 @@ export class UiServer {
 				const params = parse(body)
 				if (typeof params === "string") return sendJson(res, 400, { error: params })
 				const state = await topUp.start(params)
-				this.logger.warn({ ...params, id: state.id }, "BRIDGE top-up started from the UI")
+				this.logger.warn(
+					{ ...params, id: state.id, device: deviceOf(req.socket) },
+					"BRIDGE top-up started from the UI",
+				)
 				return sendJson(res, 200, state)
 			}
 			if (path === "/api/bridge-top-up/reclaim") {
 				if (method !== "POST") return sendJson(res, 405, { error: "Method not allowed" })
 				const state = await topUp.reclaim()
-				this.logger.warn({ id: state.id }, "BRIDGE top-up reclaim started from the UI")
+				this.logger.warn(
+					{ id: state.id, device: deviceOf(req.socket) },
+					"BRIDGE top-up reclaim started from the UI",
+				)
 				return sendJson(res, 200, state)
 			}
 			return sendJson(res, 404, { error: "Not found" })
@@ -1831,6 +2079,8 @@ export class UiServer {
 		}
 		// Narrowed here, once, because the closure below loses the narrowing of `body`.
 		const { chain, token, amount, to } = { chain: body.chain, token: body.token, amount: body.amount, to: body.to }
+		// Written last on each line below, so a `device` in the body cannot stand in for it.
+		const device = deviceOf(req.socket)
 		const recordSend = async (txHash: string, sponsored: boolean) => {
 			const symbol =
 				(this.sendTokenOptions(op)[chain] ?? []).find(
@@ -1857,7 +2107,7 @@ export class UiServer {
 				amount: body.amount,
 				to: body.to as `0x${string}`,
 			})
-			this.logger.warn({ ...body, ...result }, "Operator send submitted from the UI")
+			this.logger.warn({ ...body, ...result, device }, "Operator send submitted from the UI")
 			await recordSend(result.txHash, result.sponsored)
 			return sendJson(res, 200, result)
 		} catch (err) {
@@ -1865,7 +2115,10 @@ export class UiServer {
 				// Nothing new was sent: the bundler holds an earlier op from this wallet on the
 				// nonce and refused this one. That op may still land, so this is pending rather
 				// than a failure, and the message tells the operator to wait instead of retrying.
-				this.logger.warn({ ...body }, "Operator send refused: an earlier sponsored op is still pending")
+				this.logger.warn(
+					{ ...body, device },
+					"Operator send refused: an earlier sponsored op is still pending",
+				)
 				return sendJson(res, 202, {
 					pending: true,
 					sponsored: true,
@@ -1879,7 +2132,7 @@ export class UiServer {
 				const submission = err.submission
 				const sponsored = submission.kind === "userOp"
 				const hash = sponsored ? submission.userOpHash : submission.txHash
-				this.logger.warn({ ...body, sponsored, hash }, "Operator send submitted but not confirmed")
+				this.logger.warn({ ...body, sponsored, hash, device }, "Operator send submitted but not confirmed")
 				// A native tx has a hash from the moment the node accepted it, so it is recorded
 				// like a confirmed send. A sponsored UserOp has none until it lands (WalletTx.txHash
 				// is required), so it gets no row.
@@ -1937,6 +2190,10 @@ export class UiServer {
 				...(body.sweepIntervalMs ? { sweepIntervalMs: body.sweepIntervalMs } : {}),
 			}
 			const persisted = this.persistConfig()
+			this.logger.warn(
+				{ vaultCount: body.vaults.length, device: deviceOf(req.socket) },
+				"Vault treasury saved from the UI for the next start",
+			)
 			return sendJson(res, 200, { applied: false, restartNeeded: true, persisted })
 		}
 
@@ -1952,7 +2209,10 @@ export class UiServer {
 				? { vaults: body.vaults, ...(body.sweepIntervalMs ? { sweepIntervalMs: body.sweepIntervalMs } : {}) }
 				: undefined
 		const persisted = this.persistConfig()
-		this.logger.warn({ vaultCount: body.vaults.length }, "Vault treasury updated from the UI")
+		this.logger.warn(
+			{ vaultCount: body.vaults.length, device: deviceOf(req.socket) },
+			"Vault treasury updated from the UI",
+		)
 		return sendJson(res, 200, { applied: true, restartNeeded: false, persisted })
 	}
 
@@ -1991,7 +2251,10 @@ export class UiServer {
 		const persisted = this.persistConfig()
 		// The trigger loop only runs when rebalancing was configured at boot.
 		const applied = Boolean(op.rebalancing)
-		this.logger.warn({ trigger, chains: entries.length }, "Rebalancing settings updated from the UI")
+		this.logger.warn(
+			{ trigger, chains: entries.length, device: deviceOf(req.socket) },
+			"Rebalancing settings updated from the UI",
+		)
 		return sendJson(res, 200, { applied, restartNeeded: !applied, persisted })
 	}
 }

@@ -283,11 +283,31 @@ export function RemoteAccess() {
 }
 
 /**
+ * The withdrawal `api.del` makes, marked to outlive the page that sends it: a
+ * hidden page can be discarded, and one being closed is gone before an ordinary
+ * request has left it. `api` has no way to mark a request so. The headers are
+ * the ones it sends, and the solver refuses a change that comes without
+ * `X-Simplex-UI`.
+ */
+function withdrawAsPageGoes(): Promise<Response> {
+	return fetch("/api/tunnel/pairing", {
+		method: "DELETE",
+		keepalive: true,
+		headers: { "Content-Type": "application/json", "X-Simplex-UI": "1" },
+	})
+}
+
+/**
  * The pairing code as a QR, on screen for as long as this tab is. The app makes
  * its own key, says what it is called and pairs by presenting the code, so
  * there is nothing to fill in, and a device that pairs joins the list above.
  * A code is asked for once, when the tab opens: one that was used or has
  * lapsed is replaced only on request, and leaving the tab withdraws it.
+ *
+ * The first device to present the code is paired, so it is out only while the
+ * operator can see it. Hiding the page or leaving it withdraws the code as
+ * leaving the tab does, and a code taken off the screen that way is replaced by
+ * a new one when the page is seen again.
  */
 function PairingCode(props: { status: TunnelStatusDto; reload: () => Promise<void>; act: Act; pending: boolean }) {
 	const { status, reload, act } = props
@@ -295,38 +315,108 @@ function PairingCode(props: { status: TunnelStatusDto; reload: () => Promise<voi
 	const [asked, setAsked] = useState(false)
 	const [qr, setQr] = useState<string>()
 	const [now, setNow] = useState(() => Date.now())
-	// Whether this tab has a code out to withdraw when it goes.
+	// Whether the operator can see the page. A code is asked for only while they can.
+	const [inFront, setInFront] = useState(() => document.visibilityState !== "hidden")
+	// Whether this tab has a code out to withdraw when it goes, or a request for one on its way.
 	const issued = useRef(false)
+	const asking = useRef(false)
+	// Whether the tab is open on a page the operator can see, for a request that is answered later.
+	const present = useRef(false)
+	// The withdrawals sent from here, and the answer to the last of them. The solver may take a
+	// withdrawal and a request for a code in either order, so a code is asked for only once the
+	// last withdrawal has been answered, and one that comes back after a later withdrawal went
+	// out is withdrawn again and not shown.
+	const withdrawals = useRef(0)
+	const withdrawn = useRef<Promise<unknown>>(Promise.resolve())
 	// A code names the port the relay leased, so there is none to show before then.
 	const connected = status.state === "connected"
+	// Gone from the status: used, lapsed, replaced by a newer code, or withdrawn
+	// because the tunnel dropped.
+	const shown = code && status.pairing?.expiresAt === code.expiresAt && now < code.expiresAt ? code : undefined
 
+	// `leaving` is for a page that is hidden or going, where the request has to outlive it.
+	const withdraw = useCallback((leaving: boolean) => {
+		if (!issued.current && !asking.current) return
+		issued.current = false
+		withdrawals.current += 1
+		const sent: Promise<unknown> = leaving ? withdrawAsPageGoes() : api.del("/api/tunnel/pairing")
+		withdrawn.current = sent.catch(() => undefined)
+	}, [])
 	const show = useCallback(
 		() =>
 			act(
 				async () => {
-					const next = await api.post<TunnelPairingCodeDto>("/api/tunnel/pairing")
-					issued.current = true
-					// The status has to say the code is out before it is read against
-					// it, or the stale one would be taken to mean the code had lapsed.
-					await reload()
-					setCode(next)
+					asking.current = true
+					try {
+						// Asked again each time a withdrawal goes out before the code is shown,
+						// for as long as the tab is back in front of the operator.
+						do {
+							const turn = withdrawals.current
+							const stands = () => turn === withdrawals.current
+							await withdrawn.current
+							if (!stands()) continue
+							const next = await api.post<TunnelPairingCodeDto>("/api/tunnel/pairing")
+							issued.current = true
+							// The status has to say the code is out before it is read against
+							// it, or the stale one would be taken to mean the code had lapsed.
+							if (stands()) await reload()
+							if (stands()) {
+								setCode(next)
+								return
+							}
+							// A withdrawal that went out before the code came back may have missed it.
+							if (issued.current) withdraw(document.visibilityState === "hidden")
+						} while (present.current)
+					} finally {
+						asking.current = false
+					}
 				},
 				undefined,
 				"pair",
 			),
-		[act, reload],
+		[act, reload, withdraw],
 	)
 	useEffect(() => {
-		if (!connected || asked) return
+		if (!connected || asked || !inFront) return
 		setAsked(true)
 		void show()
-	}, [connected, asked, show])
-	useEffect(
-		() => () => {
-			if (issued.current) void api.del("/api/tunnel/pairing").catch(() => undefined)
-		},
-		[],
-	)
+	}, [connected, asked, inFront, show])
+	useEffect(() => {
+		present.current = document.visibilityState !== "hidden"
+		return () => {
+			present.current = false
+			withdraw(false)
+		}
+	}, [withdraw])
+	useEffect(() => {
+		const leave = () => {
+			// A page that closes says so twice, as `pagehide` and as hidden: it is left once.
+			if (!present.current) return
+			present.current = false
+			withdraw(true)
+			// A code that was on show, or on its way, comes back with the page. One that was
+			// used or had lapsed still waits to be asked for.
+			if (shown || asking.current) setAsked(false)
+			setCode(undefined)
+			setQr(undefined)
+			setInFront(false)
+		}
+		const sync = () => {
+			if (document.visibilityState === "hidden") return leave()
+			present.current = true
+			setInFront(true)
+		}
+		document.addEventListener("visibilitychange", sync)
+		// A page being closed or reloaded is not always hidden first, and one kept to be
+		// gone back to is shown again without being loaded.
+		window.addEventListener("pagehide", leave)
+		window.addEventListener("pageshow", sync)
+		return () => {
+			document.removeEventListener("visibilitychange", sync)
+			window.removeEventListener("pagehide", leave)
+			window.removeEventListener("pageshow", sync)
+		}
+	}, [shown, withdraw])
 	useEffect(() => {
 		if (!code) return
 		let cancelled = false
@@ -353,9 +443,7 @@ function PairingCode(props: { status: TunnelStatusDto; reload: () => Promise<voi
 			</PairPanel>
 		)
 	}
-	// Gone from the status: used, lapsed, replaced by a newer code, or withdrawn
-	// because the tunnel dropped.
-	if (!code || status.pairing?.expiresAt !== code.expiresAt || now >= code.expiresAt) {
+	if (!shown) {
 		return props.pending ? (
 			<PairPanel title="Scan to pair">
 				<p className="hint">Getting a code…</p>
@@ -371,7 +459,7 @@ function PairingCode(props: { status: TunnelStatusDto; reload: () => Promise<voi
 			</PairPanel>
 		)
 	}
-	const left = Math.ceil((code.expiresAt - now) / 1000)
+	const left = Math.ceil((shown.expiresAt - now) / 1000)
 	return (
 		<PairPanel title="Scan to pair" qr={qr}>
 			<p className="hint">
@@ -381,7 +469,10 @@ function PairingCode(props: { status: TunnelStatusDto; reload: () => Promise<voi
 				<span className="tunnel-pair-expiry">
 					Expires in {Math.floor(left / 60)}:{String(left % 60).padStart(2, "0")}
 				</span>
-				<CopyButton value={code.code}>Copy code</CopyButton>
+				{/* Pairs a simulator, which has no camera to scan with. A released dashboard
+				    shows the code only as the QR: it opens the whole dashboard to whoever
+				    presents it first, so it is not put on the clipboard. */}
+				{import.meta.env.DEV ? <CopyButton value={shown.code}>Copy code</CopyButton> : null}
 			</div>
 		</PairPanel>
 	)
@@ -402,7 +493,7 @@ function PairPanel(props: { title: string; qr?: string; children: ReactNode }) {
 	)
 }
 
-/** A button that copies `value` and says so for a moment. */
+/** A button that copies `value` and says so for a moment. Drawn in development builds only. */
 function CopyButton(props: { value: string; children: string }) {
 	const [copied, setCopied] = useState(false)
 	const copy = () => {

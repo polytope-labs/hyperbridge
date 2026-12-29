@@ -117,7 +117,7 @@ Click **Post limit order**. Simplex checks the order before storing it:
 - **The chain can pay it out.** The wallet balance plus the treasury vault positions for that token on the fill chain must cover the amount. The check uses the whole balance, not whatever is left after your other orders. One balance backs every order that rests on it, and the orderbook advertises each order at the lower of its size and your balance. Whichever order fills first reduces what the others can offer.
 - **It is above the dust floor.** The orderbook has a minimum size for each token. An amount below it is refused, with the minimum named in the error.
 - **The pair, tokens and chains are ones the orderbook serves.** The orderbook must list the token being taken in on every accepted source chain.
-- **The solver account is delegated on the fill chain.** If it is not, Simplex sets up the delegation first and refuses the order only if that fails.
+- **The solver account is delegated on the fill chain.** If it is not, Simplex sets up the delegation first and refuses the order only if that fails. On a watch-only chain it does not delegate, and refuses the order instead.
 
 If any check fails, the form shows why and nothing is posted. If you are posting to several chains and one fails partway through, the form tells you which chains succeeded and deselects them, so that retrying does not post them again.
 

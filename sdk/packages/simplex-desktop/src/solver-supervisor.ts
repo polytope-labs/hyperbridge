@@ -1,5 +1,5 @@
 import type { SolverWork } from "@hyperbridge/simplex"
-import { probeHealth } from "./daemon"
+import { probeHealth, type SolverEndpoint } from "./daemon"
 import { socketRequest } from "./socket-request"
 
 export type SolverStatus =
@@ -9,19 +9,25 @@ export type SolverStatus =
 	| { state: "paused"; pid?: number; version?: string; work?: SolverWork }
 	| { state: "stopping"; pid?: number }
 	| { state: "stopped"; detail?: string }
-	| { state: "unreachable"; detail: string }
+	/** `unproven`: the endpoint answered, and did not prove it is this profile's solver. */
+	| { state: "unreachable"; detail: string; unproven?: true }
 
 export type SolverAction = "pause" | "resume" | "stop"
 
-/** The state the native shell displays, read only through the private socket. */
-export async function probeSolverStatus(socketPath: string): Promise<SolverStatus> {
-	const health = await probeHealth(socketPath)
+/**
+ * The state the native shell displays, read only through the private socket.
+ *
+ * It starts from the health probe, so an endpoint that does not prove it is this profile's solver
+ * reads as unreachable and never as running.
+ */
+export async function probeSolverStatus(endpoint: SolverEndpoint): Promise<SolverStatus> {
+	const { socketPath } = endpoint
+	const health = await probeHealth(endpoint)
 	if (health.state === "starting") return { state: "starting", pid: health.pid }
 	if (health.state === "stopping") return { state: "stopping", pid: health.pid }
 	if (health.state === "spawnable") return { state: "stopped", detail: health.reason }
-	if (health.state === "occupied" || health.state === "unavailable") {
-		return { state: "unreachable", detail: health.detail }
-	}
+	if (health.state === "occupied") return { state: "unreachable", detail: health.detail, unproven: true }
+	if (health.state === "unavailable") return { state: "unreachable", detail: health.detail }
 	try {
 		const response = await socketRequest(socketPath, "/api/status", "GET")
 		if (response.status !== 200) {
@@ -136,11 +142,12 @@ const SETTLE_TIMEOUT_MS = 20_000
  * `paused` says whether this call paused a running solver.
  */
 export async function settleBidsHoldingDeposits(
-	socketPath: string,
+	endpoint: SolverEndpoint,
 	options: { timeoutMs?: number; delay?: (milliseconds: number) => Promise<void> } = {},
 ): Promise<{ count: number | undefined; paused: boolean }> {
+	const { socketPath } = endpoint
 	const delay = options.delay ?? ((milliseconds: number) => new Promise((resolve) => setTimeout(resolve, milliseconds)))
-	const before = await probeSolverStatus(socketPath)
+	const before = await probeSolverStatus(endpoint)
 	// A solver in setup, or one that is not up, places no bids.
 	if (before.state !== "running" && before.state !== "paused") {
 		return { count: await bidsHoldingDeposits(socketPath), paused: false }
@@ -153,7 +160,7 @@ export async function settleBidsHoldingDeposits(
 		}
 		const deadline = Date.now() + (options.timeoutMs ?? SETTLE_TIMEOUT_MS)
 		for (;;) {
-			const status = await probeSolverStatus(socketPath)
+			const status = await probeSolverStatus(endpoint)
 			if (status.state === "paused" && solverIsIdle(status)) break
 			// Resumed or gone, or still working at the deadline: there is no settled count to give.
 			if (status.state !== "paused" || Date.now() >= deadline) return { count: undefined, paused }
@@ -208,12 +215,13 @@ export class SolverSupervisor {
 	private polling?: Promise<SolverStatus>
 	private current: SolverStatus = { state: "starting" }
 	private consecutiveFailures = 0
+	private unproven = false
 
 	constructor(
 		private readonly options: {
-			socketPath: string
+			endpoint: SolverEndpoint
 			onChange: (next: SolverStatus, previous: SolverStatus) => void
-			probe?: (socketPath: string) => Promise<SolverStatus>
+			probe?: (endpoint: SolverEndpoint) => Promise<SolverStatus>
 			intervalMs?: number
 			failureThreshold?: number
 		},
@@ -221,6 +229,15 @@ export class SolverSupervisor {
 
 	get status(): SolverStatus {
 		return this.current
+	}
+
+	/**
+	 * Whether the latest probe found an endpoint that answered without proving it is this profile's
+	 * solver. It follows every probe, so it is already true on the failed probe that `status` rides
+	 * out for a live solver.
+	 */
+	get endpointUnproven(): boolean {
+		return this.unproven
 	}
 
 	setStatus(next: SolverStatus): void {
@@ -232,7 +249,7 @@ export class SolverSupervisor {
 
 	async pollNow(): Promise<SolverStatus> {
 		if (this.polling) return this.polling
-		this.polling = (this.options.probe ?? probeSolverStatus)(this.options.socketPath)
+		this.polling = (this.options.probe ?? probeSolverStatus)(this.options.endpoint)
 		try {
 			const next = await this.polling
 			return this.applyProbe(next)
@@ -242,6 +259,7 @@ export class SolverSupervisor {
 	}
 
 	private applyProbe(next: SolverStatus): SolverStatus {
+		this.unproven = next.state === "unreachable" && next.unproven === true
 		const wasLive = this.current.state === "running" || this.current.state === "paused"
 		const failed = next.state === "stopped" || next.state === "unreachable"
 		if (wasLive && failed) {

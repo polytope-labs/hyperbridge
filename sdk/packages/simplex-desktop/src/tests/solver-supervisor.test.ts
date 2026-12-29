@@ -4,7 +4,9 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createServer as createNetServer } from "node:net"
 import { afterEach, describe, expect, it, vi } from "vitest"
+import type { SolverEndpoint } from "../daemon"
 import { socketPathFor } from "../desktop-paths"
+import { routeOf, socketProver } from "./helpers/socket-proof"
 import {
 	depositsNeedConfirming,
 	holdsMachineAwake,
@@ -25,7 +27,12 @@ afterEach(async () => {
 	for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
 })
 
+/** For a supervisor whose probe is injected and never reads the endpoint. */
+const unused: SolverEndpoint = { socketPath: "ignored", dataDir: "ignored" }
+
+/** A solver that proves each health answer with the secret in its data directory. */
 async function fixture(): Promise<{
+	endpoint: SolverEndpoint
 	socketPath: string
 	setPaused: (paused: boolean) => void
 	setHealthStatus: (status: "ok" | "stopping") => void
@@ -37,15 +44,18 @@ async function fixture(): Promise<{
 }> {
 	const directory = mkdtempSync(join(tmpdir(), "simplex-supervisor-"))
 	const socketPath = socketPathFor(directory)
+	const prove = socketProver(directory)
 	let paused = false
 	let healthStatus: "ok" | "stopping" = "ok"
 	let activeFills = 0
 	let deposits = 0
 	const actions: string[] = []
 	const server = createServer((request, response) => {
-		if (request.url === "/health") {
+		if (routeOf(request.url) === "/health") {
 			response.writeHead(200, { "content-type": "application/json" })
-			response.end(JSON.stringify({ status: healthStatus, mode: "operator", pid: process.pid }))
+			response.end(
+				JSON.stringify({ status: healthStatus, mode: "operator", pid: process.pid, ...prove(request.url) }),
+			)
 			return
 		}
 		if (request.url === "/api/status") {
@@ -90,6 +100,7 @@ async function fixture(): Promise<{
 		rmSync(directory, { recursive: true, force: true })
 	})
 	return {
+		endpoint: { socketPath, dataDir: directory },
 		socketPath,
 		setPaused: (value) => (paused = value),
 		setHealthStatus: (value) => (healthStatus = value),
@@ -116,17 +127,18 @@ describe("solver supervision", () => {
 		async (brokenPath) => {
 			const directory = mkdtempSync(join(tmpdir(), "simplex-interrupted-"))
 			const socketPath = socketPathFor(directory)
+			const prove = socketProver(directory)
 			let interrupt = true
 			const server = createServer((request, response) => {
-				if (interrupt && request.url === brokenPath) {
+				if (interrupt && routeOf(request.url) === brokenPath) {
 					response.writeHead(200, { "Content-Length": "1000" })
 					response.write("{", () => response.destroy())
 					return
 				}
 				response.end(
 					JSON.stringify(
-						request.url === "/health"
-							? { status: "ok", mode: "operator", pid: process.pid }
+						routeOf(request.url) === "/health"
+							? { status: "ok", mode: "operator", pid: process.pid, ...prove(request.url) }
 							: { paused: false, version: "0.17.4" },
 					),
 				)
@@ -137,9 +149,15 @@ describe("solver supervision", () => {
 				await close(server)
 				rmSync(directory, { recursive: true, force: true })
 			})
-			const supervisor = new SolverSupervisor({ socketPath, onChange() {}, failureThreshold: 1 })
+			const supervisor = new SolverSupervisor({
+				endpoint: { socketPath, dataDir: directory },
+				onChange() {},
+				failureThreshold: 1,
+			})
 			supervisor.setStatus({ state: "running" })
 			await expect(supervisor.pollNow()).resolves.toMatchObject({ state: "unreachable" })
+			// An answer that never arrived says nothing about who is answering.
+			expect(supervisor.endpointUnproven).toBe(false)
 			interrupt = false
 			await expect(supervisor.pollNow()).resolves.toMatchObject({ state: "running", version: "0.17.4" })
 		},
@@ -148,7 +166,7 @@ describe("solver supervision", () => {
 
 	it("reads running and paused states through the private socket", async () => {
 		const server = await fixture()
-		expect(await probeSolverStatus(server.socketPath)).toEqual({
+		expect(await probeSolverStatus(server.endpoint)).toEqual({
 			state: "running",
 			pid: process.pid,
 			version: "0.16.2",
@@ -162,35 +180,86 @@ describe("solver supervision", () => {
 			},
 		})
 		server.setPaused(true)
-		expect(await probeSolverStatus(server.socketPath)).toMatchObject({ state: "paused", pid: process.pid })
+		expect(await probeSolverStatus(server.endpoint)).toMatchObject({ state: "paused", pid: process.pid })
 	})
 
-	it("reads setup version from a previous daemon that does not report a PID", async () => {
-		const directory = mkdtempSync(join(tmpdir(), "simplex-supervisor-legacy-"))
-		const socketPath = socketPathFor(directory)
-		const server = createServer((request, response) => {
-			response.writeHead(200, { "content-type": "application/json" })
-			response.end(
-				JSON.stringify(
-					request.url === "/health"
-						? { status: "ok", mode: "init" }
-						: { mode: "init", version: "0.16.1", starting: false },
-				),
-			)
-		})
-		await listen(server, socketPath)
-		cleanups.push(async () => {
-			await close(server)
-			rmSync(directory, { recursive: true, force: true })
-		})
+	it("reads a solver that stops proving itself as unreachable, and leaves running on the second such poll", async () => {
+		const server = await fixture()
+		const onChange = vi.fn()
+		const supervisor = new SolverSupervisor({ endpoint: server.endpoint, onChange, failureThreshold: 2 })
+		await expect(supervisor.pollNow()).resolves.toMatchObject({ state: "running" })
+		expect(supervisor.endpointUnproven).toBe(false)
 
-		expect(await probeSolverStatus(socketPath)).toEqual({ state: "setup", version: "0.16.1" })
+		// The data directory now holds another secret than the one the listener answers with.
+		socketProver(server.endpoint.dataDir)
+		const unproven = {
+			state: "unreachable",
+			detail: expect.stringContaining("did not prove it is the solver of this profile"),
+			unproven: true,
+		}
+		expect(await probeSolverStatus(server.endpoint)).toEqual(unproven)
+		await expect(supervisor.pollNow()).resolves.toMatchObject({ state: "running" })
+		// The status rides out one failed poll; the verdict on the endpoint does not wait for the next.
+		expect(supervisor.endpointUnproven).toBe(true)
+		await expect(supervisor.pollNow()).resolves.toEqual(unproven)
+		expect(onChange).toHaveBeenLastCalledWith(unproven, expect.objectContaining({ state: "running" }))
 	})
+
+	it("holds an endpoint unproven only while the latest probe says so", async () => {
+		const answers: SolverStatus[] = [
+			{ state: "unreachable", detail: "not the solver", unproven: true },
+			{ state: "unreachable", detail: "no answer" },
+			{ state: "unreachable", detail: "not the solver", unproven: true },
+			{ state: "stopped", detail: "absent" },
+			{ state: "unreachable", detail: "not the solver", unproven: true },
+			{ state: "running" },
+		]
+		const supervisor = new SolverSupervisor({
+			endpoint: unused,
+			onChange() {},
+			probe: async () => answers.shift()!,
+		})
+		const seen: boolean[] = []
+		while (answers.length > 0) {
+			await supervisor.pollNow()
+			seen.push(supervisor.endpointUnproven)
+		}
+		expect(seen).toEqual([true, false, true, false, true, false])
+	})
+
+	// A solver that sends no proof is taken on the socket file it created, which a pipe does not have.
+	it.skipIf(process.platform === "win32")(
+		"reads setup version from a previous daemon that does not report a PID",
+		async () => {
+			const directory = mkdtempSync(join(tmpdir(), "simplex-supervisor-legacy-"))
+			const socketPath = socketPathFor(directory)
+			const server = createServer((request, response) => {
+				response.writeHead(200, { "content-type": "application/json" })
+				response.end(
+					JSON.stringify(
+						routeOf(request.url) === "/health"
+							? { status: "ok", mode: "init" }
+							: { mode: "init", version: "0.16.1", starting: false },
+					),
+				)
+			})
+			await listen(server, socketPath)
+			cleanups.push(async () => {
+				await close(server)
+				rmSync(directory, { recursive: true, force: true })
+			})
+
+			expect(await probeSolverStatus({ socketPath, dataDir: directory })).toEqual({
+				state: "setup",
+				version: "0.16.1",
+			})
+		},
+	)
 
 	it("reports stopping before the socket disappears", async () => {
 		const server = await fixture()
 		server.setHealthStatus("stopping")
-		expect(await probeSolverStatus(server.socketPath)).toEqual({ state: "stopping", pid: process.pid })
+		expect(await probeSolverStatus(server.endpoint)).toEqual({ state: "stopping", pid: process.pid })
 	})
 
 	it("sends guarded pause, resume, and stop actions", async () => {
@@ -212,7 +281,7 @@ describe("solver supervision", () => {
 			server.setDeposits(2)
 			server.setActiveFills(0)
 		}
-		await expect(settleBidsHoldingDeposits(server.socketPath, { delay })).resolves.toEqual({
+		await expect(settleBidsHoldingDeposits(server.endpoint, { delay })).resolves.toEqual({
 			count: 2,
 			paused: true,
 		})
@@ -225,7 +294,7 @@ describe("solver supervision", () => {
 		server.setDeposits(1)
 		server.setActiveFills(1)
 		await expect(
-			settleBidsHoldingDeposits(server.socketPath, { timeoutMs: 0, delay: async () => {} }),
+			settleBidsHoldingDeposits(server.endpoint, { timeoutMs: 0, delay: async () => {} }),
 		).resolves.toEqual({ count: undefined, paused: true })
 	})
 
@@ -233,12 +302,12 @@ describe("solver supervision", () => {
 		const server = await fixture()
 		server.setPaused(true)
 		server.setDeposits(3)
-		await expect(settleBidsHoldingDeposits(server.socketPath)).resolves.toEqual({ count: 3, paused: false })
+		await expect(settleBidsHoldingDeposits(server.endpoint)).resolves.toEqual({ count: 3, paused: false })
 		expect(server.actions).toEqual([])
 
 		const empty = mkdtempSync(join(tmpdir(), "simplex-supervisor-none-"))
 		cleanups.push(() => rmSync(empty, { recursive: true, force: true }))
-		const missing = socketPathFor(empty)
+		const missing = { socketPath: socketPathFor(empty), dataDir: empty }
 		await expect(settleBidsHoldingDeposits(missing)).resolves.toEqual({ count: undefined, paused: false })
 	})
 
@@ -259,7 +328,10 @@ describe("solver supervision", () => {
 	it("reports a missing socket as stopped", async () => {
 		const directory = mkdtempSync(join(tmpdir(), "simplex-supervisor-missing-"))
 		cleanups.push(() => rmSync(directory, { recursive: true, force: true }))
-		expect(await probeSolverStatus(socketPathFor(directory))).toEqual({ state: "stopped", detail: "absent" })
+		expect(await probeSolverStatus({ socketPath: socketPathFor(directory), dataDir: directory })).toEqual({
+			state: "stopped",
+			detail: "absent",
+		})
 	})
 
 	it("reports a Unix socket orphaned by a crash as stale", async () => {
@@ -276,7 +348,10 @@ describe("solver supervision", () => {
 		await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())))
 		cleanups.push(() => rmSync(directory, { recursive: true, force: true }))
 
-		expect(await probeSolverStatus(orphan)).toEqual({ state: "stopped", detail: "stale" })
+		expect(await probeSolverStatus({ socketPath: orphan, dataDir: directory })).toEqual({
+			state: "stopped",
+			detail: "stale",
+		})
 	})
 
 	it("deduplicates concurrent probes and emits only status changes", async () => {
@@ -288,7 +363,7 @@ describe("solver supervision", () => {
 				}),
 		)
 		const onChange = vi.fn()
-		const supervisor = new SolverSupervisor({ socketPath: "ignored", probe, onChange })
+		const supervisor = new SolverSupervisor({ endpoint: unused, probe, onChange })
 		const first = supervisor.pollNow()
 		const second = supervisor.pollNow()
 		expect(probe).toHaveBeenCalledTimes(1)
@@ -300,7 +375,7 @@ describe("solver supervision", () => {
 
 	it("updates work snapshots without rebuilding native menus", () => {
 		const onChange = vi.fn()
-		const supervisor = new SolverSupervisor({ socketPath: "ignored", onChange })
+		const supervisor = new SolverSupervisor({ endpoint: unused, onChange })
 		const idle = {
 			queuedEvaluations: 0,
 			evaluating: 0,
@@ -329,7 +404,7 @@ describe("solver supervision", () => {
 			.mockResolvedValueOnce({ state: "unreachable", detail: "slow poll" })
 			.mockResolvedValueOnce({ state: "unreachable", detail: "still unavailable" })
 		const onChange = vi.fn()
-		const supervisor = new SolverSupervisor({ socketPath: "ignored", probe, onChange, failureThreshold: 2 })
+		const supervisor = new SolverSupervisor({ endpoint: unused, probe, onChange, failureThreshold: 2 })
 
 		await supervisor.pollNow()
 		await supervisor.pollNow()

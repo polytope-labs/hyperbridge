@@ -1,9 +1,9 @@
-import type { Socket } from "node:net"
-import type { Duplex } from "node:stream"
+import { isIP, type Socket } from "node:net"
+import { Duplex } from "node:stream"
 import ssh2, { type Connection, type Server as SshServerType } from "ssh2"
 import { getLogger } from "../Logger"
-import { isLoopbackHost, markProvenance } from "../server/http-util"
-import { fingerprintOf } from "./keys"
+import { isLoopbackHost, markDevice, markProvenance } from "../server/http-util"
+import { deviceKeyRefusal, fingerprintOf } from "./keys"
 import { pairingLoginOf } from "./pairing"
 
 // ssh2 is CommonJS: named imports resolve under vitest's transform but not in
@@ -29,6 +29,13 @@ export interface EmbeddedSshServerOptions {
 		 * longer outstanding.
 		 */
 		redeem: (token: string, publicKey: string, name: string) => boolean
+		/**
+		 * Told the code a key that is already authorized has logged in with, once
+		 * its signature has been checked, so the code can be withdrawn if it is
+		 * the outstanding one: it has reached a device, and left standing it
+		 * would pair whoever came by it next. Left out, the code stays as it is.
+		 */
+		withdraw?: (token: string) => void
 	}
 	/** Where `direct-tcpip` channels may go: the UI server, and nothing else. Resolved per channel so a late bind still works. */
 	target: () => { host: string; port: number }
@@ -39,71 +46,324 @@ export interface EmbeddedSshServerOptions {
 	 * paired device from managing remote access itself.
 	 */
 	deliver: (socket: Duplex, origin: Origin) => boolean
+	/**
+	 * The name a paired device is listed under, by the fingerprint of its key.
+	 * Asked as each channel is accepted, and stamped on the channel beside the
+	 * fingerprint so the UI server can say which device a request came from.
+	 * Left out, or for a key it has no name for, the name is empty.
+	 */
+	deviceLabel?: (fingerprint: string) => string | undefined
+	/**
+	 * Whether any key could log in right now. Asked once for each inbound
+	 * stream, so it has to be cheap. While it is false a stream is destroyed
+	 * unread, which keeps a server nobody has paired with from doing a key
+	 * exchange for whoever finds its port. Left out, every stream is read.
+	 */
+	reachable?: () => boolean
 	/** Milliseconds a connection may spend unauthenticated. */
 	authTimeoutMs?: number
 	/** Failed attempts before the connection is dropped. */
 	maxAuthFailures?: number
-	/** Failed attempts from one source address inside `sourceWindowMs` before it is refused outright. */
+	/**
+	 * Failed attempts from one source inside `sourceWindowMs` before a new
+	 * connection from it gets a single attempt and `strictAuthTimeoutMs`. A
+	 * login that succeeds clears the count. A source is an IPv4 address, or the
+	 * first 64 bits of an IPv6 one: see `sourceOf`.
+	 */
 	maxFailuresPerSource?: number
 	sourceWindowMs?: number
+	/** Milliseconds a connection from a source over `maxFailuresPerSource` may spend unauthenticated. */
+	strictAuthTimeoutMs?: number
+	/**
+	 * Connections that may be open without having logged in, from every source
+	 * together. A stream that arrives past it is destroyed unread.
+	 */
+	maxUnauthenticated?: number
+	/** The same, for one source. */
+	maxUnauthenticatedPerSource?: number
+	/**
+	 * New streams taken in one burst from every source together; past it they
+	 * are taken at `streamsPerSecond` and the rest are destroyed unread.
+	 */
+	streamBurst?: number
+	streamsPerSecond?: number
+	/** The same pacing for one source. */
+	streamBurstPerSource?: number
+	streamsPerSecondPerSource?: number
+	/**
+	 * Sources remembered for pacing, and as many again for failed logins. Past
+	 * it the source heard from longest ago is forgotten.
+	 */
+	maxTrackedSources?: number
+	/** Test hook: the clock the pacing, the failed-login window and the limits on log lines read. */
+	now?: () => number
 }
 
 /**
- * Ceiling on the failed-login table. Each entry is one source address, so a
- * scanner walking a /64 could otherwise add one forever. Eviction is
- * oldest-touched-first, which drops the addresses that stopped trying.
+ * Default ceiling on each per-source table. Each entry is one source, so peers
+ * arriving from one network after another could otherwise add one forever.
+ * Eviction is oldest-touched-first, which drops the sources that stopped
+ * trying.
  */
 const MAX_TRACKED_SOURCES = 10_000
 
-/** How often the failed-login table is swept for entries that aged out. */
-const FAILURE_SWEEP_INTERVAL_MS = 60_000
+/** How often the per-source tables are swept for entries that aged out. */
+const SWEEP_INTERVAL_MS = 60_000
+
+/** How often, at most, a line is written about streams destroyed unread. */
+const REFUSAL_REPORT_INTERVAL_MS = 60_000
+
+/** Lines about refused logins written at warn in one `LOGIN_WARNING_WINDOW_MS`, from every source together. */
+const LOGIN_WARNINGS_PER_WINDOW = 20
+const LOGIN_WARNING_WINDOW_MS = 60_000
 
 /**
  * Key exchange this server will accept.
  *
- * ssh2's default list includes diffie-hellman-group16/17/18-sha512, and it
- * negotiates by the *client's* preference order — so an unauthenticated peer
- * picks the algorithm. group18 costs ~107ms of synchronous CPU per handshake
- * on the event loop that also prices and fills orders, and a peer can force a
- * fresh one by renegotiating without ever attempting to log in. Curve25519 and
- * the ECDH groups are what every SSH app actually offers; group14 stays as the
- * floor for older ones, at ~2ms.
+ * ssh2 negotiates by the *client's* preference order, so an unauthenticated
+ * peer picks the algorithm, and the exchange runs synchronously on the event
+ * loop that also prices and fills orders. The list is therefore the cheap
+ * exchanges only: Curve25519 under both of its names, and ECDH over P-256 for
+ * a client that lacks it. Every current SSH app offers one of the three. The
+ * larger curves and the finite-field groups cost more for each handshake, so a
+ * client that offers nothing else cannot connect.
  */
-const KEX_ALGORITHMS = [
-	"curve25519-sha256@libssh.org",
-	"curve25519-sha256",
-	"ecdh-sha2-nistp256",
-	"ecdh-sha2-nistp384",
-	"ecdh-sha2-nistp521",
-	"diffie-hellman-group14-sha256",
-] as const
+const KEX_ALGORITHMS = ["curve25519-sha256", "curve25519-sha256@libssh.org", "ecdh-sha2-nistp256"] as const
 
 /**
- * Plain `zlib` starts compressing at NEWKEYS — before authentication — which
- * hands an unauthenticated peer a decompression amplifier. `zlib@openssh.com`
- * only starts once a session is authenticated, so it stays.
+ * No compression. `none` is the one method every SSH client must offer, so
+ * nothing needs another to connect, and ssh2 inflates on the event loop,
+ * letting one packet expand to as much as a buffer can hold.
  */
-const COMPRESSION_ALGORITHMS = ["none", "zlib@openssh.com"] as const
+const COMPRESSION_ALGORITHMS = ["none"] as const
 
 /**
  * How long a DISCONNECT is given to reach a well-behaved peer before the
- * stream is destroyed under it. Long enough for the reason to arrive, short
- * enough that a peer ignoring it holds nothing for long.
+ * stream it travels on is destroyed. Long enough for the reason to arrive,
+ * short enough that a peer ignoring it holds nothing for long.
  */
 const HANGUP_GRACE_MS = 250
 
 /**
- * The deadline armed over one injected stream. ssh2 only tells us about a
- * connection once the peer has sent a complete SSH identification line, so a
- * peer that sends a partial line (or nothing) would otherwise never be seen,
- * never be timed out, and never be counted.
+ * The stream ssh2 runs one connection over, standing between it and the
+ * stream the relay handed over.
+ *
+ * Destroying a relay channel only asks the far side to close it, and the
+ * channel goes on delivering until that side answers. A peer that never
+ * answers would keep its session, and the dashboard connections inside it,
+ * for as long as it liked. This stream is closed by this side alone:
+ * destroying it tells ssh2 the connection is gone, which frees the session
+ * and closes every channel in it, and whatever the far side sends afterwards
+ * is read and thrown away.
+ */
+class TunnelStream extends Duplex {
+	/** What ssh2 reads off a socket to say where a connection came from. */
+	readonly remoteAddress: string
+	readonly remotePort: number
+	readonly remoteFamily: "IPv4" | "IPv6"
+	private readonly detach: () => void
+	/** How long the stream underneath is left to carry what was already written to it. */
+	private graceMs = 0
+
+	constructor(
+		private readonly source: Duplex,
+		origin: Origin,
+		private readonly onStuck: (err: unknown) => void,
+	) {
+		// Not half-open: once the far side has ended the stream there is no
+		// session left to write to, so this side ends with it.
+		super({ allowHalfOpen: false })
+		this.remoteAddress = origin.ip
+		this.remotePort = origin.port
+		this.remoteFamily = origin.ip.includes(":") ? "IPv6" : "IPv4"
+		const forward = (chunk: Buffer) => {
+			if (!this.push(chunk)) source.pause()
+		}
+		const finish = () => {
+			this.push(null)
+		}
+		const gone = () => {
+			this.destroy()
+		}
+		source.on("data", forward)
+		source.once("end", finish)
+		source.once("close", gone)
+		// Stays on for as long as the stream underneath lives, which can be longer
+		// than this one: an 'error' nobody hears is an uncaught exception in the
+		// filler process.
+		source.on("error", (err: Error) => {
+			this.destroy(err)
+		})
+		this.detach = () => {
+			source.off("data", forward)
+			source.off("end", finish)
+			source.off("close", gone)
+		}
+		// ssh2 ends its socket whenever it gives a connection up (a DISCONNECT
+		// either way, a protocol error, a peer that stopped answering) and then
+		// goes on reading whatever still arrives. Once this side has nothing more
+		// to say on the stream it hears nothing more on it either.
+		this.once("finish", () => this.hangUp(HANGUP_GRACE_MS))
+	}
+
+	/**
+	 * Closes this stream now, and leaves the one underneath `graceMs` to carry
+	 * what was already written to it before it is destroyed as well.
+	 */
+	hangUp(graceMs: number): void {
+		this.graceMs = graceMs
+		this.destroy()
+	}
+
+	_read(): void {
+		this.source.resume()
+	}
+
+	_write(chunk: Buffer, _encoding: BufferEncoding, callback: (error?: Error | null) => void): void {
+		// Handed straight on, never queued here: whatever ssh2 wrote last, a
+		// DISCONNECT included, is already with the stream underneath when this
+		// one is destroyed.
+		try {
+			this.source.write(chunk)
+		} catch (err) {
+			callback(err instanceof Error ? err : new Error(String(err)))
+			return
+		}
+		callback()
+	}
+
+	_final(callback: (error?: Error | null) => void): void {
+		this.endSource()
+		callback()
+	}
+
+	_destroy(error: Error | null, callback: (error?: Error | null) => void): void {
+		this.detach()
+		// Nothing listens for data now, so a stream that goes on delivering is
+		// drained as it arrives and holds none of it.
+		this.source.resume()
+		if (this.graceMs > 0 && error === null) {
+			this.endSource()
+			const timer = setTimeout(() => this.destroySource(), this.graceMs)
+			timer.unref?.()
+		} else {
+			this.destroySource()
+		}
+		callback(error)
+	}
+
+	private endSource(): void {
+		try {
+			this.source.end()
+		} catch (err) {
+			this.onStuck(err)
+		}
+	}
+
+	/**
+	 * Often called from a timer, outside any request, where a stream whose
+	 * `destroy()` throws would take the filler process with it: the one thing
+	 * remote access must never do.
+	 */
+	private destroySource(): void {
+		try {
+			this.source.destroy()
+		} catch (err) {
+			this.onStuck(err)
+		}
+	}
+}
+
+/**
+ * One stream that has not logged in yet, and the deadline armed over it. ssh2
+ * only tells us about a connection once the peer has sent a complete SSH
+ * identification line, so a peer that sends a partial line (or nothing) would
+ * otherwise never be seen, never be timed out, and never be counted.
  */
 interface StreamGuard {
-	stream: Duplex
-	origin: Origin
+	stream: TunnelStream
+	/** What the per-source tables count the stream's address under. */
+	source: string
+	/** Whether the source was over its failed-login limit when the stream arrived. */
+	strict: boolean
 	timer?: NodeJS.Timeout
 	authenticated: boolean
 }
+
+/** One source's failed logins. */
+interface SourceFailures {
+	/**
+	 * When the recent ones were, newest last. Never more than the limit: that
+	 * many inside the window is all the limit asks about, so a source that goes
+	 * on failing costs no more to remember or to count.
+	 */
+	hits: number[]
+	/** When the line about this source reaching its limit was last written. */
+	warnedAt?: number
+}
+
+/**
+ * The most of a name a peer chose that goes into the log or a refusal's
+ * reason. The names it stands in for are a few dozen characters at most.
+ */
+const PEER_NAME_MAX = 64
+
+/** A token bucket: what was left in it as of `at`. */
+interface Bucket {
+	tokens: number
+	at: number
+}
+
+/** Brings a bucket up to date and says whether it holds a whole token. */
+function refill(bucket: Bucket, now: number, burst: number, perSecond: number): boolean {
+	// A clock that steps backwards adds nothing; it never takes tokens away.
+	const elapsed = Math.max(0, now - bucket.at)
+	bucket.tokens = Math.min(burst, bucket.tokens + (elapsed * perSecond) / 1000)
+	bucket.at = now
+	return bucket.tokens >= 1
+}
+
+/**
+ * What the per-source tables count an address under. An IPv4 address is its
+ * own source, also when it arrives written as IPv6 (`::ffff:203.0.113.7`). Any
+ * other IPv6 address counts as its first 64 bits: a network is handed those
+ * whole, so whoever has one address there can use any other. Text that is not
+ * an address is counted as it stands.
+ */
+function sourceOf(ip: string): string {
+	if (isIP(ip) !== 6) return ip
+	// A zone names an interface, not a network. A dotted quad at the end is the
+	// last two groups written as IPv4.
+	let text = ip.split("%")[0]
+	const quad = /(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(text)
+	if (quad !== null) {
+		const [a, b, c, d] = quad.slice(1).map(Number)
+		text = `${text.slice(0, quad.index)}${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`
+	}
+	const [head, tail] = text.split("::")
+	const left = head === "" ? [] : head.split(":")
+	const right = tail === undefined || tail === "" ? [] : tail.split(":")
+	const gap = tail === undefined ? 0 : 8 - left.length - right.length
+	const groups = [...left, ...new Array<string>(gap).fill("0"), ...right].map((group) => Number.parseInt(group, 16))
+	if (groups[5] === 0xffff && groups.slice(0, 5).every((group) => group === 0)) {
+		return `${groups[6] >> 8}.${groups[6] & 0xff}.${groups[7] >> 8}.${groups[7] & 0xff}`
+	}
+	return `${groups
+		.slice(0, 4)
+		.map((group) => group.toString(16))
+		.join(":")}::/64`
+}
+
+/** Why a stream is destroyed without being read. */
+type Refusal = "pace" | "unauthenticated" | "unreachable"
+
+const REFUSAL_REASONS: Record<Refusal, string> = {
+	pace: "streams are arriving faster than they are taken",
+	unauthenticated: "too many connections are open that have not logged in",
+	unreachable: "no device is paired and no pairing code is outstanding",
+}
+
+function ignoreError(): void {}
 
 /** Where a forwarded connection originally came from, as the relay reports it. */
 export interface Origin {
@@ -124,28 +384,70 @@ export interface Origin {
 export class EmbeddedSshServer {
 	private readonly server: SshServerType
 	private readonly logger = getLogger("tunnel")
+	private readonly now: () => number
 	private readonly authTimeoutMs: number
+	private readonly strictAuthTimeoutMs: number
 	private readonly maxAuthFailures: number
 	private readonly maxFailuresPerSource: number
 	private readonly sourceWindowMs: number
-	private readonly failuresBySource = new Map<string, number[]>()
+	private readonly maxUnauthenticated: number
+	private readonly maxUnauthenticatedPerSource: number
+	private readonly streamBurst: number
+	private readonly streamsPerSecond: number
+	private readonly streamBurstPerSource: number
+	private readonly streamsPerSecondPerSource: number
+	private readonly maxTrackedSources: number
+	private readonly failuresBySource = new Map<string, SourceFailures>()
+	/** What is left of the pace for every source together, and for each one. */
+	private readonly pace: Bucket
+	private readonly paceBySource = new Map<string, Bucket>()
 	/** Live authenticated connections per device fingerprint, so revoking one can hang up on it. */
 	private readonly connectionsByDevice = new Map<string, Set<Connection>>()
-	/** Streams awaiting authentication, so their deadlines can be disarmed together. */
+	/** Streams that have not logged in: what the caps count, and whose deadlines can be disarmed together. */
 	private readonly pending = new Set<StreamGuard>()
-	/** Injected stream → its guard, and ssh2 connection → the same guard. */
+	/** How many of those each source holds. Never larger than `pending`, so it needs no ceiling of its own. */
+	private readonly pendingBySource = new Map<string, number>()
+	/** Every stream ssh2 is running a connection over, logged in or not, so they can all be closed at once. */
+	private readonly streams = new Set<TunnelStream>()
+	/** The stream ssh2 was given → its guard, and ssh2 connection → the same guard. */
 	private readonly guardByStream = new WeakMap<Duplex, StreamGuard>()
 	private readonly guardByConnection = new WeakMap<Connection, StreamGuard>()
 	/** Set if ssh2 ever stops handing back the stream we injected; deadlines are then disarmed rather than risk reaping a live session. */
 	private correlationBroken = false
 	private lastFailureSweep = 0
+	private lastPaceSweep = 0
+	/** Streams destroyed unread since the last line written about them. */
+	private refused = 0
+	private lastRefusalReport = Number.NEGATIVE_INFINITY
+	/** Lines about refused logins written at warn in the window that began at `loginWarningsSince`. */
+	private loginWarnings = 0
+	private loginWarningsSince = Number.NEGATIVE_INFINITY
+	/** Lines about refused logins kept to debug since the last line written about them. */
+	private loginLinesHeldBack = 0
+	private lastHeldBackReport = Number.NEGATIVE_INFINITY
 	private live = 0
 
 	constructor(private readonly opts: EmbeddedSshServerOptions) {
+		this.now = opts.now ?? Date.now
 		this.authTimeoutMs = opts.authTimeoutMs ?? 30_000
+		this.strictAuthTimeoutMs = Math.min(opts.strictAuthTimeoutMs ?? 10_000, this.authTimeoutMs)
 		this.maxAuthFailures = opts.maxAuthFailures ?? 3
 		this.maxFailuresPerSource = opts.maxFailuresPerSource ?? 10
 		this.sourceWindowMs = opts.sourceWindowMs ?? 10 * 60 * 1000
+		// A login takes a moment, so these are reached only by peers that connect
+		// and then say nothing, or never finish.
+		this.maxUnauthenticated = opts.maxUnauthenticated ?? 64
+		this.maxUnauthenticatedPerSource = opts.maxUnauthenticatedPerSource ?? 8
+		// Each stream taken costs a key exchange on the event loop that fills
+		// orders, so their rate is what bounds that work. One address can be
+		// several phones behind a router, or one phone reconnecting as it moves
+		// between networks: the burst is wide, and only what is sustained is slow.
+		this.streamBurst = opts.streamBurst ?? 120
+		this.streamsPerSecond = opts.streamsPerSecond ?? 10
+		this.streamBurstPerSource = opts.streamBurstPerSource ?? 60
+		this.streamsPerSecondPerSource = opts.streamsPerSecondPerSource ?? 1
+		this.maxTrackedSources = opts.maxTrackedSources ?? MAX_TRACKED_SOURCES
+		this.pace = { tokens: this.streamBurst, at: this.now() }
 		this.server = new SshServer(
 			{
 				hostKeys: [opts.hostKey],
@@ -165,53 +467,179 @@ export class EmbeddedSshServer {
 
 	/**
 	 * Hands a forwarded stream to the SSH server as if it were an accepted TCP
-	 * socket. Refused outright when the source has failed auth too often.
+	 * socket.
+	 *
+	 * A stream this server will not read is destroyed here, before ssh2 or
+	 * anything else is built for it: reading one means a key exchange, and
+	 * anyone who finds the relay's port can ask for that.
 	 */
 	inject(stream: Duplex, origin: Origin): void {
-		if (this.recentFailures(origin.ip) >= this.maxFailuresPerSource) {
-			this.logger.warn({ origin }, "Refusing tunnel connection: too many failed logins from this source")
-			stream.destroy()
-			return
+		const source = sourceOf(origin.ip)
+		const refusal = this.refusalFor(source)
+		if (refusal !== undefined) return this.turnAway(stream, origin, refusal)
+		// ssh2 is given a stream of this class's own, which carries the origin and
+		// can be closed without the far side's help. inject() takes any Duplex and
+		// does not care which: the relay hands over an ssh2 channel.
+		const socket = new TunnelStream(stream, origin, (err) =>
+			this.logger.debug({ origin, err }, "Tunnel stream refused to close"),
+		)
+		this.arm(socket, origin, source, this.overFailureLimit(source))
+		this.server.injectSocket(socket as unknown as Socket)
+	}
+
+	/** Why the next stream from `source` will not be read, if it will not. Asking spends that stream's place in the pace. */
+	private refusalFor(source: string): Refusal | undefined {
+		if (!this.takeTurn(source)) return "pace"
+		if (
+			this.pending.size >= this.maxUnauthenticated ||
+			(this.pendingBySource.get(source) ?? 0) >= this.maxUnauthenticatedPerSource
+		) {
+			return "unauthenticated"
 		}
-		const socket = stream as Duplex & Partial<Socket>
-		// defineProperty, not assign: on a real net.Socket these are getter-only
-		// and assigning throws. The relay always hands us an ssh2 channel today,
-		// but inject() takes a Duplex and should not care which one.
-		Object.defineProperties(socket, {
-			remoteAddress: { value: origin.ip, configurable: true },
-			remotePort: { value: origin.port, configurable: true },
-			remoteFamily: { value: origin.ip.includes(":") ? "IPv6" : "IPv4", configurable: true },
-		})
-		this.arm(stream, origin)
-		this.server.injectSocket(socket as Socket)
+		if (this.opts.reachable !== undefined && !this.opts.reachable()) return "unreachable"
+		return undefined
 	}
 
 	/**
-	 * Puts a deadline on a stream that has not authenticated. ssh2 raises its
-	 * connection event only after a complete identification line, so a peer that
-	 * never sends one reaches no other timer in this class: it would sit there
-	 * holding a stream, invisible to `connections`, for as long as it liked.
+	 * Takes one stream's turn out of the pace, for its source and for every
+	 * source together. False when either has none left, and then neither is
+	 * charged: a source that floods uses up its own turns, not everyone's.
 	 */
-	private arm(stream: Duplex, origin: Origin): void {
-		if (this.correlationBroken) return
-		const guard: StreamGuard = { stream, origin, authenticated: false }
-		guard.timer = setTimeout(() => {
-			if (guard.authenticated) return
-			this.logger.debug({ origin }, "Dropping tunnel connection: not authenticated in time")
-			this.destroyQuietly(stream, origin)
-		}, this.authTimeoutMs)
-		guard.timer.unref?.()
-		this.pending.add(guard)
-		this.guardByStream.set(stream, guard)
+	private takeTurn(source: string): boolean {
+		const now = this.now()
+		// Asked first, and without touching the per-source table: when streams
+		// arrive from more sources than the pace allows, most are turned away
+		// here and leave nothing behind.
+		if (!refill(this.pace, now, this.streamBurst, this.streamsPerSecond)) return false
+		if (now - this.lastPaceSweep >= SWEEP_INTERVAL_MS) {
+			this.prunePace(now)
+			this.lastPaceSweep = now
+		}
+		const mine = this.paceBySource.get(source) ?? { tokens: this.streamBurstPerSource, at: now }
+		// Delete before set so Map order stays oldest-touched first, as for the
+		// failed-login table.
+		this.paceBySource.delete(source)
+		this.paceBySource.set(source, mine)
+		if (this.paceBySource.size > this.maxTrackedSources) {
+			const oldest = this.paceBySource.keys().next().value
+			if (oldest !== undefined && oldest !== source) this.paceBySource.delete(oldest)
+		}
+		if (!refill(mine, now, this.streamBurstPerSource, this.streamsPerSecondPerSource)) return false
+		mine.tokens -= 1
+		this.pace.tokens -= 1
+		return true
+	}
+
+	/** Drops sources that have been quiet long enough to have their whole burst back. */
+	private prunePace(now: number): void {
+		for (const [source, bucket] of this.paceBySource) {
+			refill(bucket, now, this.streamBurstPerSource, this.streamsPerSecondPerSource)
+			if (bucket.tokens >= this.streamBurstPerSource) this.paceBySource.delete(source)
+		}
+	}
+
+	/**
+	 * Destroys a stream that will not be read. A relay channel stays open until
+	 * the far side agrees to close it, so whatever still arrives on it is thrown
+	 * away as it comes and never held.
+	 */
+	private turnAway(stream: Duplex, origin: Origin, refusal: Refusal): void {
+		this.reportRefusal(origin, refusal)
+		// Destroying a stream can raise 'error' on it, and nothing else listens.
+		stream.on("error", ignoreError)
+		try {
+			stream.destroy()
+		} catch (err) {
+			this.logger.debug({ origin, err }, "Tunnel stream refused to close")
+		}
+		stream.resume()
+	}
+
+	/**
+	 * Says that streams are being destroyed unread, once a minute at most
+	 * however many there are: the first one at once, then a count.
+	 */
+	private reportRefusal(origin: Origin, refusal: Refusal): void {
+		const reason = REFUSAL_REASONS[refusal]
+		// With nobody paired there is nobody a dropped stream could have been.
+		if (refusal === "unreachable") {
+			this.logger.debug({ origin, reason }, "Dropped a tunnel stream unread")
+			return
+		}
+		this.refused++
+		const now = this.now()
+		if (now - this.lastRefusalReport < REFUSAL_REPORT_INTERVAL_MS) return
+		this.lastRefusalReport = now
+		this.logger.warn({ origin, reason, dropped: this.refused }, "Dropping tunnel streams unread")
+		this.refused = 0
+	}
+
+	/**
+	 * Writes a line about a refused login at warn, unless as many as a window
+	 * allows have been written already from every source together. Then it goes
+	 * to debug, and a line at warn says how many have, once a window at most:
+	 * the first one at once, then a count. Each source is held to a few lines of
+	 * its own, but nothing limits how many sources there are.
+	 */
+	private warnOfLogin(fields: Record<string, unknown>, message: string): void {
+		const now = this.now()
+		if (now - this.loginWarningsSince >= LOGIN_WARNING_WINDOW_MS) {
+			this.loginWarningsSince = now
+			this.loginWarnings = 0
+		}
+		if (this.loginWarnings < LOGIN_WARNINGS_PER_WINDOW) {
+			this.loginWarnings++
+			this.logger.warn(fields, message)
+			return
+		}
+		this.logger.debug(fields, message)
+		this.loginLinesHeldBack++
+		if (now - this.lastHeldBackReport < LOGIN_WARNING_WINDOW_MS) return
+		this.lastHeldBackReport = now
+		this.logger.warn(
+			{ heldBack: this.loginLinesHeldBack },
+			"Too many refused tunnel logins to say each at warn; the rest are at debug",
+		)
+		this.loginLinesHeldBack = 0
+	}
+
+	/**
+	 * Counts a stream as not yet logged in and puts a deadline on it. ssh2
+	 * raises its connection event only after a complete identification line, so
+	 * a peer that never sends one reaches no other timer in this class: it would
+	 * sit there holding a stream, invisible to `connections`, for as long as it
+	 * liked.
+	 */
+	private arm(stream: TunnelStream, origin: Origin, source: string, strict: boolean): void {
 		// Destroying a stream can raise 'error' on it; without a listener that is
 		// an uncaught exception in the filler process.
 		stream.on("error", (err) => this.logger.debug({ origin, err: err.message }, "Tunnel stream error"))
+		this.streams.add(stream)
+		stream.once("close", () => this.streams.delete(stream))
+		if (this.correlationBroken) return
+		const guard: StreamGuard = { stream, source, strict, authenticated: false }
+		guard.timer = setTimeout(
+			() => {
+				if (guard.authenticated) return
+				this.logger.debug({ origin }, "Dropping tunnel connection: not authenticated in time")
+				stream.destroy()
+			},
+			strict ? this.strictAuthTimeoutMs : this.authTimeoutMs,
+		)
+		guard.timer.unref?.()
+		this.pending.add(guard)
+		this.pendingBySource.set(source, (this.pendingBySource.get(source) ?? 0) + 1)
+		this.guardByStream.set(stream, guard)
 		stream.once("close", () => this.disarm(guard))
 	}
 
+	/** Stops counting a stream as not yet logged in, because it has logged in or has closed, and drops its deadline. */
 	private disarm(guard: StreamGuard): void {
 		if (guard.timer) clearTimeout(guard.timer)
-		this.pending.delete(guard)
+		if (!this.pending.delete(guard)) return
+		const left = (this.pendingBySource.get(guard.source) ?? 1) - 1
+		if (left > 0) this.pendingBySource.set(guard.source, left)
+		else this.pendingBySource.delete(guard.source)
 	}
 
 	/**
@@ -242,29 +670,19 @@ export class EmbeddedSshServer {
 	 *
 	 * `conn.end()` sends DISCONNECT and closes our write side only, so a peer
 	 * that ignores it keeps the session, the protocol state and the connection
-	 * count alive indefinitely. Destroying the stream is what reclaims them; the
-	 * grace period is there so a well-behaved peer still gets the reason.
+	 * count alive indefinitely. Destroying the stream ssh2 runs on is what
+	 * reclaims them, at once: nothing the peer sends after this is read. The
+	 * grace is for the stream underneath, so a well-behaved peer still gets the
+	 * reason.
 	 */
 	private hangUp(conn: Connection): void {
-		conn.end()
-		const stream = this.guardByConnection.get(conn)?.stream
-		if (!stream) return
-		const origin = this.guardByConnection.get(conn)?.origin
-		const timer = setTimeout(() => this.destroyQuietly(stream, origin), HANGUP_GRACE_MS)
-		timer.unref?.()
-	}
-
-	/**
-	 * Destroys a stream from a timer. Both callers run outside any request, so a
-	 * stream whose `destroy()` throws synchronously would take the filler process
-	 * with it — the one thing remote access must never do.
-	 */
-	private destroyQuietly(stream: Duplex, origin?: Origin): void {
 		try {
-			stream.destroy()
+			conn.end()
 		} catch (err) {
-			this.logger.debug({ origin, err }, "Tunnel stream refused to close")
+			// Called from timers too, where an exception would be the filler's.
+			this.logger.debug({ err }, "Could not send a tunnel connection its disconnect")
 		}
+		this.guardByConnection.get(conn)?.stream.hangUp(HANGUP_GRACE_MS)
 	}
 
 	/** Whether a session that logged in with this device key is open right now. */
@@ -288,6 +706,17 @@ export class EmbeddedSshServer {
 		return count
 	}
 
+	/**
+	 * Closes every connection, logged in or not, without waiting on any peer.
+	 * For when the relay connection they arrived on is being given up: a relay
+	 * that goes on holding it open would otherwise keep their sessions with it.
+	 */
+	disconnectAll(): number {
+		const open = [...this.streams]
+		for (const stream of open) stream.destroy()
+		return open.length
+	}
+
 	close(): void {
 		this.server.close()
 	}
@@ -304,20 +733,60 @@ export class EmbeddedSshServer {
 		// The deadline armed in inject() covers this connection too; resolving the
 		// guard here is also what lets a hang-up destroy the stream.
 		const guard = this.guardFor(conn)
-		const authTimer = setTimeout(() => {
-			if (!authenticated) {
-				this.logger.debug({ origin }, "Dropping tunnel connection: not authenticated in time")
-				this.hangUp(conn)
-			}
-		}, this.authTimeoutMs)
+		const source = guard?.source ?? sourceOf(ip)
+		// A source with too many failed logins behind it is still heard: turning
+		// it away would lock out a paired device at the same address, and the
+		// owner trying to pair one. Its connections get a single attempt and less
+		// time instead, which a device with the right key never notices.
+		const strict = guard?.strict ?? this.overFailureLimit(source)
+		const allowedFailures = strict ? 1 : this.maxAuthFailures
+		if (strict) {
+			this.logger.debug({ origin }, "Tunnel connection from a source over its failed-login limit: one attempt")
+		}
+		/** Set once this side has hung up, after which nothing more is done for the peer. */
+		let hungUp = false
+		const drop = () => {
+			hungUp = true
+			this.hangUp(conn)
+		}
+		const authTimer = setTimeout(
+			() => {
+				if (!authenticated) {
+					this.logger.debug({ origin }, "Dropping tunnel connection: not authenticated in time")
+					drop()
+				}
+			},
+			strict ? this.strictAuthTimeoutMs : this.authTimeoutMs,
+		)
+
+		// A key exchange is the most this server does for a peer it does not
+		// know, and a peer may ask for another whenever it likes. ssh2 says
+		// nothing when one starts and raises this when one after the first has
+		// completed, so the second is the last a peer gets before it logs in.
+		conn.on("rekey", () => {
+			if (authenticated || hungUp) return
+			this.logger.debug({ origin }, "Dropping tunnel connection: a second key exchange before login")
+			drop()
+		})
 
 		conn.on("authentication", (ctx) => {
+			// ssh2 goes on reading what arrived together with whatever made this
+			// side hang up, so more attempts can land here afterwards. They are
+			// refused and nothing else: not considered, not counted against the
+			// source, and not written to the log.
+			if (hungUp) return ctx.reject(["publickey"])
 			const fail = (reason: string) => {
 				failures++
-				this.recordFailure(ip)
-				this.logger.warn({ origin, reason, failures }, "Tunnel login refused")
+				// A refusal is worth a line at warn while its source is within its
+				// allowance, which is what bounds the lines one source can add. Past
+				// that the source has had the one line recordFailure writes. What
+				// every source can add together is bounded by warnOfLogin.
+				const refusal = { origin, reason, failures }
+				if (this.overFailureLimit(source)) this.logger.debug(refusal, "Tunnel login refused")
+				else this.warnOfLogin(refusal, "Tunnel login refused")
+				this.recordFailure(source)
 				ctx.reject(["publickey"])
-				if (failures >= this.maxAuthFailures) this.hangUp(conn)
+				if (failures >= allowedFailures) drop()
 			}
 			// Every client opens with `none` to ask which methods the server wants;
 			// refusing that is the handshake, not a failed login. Anything else —
@@ -338,13 +807,20 @@ export class EmbeddedSshServer {
 			// and with a clear reason, and never rejects an honest client, whose
 			// declared algorithm always matches its own key type.
 			if (key.type !== ctx.key.algo) {
-				return fail(`key type ${key.type} does not match offered algorithm ${ctx.key.algo}`)
+				// The peer wrote that name, at whatever length it liked.
+				const offered = ctx.key.algo.slice(0, PEER_NAME_MAX)
+				return fail(`key type ${key.type} does not match offered algorithm ${offered}`)
 			}
+			// The rule a pasted key is held to, applied before anything is looked
+			// up or spent: a key that could not be paired by hand is not let in, and
+			// a pairing code is never used up on one.
+			const unacceptable = deviceKeyRefusal(key)
+			if (unacceptable !== undefined) return fail(`${unacceptable} is not a key a device may use`)
 			const fingerprint = fingerprintOf(ctx.key.data)
 			// A key nobody has authorized gets one other way in: the outstanding
-			// pairing code, presented as the username. An authorized key ignores
-			// whatever username it sends, as it always has. The token itself is
-			// never logged.
+			// pairing code, presented as the username. An authorized key logs in
+			// whatever username it sends, and a code it presents pairs nothing. The
+			// token itself is never logged.
 			const authorized = this.opts.isAuthorized(fingerprint)
 			const pairingLogin = authorized ? undefined : pairingLoginOf(ctx.username)
 			if (!authorized && (pairingLogin === undefined || !this.opts.pairing?.accepts(pairingLogin.token))) {
@@ -358,8 +834,8 @@ export class EmbeddedSshServer {
 			// neutral: ssh2's PKAuthContext.accept() sends PK_OK only when there is no
 			// signature and authenticates outright when there is one, so treating a
 			// half-populated request as a probe would authenticate it unverified. ssh2
-			// populates both fields together, which is the only reason the previous
-			// `||` was not a bypass; refuse rather than keep resting on that.
+			// populates both fields together; a request holding only one is refused
+			// here, so nothing rests on that.
 			if (ctx.signature === undefined || ctx.blob === undefined) {
 				return fail("malformed publickey request: a signature without the blob it signs, or the reverse")
 			}
@@ -369,6 +845,11 @@ export class EmbeddedSshServer {
 			// treats that Error as falsy and so lets it through — an auth bypass.
 			// Require a strict boolean `true`.
 			if (key.verify(ctx.blob, ctx.signature, ctx.hashAlgo) !== true) return fail("bad signature")
+			// A code in the hands of a device that is already paired has nothing
+			// left to do. Read only now that the signature has shown who presents
+			// it: a probe is not signed, and anyone can send one.
+			const spare = authorized ? pairingLoginOf(ctx.username) : undefined
+			if (spare !== undefined) this.opts.pairing?.withdraw?.(spare.token)
 			// Only now is the code spent: the signature covers the username, so it
 			// proves this key's holder is the one presenting the token and the
 			// name, on this connection. Spending it authorizes the key, which is
@@ -380,7 +861,13 @@ export class EmbeddedSshServer {
 				}
 			}
 			authenticated = true
-			if (guard) guard.authenticated = true
+			if (guard) {
+				guard.authenticated = true
+				this.disarm(guard)
+			}
+			// Whoever failed from this source before, someone there holds a paired
+			// key: the next connection from it is given the usual allowance again.
+			this.clearFailures(source)
 			deviceFingerprint = fingerprint
 			const open = this.connectionsByDevice.get(fingerprint) ?? new Set<Connection>()
 			open.add(conn)
@@ -425,6 +912,12 @@ export class EmbeddedSshServer {
 				// Stamped on a channel this process built, so a device cannot forge its
 				// way out of the tunnel's reduced privileges.
 				markProvenance(channel, "tunnel")
+				// And with the device the session logged in as, under the name it is
+				// listed by as this channel opens.
+				markDevice(channel, {
+					fingerprint: deviceFingerprint,
+					label: this.opts.deviceLabel?.(deviceFingerprint) ?? "",
+				})
 				Object.assign(channel, {
 					setTimeout: () => channel,
 					setNoDelay: () => channel,
@@ -462,39 +955,78 @@ export class EmbeddedSshServer {
 		return isLoopbackHost(target.host) && isLoopbackHost(host)
 	}
 
-	private recordFailure(ip: string): void {
-		const now = Date.now()
-		if (now - this.lastFailureSweep >= FAILURE_SWEEP_INTERVAL_MS) {
+	/**
+	 * Counts a failed login against its source. The one that takes the source
+	 * to its limit is said at warn, once a window however often the source gets
+	 * there: after it, what the source does is in the log at debug only. That
+	 * line counts toward what warnOfLogin allows like any other.
+	 */
+	private recordFailure(source: string): void {
+		const now = this.now()
+		if (now - this.lastFailureSweep >= SWEEP_INTERVAL_MS) {
 			this.pruneFailures(now)
 			this.lastFailureSweep = now
 		}
-		const hits = this.failuresBySource.get(ip) ?? []
-		hits.push(now)
+		const entry = this.failuresBySource.get(source) ?? { hits: [] }
+		const cutoff = now - this.sourceWindowMs
+		entry.hits = entry.hits.filter((t) => t > cutoff)
+		const wasOver = entry.hits.length >= this.maxFailuresPerSource
+		entry.hits.push(now)
+		if (entry.hits.length > this.maxFailuresPerSource) entry.hits.shift()
 		// Delete before set so Map order stays oldest-touched first — that is what
-		// makes the eviction below drop a stale address rather than an active one.
-		this.failuresBySource.delete(ip)
-		this.failuresBySource.set(ip, hits)
-		if (this.failuresBySource.size > MAX_TRACKED_SOURCES) {
+		// makes the eviction below drop a stale source rather than an active one.
+		this.failuresBySource.delete(source)
+		this.failuresBySource.set(source, entry)
+		if (this.failuresBySource.size > this.maxTrackedSources) {
 			const oldest = this.failuresBySource.keys().next().value
-			if (oldest !== undefined && oldest !== ip) this.failuresBySource.delete(oldest)
+			if (oldest !== undefined && oldest !== source) this.failuresBySource.delete(oldest)
+		}
+		const reached = !wasOver && entry.hits.length >= this.maxFailuresPerSource
+		if (reached && !this.warnedRecently(entry, now)) {
+			entry.warnedAt = now
+			this.warnOfLogin(
+				{ source, failures: entry.hits.length, windowMs: this.sourceWindowMs },
+				"Too many failed tunnel logins from one source; each connection from it now gets one attempt",
+			)
 		}
 	}
 
-	/** Drops sources whose failures have all aged out of the window. */
+	private warnedRecently(entry: SourceFailures, now: number): boolean {
+		return entry.warnedAt !== undefined && now - entry.warnedAt < this.sourceWindowMs
+	}
+
+	/**
+	 * Forgets a source's failed logins, but not that a line was written about
+	 * them: one a window is still the most the source gets.
+	 */
+	private clearFailures(source: string): void {
+		const entry = this.failuresBySource.get(source)
+		if (entry === undefined) return
+		entry.hits = []
+		if (!this.warnedRecently(entry, this.now())) this.failuresBySource.delete(source)
+	}
+
+	/** Drops sources that have nothing left inside the window. */
 	private pruneFailures(now: number): void {
 		const cutoff = now - this.sourceWindowMs
-		for (const [ip, hits] of this.failuresBySource) {
-			const kept = hits.filter((t) => t > cutoff)
-			if (kept.length === 0) this.failuresBySource.delete(ip)
-			else this.failuresBySource.set(ip, kept)
+		for (const [source, entry] of this.failuresBySource) {
+			entry.hits = entry.hits.filter((t) => t > cutoff)
+			if (entry.hits.length === 0 && !this.warnedRecently(entry, now)) this.failuresBySource.delete(source)
 		}
 	}
 
-	private recentFailures(ip: string): number {
-		const cutoff = Date.now() - this.sourceWindowMs
-		const kept = (this.failuresBySource.get(ip) ?? []).filter((t) => t > cutoff)
-		if (kept.length === 0) this.failuresBySource.delete(ip)
-		else this.failuresBySource.set(ip, kept)
-		return kept.length
+	/** Whether a source has failed to log in often enough, recently enough, for its connections to be held to one attempt. */
+	private overFailureLimit(source: string): boolean {
+		return this.recentFailures(source) >= this.maxFailuresPerSource
+	}
+
+	private recentFailures(source: string): number {
+		const entry = this.failuresBySource.get(source)
+		if (entry === undefined) return 0
+		const now = this.now()
+		const cutoff = now - this.sourceWindowMs
+		entry.hits = entry.hits.filter((t) => t > cutoff)
+		if (entry.hits.length === 0 && !this.warnedRecently(entry, now)) this.failuresBySource.delete(source)
+		return entry.hits.length
 	}
 }

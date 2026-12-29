@@ -21,10 +21,17 @@ curl -s $SIMPLEX/health
 
 | Field | Description |
 |---|---|
-| `status` | `ok`, `starting` while the setup wizard starts the filler, or `stopping` during a graceful stop. |
-| `mode` | `init` while the setup wizard is open, `operator` once the filler runs. |
+| `status` | `ok`, `starting` while the filler is starting, or `stopping` during a graceful stop. |
+| `mode` | `init` while the setup wizard is open or the filler is starting, `operator` once the filler runs. |
 | `pid` | The solver's process ID. |
 | `configEncrypted` | Present, and `true`, only when the config is encrypted on disk, as Simplex Desktop does. |
+| `proof` | Present only on a Unix socket or named pipe, when the request carries a valid nonce, as described below. |
+
+On a Unix socket or named pipe, `GET /health?nonce=N` also returns `proof`, so a client that can read the data directory can check that it is talking to the solver running there. Simplex Desktop uses it, with a fresh nonce each time, to confirm that its socket is answered by its own solver.
+
+- `N` is 16 to 128 characters, each a letter, a digit, `_` or `-`.
+- `proof` is the HMAC-SHA256, in lowercase hex, of `simplex-ui-socket-proof:` followed by `N`.
+- The key is the 32 bytes that `ui-socket.key` in the data directory holds as 64 hex characters. The solver writes that file, with mode `0600`, before it listens on the socket, and removes it when it stops.
 
 ## GET /api/status
 

@@ -3,8 +3,17 @@
 ssh2 offers diffie-hellman-group16/17/18-sha512 by default and negotiates by the client's
 preference order, which makes the algorithm an unauthenticated peer's choice. Measured on this
 machine: group14 2.2ms, group16 14.4ms, group18 107.2ms of synchronous server-side DH — on the
-same event loop that prices and fills orders, and repeatable via rekey without ever attempting
-to log in. Rate-limiting was the alternative, but the failure counter only sees login attempts,
-and a per-source connection cap would still leave the first handshake expensive. Restricting the
-offer removes the lever instead of policing it: curve25519 and the ECDH groups cover every SSH
-app anyone pairs, and group14 stays as a floor at ~2ms.
+same event loop that prices and fills orders, and a peer can ask for another exchange without ever
+attempting to log in. Rate-limiting alone is not enough: the failure counter only sees login
+attempts, and the pace and the caps on connections that have not logged in bound how many
+handshakes run, not what each one costs. Restricting the offer removes the lever instead of
+policing it.
+
+The rule that holds (`KEX_ALGORITHMS`, `COMPRESSION_ALGORITHMS` in `EmbeddedSshServer.ts`):
+
+- The server offers `curve25519-sha256`, `curve25519-sha256@libssh.org` and `ecdh-sha2-nistp256`.
+  A client that offers none of the three cannot connect.
+- A second key exchange before login ends the connection.
+- Compression is `none`, since ssh2 inflates on the same event loop.
+- `TunnelService` offers the relay the same lists (`RELAY_ALGORITHMS`): there the far side chooses
+  among what this side offers.

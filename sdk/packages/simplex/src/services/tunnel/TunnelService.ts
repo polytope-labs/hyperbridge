@@ -1,5 +1,6 @@
+import { isIP } from "node:net"
 import type { Duplex } from "node:stream"
-import ssh2, { type ClientChannel, type Client as SshClientType } from "ssh2"
+import ssh2, { type Algorithms, type ClientChannel, type Client as SshClientType } from "ssh2"
 import { getLogger } from "../Logger"
 import type {
 	TunnelConnectionDto,
@@ -10,7 +11,7 @@ import type {
 	TunnelStatusDto,
 } from "../server/dto"
 import { EmbeddedSshServer } from "./EmbeddedSshServer"
-import { fingerprintOf, TunnelKeyStore, type StoredKey } from "./keys"
+import { DEVICE_LABEL_MAX, fingerprintOf, TunnelKeyStore, type StoredKey } from "./keys"
 import { encodePairingCode, PairingCodes } from "./pairing"
 
 // ssh2 is CommonJS: named imports resolve under vitest's transform but not in
@@ -68,6 +69,32 @@ const LOCAL_FORWARD_PORT = 8686
 /** The relay ignores it and the embedded server authenticates by key, but SSH apps demand one. */
 const TUNNEL_USERNAME = "simplex"
 
+/**
+ * What this side offers the relay for key exchange and compression; ssh2's
+ * defaults stand for the rest.
+ *
+ * The far side chooses among what a client offers, so a relay could otherwise
+ * pick the most expensive exchange on the list, or turn compression on, and
+ * that work runs on the thread that prices and fills orders.
+ */
+const RELAY_ALGORITHMS: Algorithms = {
+	kex: ["curve25519-sha256", "curve25519-sha256@libssh.org", "ecdh-sha2-nistp256"],
+	compress: ["none"],
+}
+
+/** What status says when the far side ended the connection with a DISCONNECT, whatever text came with it. */
+const RELAY_CLOSED = "The relay closed the connection"
+
+/** How much of the text a DISCONNECT carried goes into the log. */
+const RELAY_TEXT_MAX = 200
+
+/**
+ * How long the embedded server goes on answering after a device is revoked.
+ * With nothing else paired a revoked device would be dropped unread, and
+ * could not tell that it is no longer paired from a solver that is offline.
+ */
+const REVOKED_DEVICE_ANSWER_MS = 10 * 60_000
+
 /** `[simplex.tunnel]` in the config file. */
 export interface TunnelConfig {
 	/**
@@ -118,6 +145,18 @@ export interface TunnelServiceOptions {
 	deliver?: (socket: Duplex, origin: { ip: string; port: number }) => boolean
 	/** Test hook: bounds the reconnect delay. */
 	maxBackoffMs?: number
+	/** Test hook: the clock the answer window after a revocation is measured on. */
+	now?: () => number
+}
+
+/** The start of a label that fits in `max`, cut between characters and never inside one. */
+function cutLabel(label: string, max: number): string {
+	let cut = ""
+	for (const char of label) {
+		if (cut.length + char.length > max) break
+		cut += char
+	}
+	return cut.trimEnd()
 }
 
 /** Parses `host[:port]`, IPv6 in brackets, default port 443. */
@@ -162,6 +201,8 @@ export class TunnelService implements TunnelControls {
 	private readonly maxBackoffMs: number
 	private config: TunnelConfig
 	private client?: SshClientType
+	/** Relay connections this side has closed itself, as distinct from ones the relay dropped. */
+	private readonly givenUp = new WeakSet<SshClientType>()
 	private state: TunnelState = "disabled"
 	private port?: number
 	private relayFingerprint?: string
@@ -174,6 +215,8 @@ export class TunnelService implements TunnelControls {
 	private pinMismatch = false
 	/** A first-contact fingerprint seen during key exchange, written only once the handshake succeeds. */
 	private pendingPin?: string
+	/** Until when a device revoked a moment ago is still answered, so that it is refused rather than dropped. */
+	private answersRevokedUntil = 0
 
 	constructor(private readonly opts: TunnelServiceOptions) {
 		this.config = { ...opts.config }
@@ -187,18 +230,59 @@ export class TunnelService implements TunnelControls {
 			pairing: {
 				accepts: (token) => this.pairingCodes.accepts(token),
 				redeem: (token, publicKey, name) => this.redeemPairingCode(token, publicKey, name),
+				withdraw: (token) => this.withdrawPairingCode(token),
 			},
 			target: opts.uiTarget,
 			deliver: (socket, origin) => (opts.deliver ? opts.deliver(socket, origin) : false),
+			deviceLabel: (fingerprint) => this.deviceLabel(fingerprint),
+			reachable: () => this.reachable(),
 		})
+	}
+
+	/**
+	 * Whether a stream is worth reading: a device is paired, a pairing code is
+	 * out, or a device was revoked in the last ten minutes and is owed its
+	 * refusal. Otherwise the embedded server reads nothing the relay hands it,
+	 * so a solver nobody is paired with does no key exchange for a stranger.
+	 */
+	private reachable(): boolean {
+		if (this.pairingCodes.outstanding() !== undefined) return true
+		if (this.now() < this.answersRevokedUntil) return true
+		try {
+			return this.keys.hasDevices()
+		} catch (err) {
+			// Asked from inside the relay client's packet handling, where an
+			// exception would drop the relay connection. A list that cannot be
+			// read authorizes nobody either.
+			this.logger.debug({ err }, "Cannot read the paired devices; tunnel streams are dropped unread")
+			return false
+		}
+	}
+
+	/** The name a paired device is listed under, for whoever logs what it does. */
+	private deviceLabel(fingerprint: string): string | undefined {
+		try {
+			return this.keys.devices().find((device) => device.fingerprint === fingerprint)?.label
+		} catch (err) {
+			// Asked as a device opens a channel, inside the relay client's packet
+			// handling. A name that cannot be read is no reason to drop the session.
+			this.logger.debug({ err }, "Cannot read the paired devices; the device goes unnamed")
+			return undefined
+		}
 	}
 
 	get relay(): string {
 		return this.config.relay?.trim() || DEFAULT_TUNNEL_RELAY
 	}
 
+	/**
+	 * Whatever the config holds under `enabled`, only a real `true` turns remote
+	 * access on. A config file can hold anything there, and a quoted "false" is
+	 * a string like any other: it must not open the solver to the internet. Left
+	 * out, it is as `enabledByDefault` says.
+	 */
 	get enabled(): boolean {
-		return this.config.enabled ?? this.opts.enabledByDefault === true
+		return this.config.enabled === undefined ? this.opts.enabledByDefault === true : this.config.enabled === true
 	}
 
 	/** Connects when enabled; a no-op otherwise. Safe to call once at boot. */
@@ -252,9 +336,9 @@ export class TunnelService implements TunnelControls {
 			// connecting reports the parse error separately.
 		}
 		// The forward has to name the address the embedded server will accept, which
-		// is the address the UI is actually bound to. Hard-coding 127.0.0.1 told the
-		// operator to open a forward that `isTarget` then refused, on every bind
-		// that was not loopback.
+		// is the address the UI is actually bound to. Naming 127.0.0.1 whatever the
+		// bind would tell the operator to open a forward that `isTarget` refuses,
+		// on every bind that is not loopback.
 		const ui = this.opts.uiTarget()
 		return {
 			host,
@@ -335,7 +419,7 @@ export class TunnelService implements TunnelControls {
 	private redeemPairingCode(token: string, publicKey: string, name: string): boolean {
 		if (!this.pairingCodes.redeem(token)) return false
 		try {
-			const device = this.keys.addDevice(name, publicKey)
+			const device = this.keys.addDevice(this.unusedLabel(name), publicKey)
 			this.logger.info(
 				{ label: device.label, fingerprint: device.fingerprint, pairingCode: true },
 				"Paired a new device for remote access",
@@ -347,14 +431,47 @@ export class TunnelService implements TunnelControls {
 		}
 	}
 
+	/**
+	 * The name a device that pairs with a code is listed under: the one it gave
+	 * for itself, or that name with the next free number when a paired device
+	 * already has it. Two phones of one model call themselves the same thing,
+	 * and the list is where their owner picks which one to revoke. A key pasted
+	 * in the dashboard is not renamed: its label is what the operator typed.
+	 */
+	private unusedLabel(name: string): string {
+		const taken = new Set(this.keys.devices().map((device) => device.label))
+		if (!taken.has(name)) return name
+		for (let number = 2; ; number++) {
+			const suffix = ` ${number}`
+			const numbered = `${cutLabel(name, DEVICE_LABEL_MAX - suffix.length)}${suffix}`
+			if (!taken.has(numbered)) return numbered
+		}
+	}
+
+	/**
+	 * Withdraws the pairing code a device that is already paired has logged in
+	 * with. Only the outstanding code: an old one presented again leaves a
+	 * newer code standing.
+	 */
+	private withdrawPairingCode(token: string): void {
+		// Spending the code is how it is withdrawn; nothing is paired with it.
+		if (!this.pairingCodes.redeem(token)) return
+		this.logger.info("Withdrew the pairing code: a device that is already paired presented it")
+	}
+
 	removeDevice(fingerprint: string): boolean {
 		const removed = this.keys.removeDevice(fingerprint)
 		if (!removed) return false
+		this.answersRevokedUntil = this.now() + REVOKED_DEVICE_ANSWER_MS
 		// Revoking blocks the next login; this ends the sessions already open on
 		// that key, which is the point of revoking a device you no longer hold.
 		const closed = this.server.disconnectDevice(fingerprint)
 		this.logger.warn({ fingerprint, closedSessions: closed }, "Revoked a remote-access device")
 		return true
+	}
+
+	private now(): number {
+		return this.opts.now ? this.opts.now() : Date.now()
 	}
 
 	private connect(): void {
@@ -376,6 +493,11 @@ export class TunnelService implements TunnelControls {
 		client.on("ready", () => {
 			this.pinOnReady(relay)
 			client.forwardIn("0.0.0.0", 0, (err, port) => {
+				// ssh2 fails a request still open when its connection closes, and a
+				// relay can answer one late. On a connection this side has given up
+				// neither says anything about remote access as it is now: it is off,
+				// or on another connection.
+				if (this.givenUp.has(client)) return
 				if (err) {
 					this.lastError = `Relay refused the port forward: ${err.message}`
 					this.logger.warn({ relay, err }, "Relay refused the port forward")
@@ -392,12 +514,34 @@ export class TunnelService implements TunnelControls {
 		})
 
 		client.on("tcp connection", (details, accept, reject) => {
-			if (this.stopped) return reject()
+			// A relay connection that has been given up goes on raising these for as
+			// long as the relay keeps it open, so only the current one is heard, and
+			// only while remote access is on.
+			if (this.stopped || this.client !== client || !this.enabled) return reject()
+			// The relay writes this string. It becomes a log field and the key the
+			// embedded server counts a source by, so it has to be an address, and
+			// one without a zone: that names an interface on the far side's own
+			// machine, and may be any text of any length.
+			if (isIP(details.srcIP) === 0 || details.srcIP.includes("%")) return reject()
 			const channel: ClientChannel = accept()
 			this.server.inject(channel, { ip: details.srcIP, port: details.srcPort })
 		})
 
 		client.on("error", (err) => {
+			// ssh2 gives an error a numeric code only when it stands for a
+			// DISCONNECT message. The text of one is the far side's to choose, and
+			// one can arrive before the host key has been checked, so it is not
+			// shown as the reason remote access is down: status gets a sentence of
+			// ours, and the log gets the start of the text under a name that says
+			// whose it is.
+			if (typeof (err as { code?: unknown }).code === "number") {
+				if (!this.pinMismatch) this.lastError = RELAY_CLOSED
+				this.logger.warn(
+					{ relay, err: RELAY_CLOSED, relayText: err.message.slice(0, RELAY_TEXT_MAX) },
+					"Tunnel connection error",
+				)
+				return
+			}
 			if (!this.pinMismatch) this.lastError = err.message
 			this.logger.warn({ relay, err: err.message }, "Tunnel connection error")
 		})
@@ -423,6 +567,7 @@ export class TunnelService implements TunnelControls {
 			keepaliveInterval: 15_000,
 			keepaliveCountMax: 3,
 			readyTimeout: 30_000,
+			algorithms: RELAY_ALGORITHMS,
 			hostVerifier: (key: Buffer) => this.verifyRelay(relay, key),
 		})
 	}
@@ -489,7 +634,15 @@ export class TunnelService implements TunnelControls {
 		// A pairing code names the port this connection leased. Once that is gone
 		// the code leads nowhere, and the next connection may be to another relay.
 		this.pairingCodes.cancel()
-		client?.end()
+		if (client) this.givenUp.add(client)
+		// destroy(), not end(): end() sends a DISCONNECT and then waits for the
+		// relay to close its half, and until it does every device session on the
+		// connection stays up.
+		client?.destroy()
+		// ssh2 leaves a socket alone once it has been ended, which a relay can
+		// bring about by sending a DISCONNECT of its own, so the sessions are
+		// closed here as well and do not depend on that socket.
+		this.server.disconnectAll()
 	}
 }
 

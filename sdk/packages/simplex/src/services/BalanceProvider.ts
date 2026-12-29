@@ -123,6 +123,9 @@ export interface BalanceProviderOptions {
  */
 export class BalanceProvider extends EventEmitter {
 	private snapshot: BalanceSnapshot = { updatedAt: null, status: "loading", chains: [], issues: [] }
+	/** The read in progress and the one waiting behind it; see {@link refresh}. */
+	private reading?: Promise<BalanceSnapshot>
+	private queued?: Promise<BalanceSnapshot>
 	private stopped = false
 	private refreshInterval?: NodeJS.Timeout
 	private hyperbridgeInterval?: NodeJS.Timeout
@@ -161,7 +164,38 @@ export class BalanceProvider extends EventEmitter {
 		return this.snapshot
 	}
 
-	async refresh(): Promise<BalanceSnapshot> {
+	/**
+	 * Re-reads every chain and resolves with the new snapshot.
+	 *
+	 * One read runs at a time, however many callers ask. A caller that arrives while
+	 * one is running waits for a single read queued behind it, shared with everyone
+	 * else who arrived meanwhile. It is not handed the running read, which may have
+	 * looked at a chain before the deposit or delegation the caller is waiting for
+	 * landed. A burst of refresh requests therefore costs two reads at most.
+	 */
+	refresh(): Promise<BalanceSnapshot> {
+		if (!this.reading) return this.beginRead()
+		// The queued read follows the running one whether that one succeeds or fails.
+		this.queued ??= this.reading.then(
+			() => this.beginRead(),
+			() => this.beginRead(),
+		)
+		return this.queued
+	}
+
+	private beginRead(): Promise<BalanceSnapshot> {
+		this.queued = undefined
+		const read = this.readChains()
+		this.reading = read
+		const settled = () => {
+			// A read queued behind this one takes the slot over when it starts.
+			if (!this.queued) this.reading = undefined
+		}
+		read.then(settled, settled)
+		return read
+	}
+
+	private async readChains(): Promise<BalanceSnapshot> {
 		const chainIds = this.options.configService.getConfiguredChainIds()
 		const issues: BalanceIssue[] = []
 		const vaultPositionsByChain = new Map<number, VaultBalancePosition[]>()

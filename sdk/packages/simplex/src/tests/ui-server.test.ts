@@ -8,11 +8,12 @@ import type { SetupDeps } from "@/services/server/setup-api"
 import { ActivityRecorder } from "@/data/recorder"
 import { PendingOpOnNonceError, SubmittedUnconfirmedError } from "@/services/submission"
 import { MemoryDataStore } from "@/data/memory"
-import { LoggerContext, type LogLevel } from "@/services/Logger"
+import { addLogSink, LoggerContext, type LogLevel } from "@/services/Logger"
 import { LogStore } from "@/services/server/LogStore"
 import type { LogRecordDto } from "@/services/server/dto"
 import type { FillerConfigFile } from "@/config/filler-toml"
 import { OrderbookRequestError } from "@/orderbook/client"
+import { LimitOrderValidationError, type CreateLimitOrderRequest } from "@/orderbook/limit-orders"
 import { SignerType } from "@/services/wallet"
 import { describe, it, expect, afterEach, vi } from "vitest"
 import { existsSync, mkdtempSync, readFileSync, writeFileSync, mkdirSync } from "fs"
@@ -22,6 +23,7 @@ import { tmpdir } from "os"
 import { dirname, join } from "path"
 import { parse } from "toml"
 import { encryptedConfigStore, isEncryptedConfig } from "@/config/storage"
+import { CREATE_REQUEST, fakeClient, limitOrderService } from "./helpers/limit-orders"
 
 /** fetch() normalizes `..` out of URLs and forbids Host, so these tests need a raw socket. */
 function rawRequest(port: number, path: string, host = "127.0.0.1"): Promise<string> {
@@ -35,6 +37,16 @@ function rawRequest(port: number, path: string, host = "127.0.0.1"): Promise<str
 		})
 		socket.on("end", () => resolve(data))
 		socket.on("error", reject)
+	})
+}
+
+/** The status of a GET carrying headers fetch() does not let a caller set, such as the Sec-Fetch-* ones. */
+function statusWithHeaders(url: string, headers: Record<string, string>): Promise<number> {
+	return new Promise((resolve, reject) => {
+		get(url, { headers, agent: false }, (res) => {
+			res.resume()
+			res.on("end", () => resolve(res.statusCode ?? 0))
+		}).on("error", reject)
 	})
 }
 
@@ -375,6 +387,28 @@ describe("UiServer (operator mode)", () => {
 		expect(await rawRequest(port, "/api/status", `127.0.0.1:${port}`)).toContain("200")
 		expect(await rawRequest(port, "/api/status", `127.0.0.2:${port}`)).toContain("200")
 		expect(await rawRequest(port, "/api/status", "localhost")).toContain("200")
+	})
+
+	it("refuses API requests a browser sends on behalf of another site", async () => {
+		const balances = Object.assign(testBalanceSource(), {
+			refresh: vi.fn().mockResolvedValue({ updatedAt: 456, status: "fresh", chains: [], issues: [] }),
+		}) as unknown as OperatorContext["balances"] & { refresh: ReturnType<typeof vi.fn> }
+		const { base } = await startServer({ balances })
+
+		// What a browser sends for a page on another site, or on another port of this machine.
+		for (const site of ["cross-site", "same-site"]) {
+			expect(await statusWithHeaders(`${base}/api/balances?refresh=1`, { "Sec-Fetch-Site": site })).toBe(403)
+		}
+		expect(balances.refresh).not.toHaveBeenCalled()
+
+		// The dashboard's own pages and an address typed into the browser are served.
+		expect(await statusWithHeaders(`${base}/api/balances?refresh=1`, { "Sec-Fetch-Site": "same-origin" })).toBe(200)
+		expect(await statusWithHeaders(`${base}/api/status`, { "Sec-Fetch-Site": "none" })).toBe(200)
+		// So is a client that is not a browser, which sends no such header.
+		expect(await statusWithHeaders(`${base}/api/status`, {})).toBe(200)
+		// A link from another site still opens the dashboard, and the health check still answers.
+		expect(await statusWithHeaders(`${base}/`, { "Sec-Fetch-Site": "cross-site" })).toBe(200)
+		expect(await statusWithHeaders(`${base}/health`, { "Sec-Fetch-Site": "cross-site" })).toBe(200)
 	})
 
 	it("forbids framing on every response, including rejections", async () => {
@@ -979,6 +1013,258 @@ describe("UiServer (operator mode)", () => {
 		// traversal is blocked (fetch normalizes ../, so send the raw path over a socket)
 		const traversal = await rawRequest(port, "/../secret.txt")
 		expect(traversal).toContain("403")
+	})
+
+	// A create stores an order each time it runs, and two orders rest on the same
+	// balance. A client that cannot tell whether its request arrived names it with a
+	// `requestId` and sends it again.
+	describe("creating a limit order", () => {
+		let stopLogs: (() => void) | undefined
+
+		afterEach(() => {
+			stopLogs?.()
+			stopLogs = undefined
+			vi.restoreAllMocks()
+		})
+
+		/** What a create is answered with: the stored order and what became of its posting. */
+		const posted = (id: string) => ({ order: { id, status: "open" }, result: { kind: "accepted" } })
+
+		/** A controller that stores a new order each time it is asked. */
+		function numbered() {
+			let made = 0
+			return vi.fn(async (_request: CreateLimitOrderRequest) => posted(`order-${++made}`))
+		}
+
+		async function creating(create: (request: CreateLimitOrderRequest) => Promise<unknown>) {
+			const { base } = await startServer({
+				limitOrders: { create } as unknown as OperatorContext["limitOrders"],
+			})
+			const send = (body: unknown) =>
+				fetch(`${base}/api/limit-orders`, {
+					method: "POST",
+					headers: { "Content-Type": "application/json", ...CSRF },
+					body: JSON.stringify(body),
+				})
+			/** The id of the order a create was answered with. */
+			const orderOf = async (body: unknown) => {
+				const res = await send(body)
+				expect(res.status).toBe(200)
+				return ((await res.json()) as { order: { id: string } }).order.id
+			}
+			return { send, orderOf }
+		}
+
+		/** Resolves once the server has answered `count` creates from what it remembered. */
+		function repeatsAnswered() {
+			let repeats = 0
+			stopLogs = addLogSink({
+				write(line) {
+					if (JSON.parse(line).msg === "Limit order create sent again; answering with the first one's result") {
+						repeats++
+					}
+				},
+			})
+			return (count: number) => vi.waitFor(() => expect(repeats).toBe(count))
+		}
+
+		it("runs every create that carries no requestId", async () => {
+			const create = numbered()
+			const { orderOf } = await creating(create)
+
+			expect(await orderOf(CREATE_REQUEST)).toBe("order-1")
+			expect(await orderOf(CREATE_REQUEST)).toBe("order-2")
+			expect(create).toHaveBeenLastCalledWith(CREATE_REQUEST)
+		})
+
+		it("answers a create sent again with the order the first one stored", async () => {
+			const create = numbered()
+			const { send } = await creating(create)
+
+			const first = await send({ ...CREATE_REQUEST, requestId: "request-0001" })
+			// The same fields written in another order are the same request.
+			const again = await send(
+				Object.fromEntries(Object.entries({ ...CREATE_REQUEST, requestId: "request-0001" }).reverse()),
+			)
+
+			expect([first.status, again.status]).toEqual([200, 200])
+			expect(await again.json()).toEqual(posted("order-1"))
+			expect(await first.json()).toEqual(posted("order-1"))
+			expect(create).toHaveBeenCalledTimes(1)
+			// The id names the request and is no part of the order that is created.
+			expect(create).toHaveBeenCalledWith(CREATE_REQUEST)
+		})
+
+		it("makes a create sent again wait for the first while it is being handled", async () => {
+			let finish: (answer: unknown) => void = () => {}
+			const create = vi.fn(
+				(_request: CreateLimitOrderRequest) =>
+					new Promise<unknown>((resolve) => {
+						finish = resolve
+					}),
+			)
+			const { send } = await creating(create)
+			const repeats = repeatsAnswered()
+
+			const first = send({ ...CREATE_REQUEST, requestId: "request-0002" })
+			await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(1))
+			const second = send({ ...CREATE_REQUEST, requestId: "request-0002" })
+			// The second has arrived, and the first has still not been answered.
+			await repeats(1)
+			expect(create).toHaveBeenCalledTimes(1)
+
+			finish(posted("only"))
+			const answers = await Promise.all([first, second])
+			expect(answers.map((res) => res.status)).toEqual([200, 200])
+			expect(await Promise.all(answers.map((res) => res.json()))).toEqual([posted("only"), posted("only")])
+			expect(create).toHaveBeenCalledTimes(1)
+		})
+
+		it("gives a create that waited the first one's refusal, and runs the next", async () => {
+			let refuse: (reason: unknown) => void = () => {}
+			const create = vi
+				.fn<(request: CreateLimitOrderRequest) => Promise<unknown>>()
+				.mockImplementationOnce(
+					() =>
+						new Promise((_resolve, reject) => {
+							refuse = reject
+						}),
+				)
+				.mockResolvedValueOnce(posted("corrected"))
+			const { send, orderOf } = await creating(create)
+			const repeats = repeatsAnswered()
+
+			const first = send({ ...CREATE_REQUEST, requestId: "request-0003" })
+			await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(1))
+			const second = send({ ...CREATE_REQUEST, requestId: "request-0003" })
+			await repeats(1)
+
+			refuse(new LimitOrderValidationError("amountOut is below the dust floor"))
+			for (const res of await Promise.all([first, second])) {
+				expect(res.status).toBe(400)
+				expect(await res.json()).toEqual({ error: "amountOut is below the dust floor" })
+			}
+			// Nothing was stored, so the id is free for the request once it is put right.
+			expect(await orderOf({ ...CREATE_REQUEST, amountOut: "2000000", requestId: "request-0003" })).toBe(
+				"corrected",
+			)
+			expect(create).toHaveBeenCalledTimes(2)
+		})
+
+		it("refuses a requestId that is not 8 to 64 letters, digits, '_' or '-'", async () => {
+			const create = numbered()
+			const { send, orderOf } = await creating(create)
+
+			const refused = [
+				"",
+				"short-7",
+				"x".repeat(65),
+				"has a space",
+				"slash/123456",
+				"dot.1234567",
+				12345678,
+				null,
+				["request-0001"],
+			]
+			for (const requestId of refused) {
+				const res = await send({ ...CREATE_REQUEST, requestId })
+				expect({ requestId, status: res.status }).toEqual({ requestId, status: 400 })
+				expect(await res.json()).toEqual({
+					error: "requestId must be 8 to 64 characters, each a letter, a digit, '_' or '-'",
+				})
+			}
+			expect(create).not.toHaveBeenCalled()
+
+			// The shortest and the longest that are taken.
+			expect(await orderOf({ ...CREATE_REQUEST, requestId: "aZ09_-aZ" })).toBe("order-1")
+			expect(await orderOf({ ...CREATE_REQUEST, requestId: "x".repeat(64) })).toBe("order-2")
+		})
+
+		it("does not remember a create that stored nothing", async () => {
+			const create = vi
+				.fn<(request: CreateLimitOrderRequest) => Promise<unknown>>()
+				.mockRejectedValueOnce(new LimitOrderValidationError("amountOut is below the dust floor"))
+				.mockRejectedValueOnce(new OrderbookRequestError("offline"))
+				.mockResolvedValueOnce(posted("third"))
+			const { send, orderOf } = await creating(create)
+			const request = { ...CREATE_REQUEST, requestId: "request-0004" }
+
+			expect((await send(request)).status).toBe(400)
+			expect((await send(request)).status).toBe(502)
+			expect(await orderOf(request)).toBe("third")
+			// That one stored its order, so from here on the id is answered from memory.
+			expect(await orderOf(request)).toBe("third")
+			expect(create).toHaveBeenCalledTimes(3)
+		})
+
+		it("stores one order when the first create failed after storing it and is sent again", async () => {
+			// The real service, with a signer that does not answer: the row is written and
+			// then the posting fails, so the caller is told of a failure and the order exists.
+			const { service, store } = limitOrderService(fakeClient([]))
+			const internals = service as unknown as { contractService: { prepareLimitOrderUserOp: () => Promise<never> } }
+			internals.contractService.prepareLimitOrderUserOp = async () => {
+				throw new Error("the signer did not answer")
+			}
+			const { send } = await creating((request) => service.create(request))
+			const request = { ...CREATE_REQUEST, requestId: "request-0005" }
+
+			const first = await send(request)
+			expect(first.status).toBe(500)
+			expect(await store.list()).toHaveLength(1)
+
+			// The same failure again, and nothing new stored.
+			const again = await send(request)
+			expect(again.status).toBe(500)
+			expect(await again.json()).toEqual(await first.json())
+			expect(await store.list()).toHaveLength(1)
+
+			// Without the id there is nothing to tell the two apart, and each is stored.
+			expect((await send(CREATE_REQUEST)).status).toBe(500)
+			expect(await store.list()).toHaveLength(2)
+		})
+
+		it("takes the same requestId with other order fields as another order, and remembers both", async () => {
+			const create = numbered()
+			const { orderOf } = await creating(create)
+			const one = { ...CREATE_REQUEST, requestId: "request-0006" }
+			const other = { ...CREATE_REQUEST, amountOut: "1600000", requestId: "request-0006" }
+
+			expect(await orderOf(one)).toBe("order-1")
+			expect(await orderOf(other)).toBe("order-2")
+			expect(await orderOf(other)).toBe("order-2")
+			// The second did not take the first one's place: each is answered from memory.
+			expect(await orderOf(one)).toBe("order-1")
+			expect(create).toHaveBeenCalledTimes(2)
+		})
+
+		it("forgets a create ten minutes after it was answered", async () => {
+			const create = numbered()
+			const { orderOf } = await creating(create)
+			const request = { ...CREATE_REQUEST, requestId: "request-0007" }
+			const answeredAt = 1_800_000_000_000
+			const now = vi.spyOn(Date, "now").mockReturnValue(answeredAt)
+
+			expect(await orderOf(request)).toBe("order-1")
+			now.mockReturnValue(answeredAt + 10 * 60 * 1000 - 1)
+			expect(await orderOf(request)).toBe("order-1")
+			now.mockReturnValue(answeredAt + 10 * 60 * 1000)
+			expect(await orderOf(request)).toBe("order-2")
+		})
+
+		it("remembers 256 creates and drops the oldest for the next", async () => {
+			const create = numbered()
+			const { orderOf } = await creating(create)
+			const named = (n: number) => ({ ...CREATE_REQUEST, requestId: `request-${String(n).padStart(4, "0")}` })
+
+			for (let n = 1; n <= 257; n++) expect(await orderOf(named(n))).toBe(`order-${n}`)
+
+			// The newest 256 are answered from memory.
+			expect(await orderOf(named(2))).toBe("order-2")
+			expect(await orderOf(named(257))).toBe("order-257")
+			expect(create).toHaveBeenCalledTimes(257)
+			// The first was dropped to make room for the last, so it runs again.
+			expect(await orderOf(named(1))).toBe("order-258")
+		})
 	})
 
 	/** Two chain rows aligned with the operator's running chain ids. */

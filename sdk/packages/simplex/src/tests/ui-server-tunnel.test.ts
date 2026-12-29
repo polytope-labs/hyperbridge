@@ -1,18 +1,70 @@
 import { describe, it, expect, afterEach, vi } from "vitest"
 import { EventEmitter } from "node:events"
-import { mkdtempSync, readFileSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync } from "node:fs"
+import { request as httpRequest } from "node:http"
+import { createServer as createNetServer, connect as netConnect, type Socket } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { parse } from "toml"
 import { UiServer, type OperatorContext } from "@/services/server/UiServer"
+import { markDevice, type TunnelDevice } from "@/services/server/http-util"
+import type { SetupDeps } from "@/services/server/setup-api"
 import type { TunnelControls } from "@/services/tunnel/TunnelService"
 import type { TunnelStatusDto } from "@/services/server/dto"
 import type { FillerConfigFile } from "@/config/filler-toml"
 import { ActivityRecorder } from "@/data/recorder"
 import { MemoryDataStore } from "@/data/memory"
+import { addLogSink } from "@/services/Logger"
 import { SignerType } from "@/services/wallet"
 
 const CSRF = { "X-Simplex-UI": "1", "Content-Type": "application/json" }
+
+const PHONE: TunnelDevice = { fingerprint: "SHA256:phone", label: "Phone" }
+
+/**
+ * One request over a channel handed to the server the way the tunnel hands one
+ * in: a real TCP pair whose server end is named for a paired device and given to
+ * `accept()`, which is what marks it as tunnelled.
+ */
+async function tunnelRequest(
+	server: UiServer,
+	path: string,
+	opts: { method?: string; headers?: Record<string, string>; body?: string } = {},
+): Promise<{ status: number; body: string }> {
+	const pairer = createNetServer()
+	await new Promise<void>((resolve) => pairer.listen(0, "127.0.0.1", () => resolve()))
+	const { port } = pairer.address() as { port: number }
+	const accepted = new Promise<Socket>((resolve) => pairer.once("connection", resolve))
+	const client = netConnect(port, "127.0.0.1")
+	await new Promise<void>((resolve, reject) => {
+		client.once("connect", () => resolve())
+		client.once("error", reject)
+	})
+	const channel = await accepted
+	pairer.close()
+	markDevice(channel, PHONE)
+	if (!server.accept(channel)) throw new Error("The UI server is not listening")
+	return new Promise((resolve, reject) => {
+		const req = httpRequest(
+			{
+				createConnection: () => client,
+				path,
+				method: opts.method ?? "GET",
+				headers: { Host: "127.0.0.1", ...opts.headers },
+			},
+			(res) => {
+				let body = ""
+				res.setEncoding("utf8")
+				res.on("data", (chunk: string) => {
+					body += chunk
+				})
+				res.on("end", () => resolve({ status: res.statusCode ?? 0, body }))
+			},
+		)
+		req.on("error", reject)
+		req.end(opts.body)
+	})
+}
 
 /** An in-memory tunnel: records what the UI asked for, no sockets. */
 function fakeTunnel(): TunnelControls & {
@@ -282,5 +334,175 @@ describe("UiServer remote-access routes", () => {
 		expect(invalid.status).toBe(400)
 		expect(((await invalid.json()) as { error: string }).error).toMatch(/Not a valid/)
 		expect((await (await fetch(`${base}/api/tunnel`)).json()).devices).toHaveLength(0)
+	})
+})
+
+// A paired device reaches the same API as the dashboard on the machine, so what it
+// changes is logged against it by name.
+describe("UiServer requests from a paired device", () => {
+	let server: UiServer | undefined
+	let stopLogs: (() => void) | undefined
+	afterEach(() => {
+		stopLogs?.()
+		stopLogs = undefined
+		server?.stop()
+		server = undefined
+	})
+
+	async function start(overrides: Partial<OperatorContext> = {}, deps?: SetupDeps) {
+		const operator = Object.assign(operatorContext(), overrides)
+		const running = new UiServer({ mode: "operator", operator, deps })
+		server = running
+		const port = await running.start(0)
+		return { ui: running, base: `http://127.0.0.1:${port}`, operator }
+	}
+
+	/** What the process logs from here on, parsed, so a case can read a line's fields. */
+	function captureLogs(): Array<Record<string, unknown>> {
+		const lines: Array<Record<string, unknown>> = []
+		stopLogs = addLogSink({
+			write(line) {
+				lines.push(JSON.parse(line))
+			},
+		})
+		return lines
+	}
+
+	it("logs each change a paired device asks for with the device, the route and the answer", async () => {
+		const { ui, base } = await start()
+		const lines = captureLogs()
+		const changes = () => lines.filter((line) => line.msg === "Change requested from a paired device")
+
+		// Reading logs nothing, and neither does a change made on the machine itself.
+		expect((await tunnelRequest(ui, "/api/status")).status).toBe(200)
+		expect((await fetch(`${base}/api/pause`, { method: "POST", headers: CSRF })).status).toBe(200)
+
+		const paused = await tunnelRequest(ui, "/api/pause?note=query-marker", {
+			method: "POST",
+			headers: { ...CSRF, "X-Note": "header-marker" },
+			body: JSON.stringify({ note: "body-marker" }),
+		})
+		expect(paused.status).toBe(200)
+		await vi.waitFor(() => expect(changes()).toHaveLength(1))
+		expect(changes()[0]).toMatchObject({
+			level: 30,
+			device: PHONE,
+			method: "POST",
+			path: "/api/pause",
+			status: 200,
+		})
+		// The route and the answer only: no query string, no header, no body.
+		expect(Object.keys(changes()[0]).sort()).toEqual(
+			["device", "hostname", "level", "method", "moduleTag", "msg", "path", "pid", "status", "time"].sort(),
+		)
+		expect(JSON.stringify(changes()[0])).not.toContain("marker")
+
+		// A request the server refuses is logged too, with the status that refused it.
+		const refused = await tunnelRequest(ui, "/api/pause", { method: "POST" })
+		expect(refused.status).toBe(403)
+		await vi.waitFor(() => expect(changes()).toHaveLength(2))
+		expect(changes()[1]).toMatchObject({ device: PHONE, method: "POST", path: "/api/pause", status: 403 })
+	})
+
+	it("names the device on the lines that record a settings change", async () => {
+		const context = operatorContext()
+		context.config.chains = [{ rpcUrls: ["https://base.example"] }]
+		const { ui, base } = await start({ config: context.config, chains: [8453] })
+		const lines = captureLogs()
+		const logged = (msg: string) => lines.filter((line) => line.msg === msg)
+		const vaults = [{ chain: "EVM-8453", vault: "0xC768c589647798a6EE01A91FdE98EF2ed046DBD6" }]
+		const json = (body: unknown) => ({ method: "PUT", headers: CSRF, body: JSON.stringify(body) })
+
+		// Started without a vault, so the set is saved for the next start. That is a
+		// change like any other and is logged as one.
+		const saved = await tunnelRequest(ui, "/api/vault", json({ vaults }))
+		expect(JSON.parse(saved.body)).toEqual({ applied: false, restartNeeded: true, persisted: true })
+		expect(logged("Vault treasury saved from the UI for the next start")).toEqual([
+			expect.objectContaining({ level: 40, vaultCount: 1, device: PHONE }),
+		])
+
+		const chains = await tunnelRequest(
+			ui,
+			"/api/chains",
+			json({ chains: [{ chainId: 8453, rpcUrls: ["https://base.example"] }] }),
+		)
+		expect(chains.status).toBe(200)
+		expect(logged("Chain set updated by operator")).toEqual([
+			expect.objectContaining({ chains: [8453], removed: [], device: PHONE }),
+		])
+
+		// The same change made on the machine itself carries no device.
+		expect((await fetch(`${base}/api/vault`, json({ vaults }))).status).toBe(200)
+		const local = logged("Vault treasury saved from the UI for the next start")[1]
+		expect(local).toMatchObject({ vaultCount: 1 })
+		expect(local).not.toHaveProperty("device")
+	})
+
+	it("names the device when it changes the vault set of a running vault", async () => {
+		const reconfigure = vi.fn().mockResolvedValue(undefined)
+		const { ui } = await start({ vault: { sweepNow: vi.fn(), redeemAll: vi.fn(), reconfigure } })
+		const lines = captureLogs()
+		const vaults = [{ chain: "EVM-8453", vault: "0xC768c589647798a6EE01A91FdE98EF2ed046DBD6" }]
+
+		const updated = await tunnelRequest(ui, "/api/vault", {
+			method: "PUT",
+			headers: CSRF,
+			body: JSON.stringify({ vaults }),
+		})
+		expect(JSON.parse(updated.body)).toEqual({ applied: true, restartNeeded: false, persisted: true })
+		expect(reconfigure).toHaveBeenCalledWith(vaults, undefined)
+		expect(lines.filter((line) => line.msg === "Vault treasury updated from the UI")).toEqual([
+			expect.objectContaining({ vaultCount: 1, device: PHONE }),
+		])
+	})
+
+	it("lets a paired device read remote access and refuses every change to it", async () => {
+		const tunnel = fakeTunnel()
+		// Connected, with one device paired: every request below would succeed on the machine itself.
+		tunnel.enabled = true
+		tunnel.devices.push("Phone")
+		const { ui, base, operator } = await start({ tunnel })
+
+		const status = await tunnelRequest(ui, "/api/tunnel")
+		expect(status.status).toBe(200)
+		expect(JSON.parse(status.body)).toMatchObject({ enabled: true, state: "connected", readOnly: true })
+
+		const changes: Array<{ method: string; path: string; body?: unknown }> = [
+			{ method: "PUT", path: "/api/tunnel", body: { enabled: false } },
+			{ method: "POST", path: "/api/tunnel/pairing" },
+			{ method: "DELETE", path: "/api/tunnel/pairing" },
+			{ method: "POST", path: "/api/tunnel/devices", body: { label: "second", publicKey: "ssh-ed25519 AAAAown" } },
+			{ method: "POST", path: "/api/tunnel/devices/revoke", body: { fingerprint: "SHA256:dev0" } },
+		]
+		for (const { method, path, body } of changes) {
+			const res = await tunnelRequest(ui, path, {
+				method,
+				headers: CSRF,
+				body: body === undefined ? undefined : JSON.stringify(body),
+			})
+			expect({ method, path, status: res.status }).toEqual({ method, path, status: 403 })
+			expect(JSON.parse(res.body)).toEqual({
+				error: "Remote access can only be changed from the machine running Simplex",
+			})
+		}
+		expect(tunnel.configure).not.toHaveBeenCalled()
+		expect(tunnel.offerPairing).not.toHaveBeenCalled()
+		expect(tunnel.cancelPairing).not.toHaveBeenCalled()
+		expect(tunnel.addDevice).not.toHaveBeenCalled()
+		expect(tunnel.removeDevice).not.toHaveBeenCalled()
+		expect(tunnel).toMatchObject({ calls: [], enabled: true, devices: ["Phone"] })
+		expect(existsSync(operator.configPath)).toBe(false)
+
+		// On the machine itself the same status is not read-only.
+		expect(await (await fetch(`${base}/api/tunnel`)).json()).toMatchObject({ readOnly: false })
+	})
+
+	it("applies the cross-site rule to a paired device's browser too", async () => {
+		const { ui } = await start()
+		const crossSite = await tunnelRequest(ui, "/api/status", { headers: { "Sec-Fetch-Site": "cross-site" } })
+		expect(crossSite.status).toBe(403)
+		expect(JSON.parse(crossSite.body)).toEqual({ error: "Cross-site requests are not allowed" })
+		const ownPage = await tunnelRequest(ui, "/api/status", { headers: { "Sec-Fetch-Site": "same-origin" } })
+		expect(ownPage.status).toBe(200)
 	})
 })

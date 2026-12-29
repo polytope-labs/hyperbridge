@@ -1,0 +1,79 @@
+# 2026-12-29 — Tunnel limits, paired-device requests and the UI socket proof
+
+Pairing is in `2026-12-28-pair-a-device-by-scanning-a-code.md`. This note covers the rest of remote
+access, the dashboard API and the UI socket.
+
+## Tunnel connections that have not logged in
+
+`EmbeddedSshServer.inject` decides whether a stream the relay hands over is read. A stream it turns
+away is destroyed unread: no key exchange is done for it.
+
+| Limit | Value | `EmbeddedSshServerOptions` |
+| --- | --- | --- |
+| Streams read, all sources | a burst of 120, then 10 a second | `streamBurst`, `streamsPerSecond` |
+| Streams read, one source | a burst of 60, then 1 a second | `streamBurstPerSource`, `streamsPerSecondPerSource` |
+| Open and not logged in | 64 in all, 8 from one source | `maxUnauthenticated`, `maxUnauthenticatedPerSource` |
+| Time to log in | 30 seconds | `authTimeoutMs` |
+| Failed logins on one connection | 3 | `maxAuthFailures` |
+| Failed logins from one source | 10 in ten minutes | `maxFailuresPerSource`, `sourceWindowMs` |
+
+- A source is an IPv4 address, or the first 64 bits of an IPv6 address (`sourceOf`).
+- A source at its failed-login limit is still read: each of its connections gets one attempt and
+  10 seconds (`strictAuthTimeoutMs`). A login that succeeds clears its count.
+- A second key exchange before login ends the connection.
+- With no device paired, no pairing code out and no device revoked in the last ten minutes, every
+  stream is dropped unread (`TunnelService.reachable`). For those ten minutes
+  (`REVOKED_DEVICE_ANSWER_MS`) a revoked device's login is read and refused.
+- Streams dropped for the pace or a cap are counted in one warn line a minute at most,
+  `Dropping tunnel streams unread`. Refused logins are written at warn at most 20 times a minute
+  from all sources together; the rest go to debug and are counted as `heldBack` on
+  `Too many refused tunnel logins to say each at warn; the rest are at debug`.
+
+## Device keys and the tunnel switch
+
+- A device key is `ssh-ed25519`, `ecdsa-sha2-nistp256`, `ecdsa-sha2-nistp384` or
+  `ecdsa-sha2-nistp521` (`deviceKeyRefusal` in `services/tunnel/keys.ts`). RSA and DSA keys are
+  refused whatever their length. The rule holds for a pasted key and at every login, so a line in
+  `authorized_keys` with another kind of key, such as an RSA key that was paired before, is listed
+  and cannot log in.
+- `[simplex.tunnel] enabled` is `true` or `false`. `validateConfig` refuses anything else, such as
+  a quoted `"true"`: `simplex.tunnel.enabled must be true or false; got the string "true"`.
+
+## Requests from a paired device
+
+- A tunnelled connection carries its device, `{ fingerprint, label }`, beside its provenance
+  (`markDevice`, `deviceOf` in `services/server/http-util.ts`).
+- Each request from one that is not a `GET` or `HEAD` is logged at info as it ends, refused or not:
+  `Change requested from a paired device` with `device`, `method`, `path` and `status`. Bodies and
+  headers are not logged.
+
+## Dashboard API
+
+- **Cross-site rule.** A request to a path under `/api/` whose `Sec-Fetch-Site` header is neither
+  `same-origin` nor `none` is answered `403` `Cross-site requests are not allowed`. Requests
+  without the header, static paths, `/health` and socket connections are not checked.
+- **`requestId` on `POST /api/limit-orders`.** Optional: 8 to 64 characters, each a letter, a digit,
+  `_` or `-`. A repeat with the same id and the same order fields gets the first answer and stores
+  nothing, while the first is being handled and for ten minutes after it is answered. Every check
+  that can refuse a create runs before the order is stored, and a create that stored nothing is not
+  remembered, so a corrected request can reuse the id. At most 256 are remembered, in memory only.
+- **One read at a time.** `GET /api/balances?refresh=1` (`BalanceProvider.refresh`) and the trigger
+  check behind `GET /api/rebalancing` (`RebalancingService.checkRebalanceTriggers`) each run one at
+  a time. Callers that arrive during a run share a single run queued behind it.
+
+## UI socket proof
+
+A socket path or pipe name says where a solver listens, not which process answers there.
+
+- A solver started with `--ui-socket` writes 32 random bytes, as 64 hex characters, to
+  `ui-socket.key` in its data directory (`--data-dir`, or `.simplex-data`) before it binds: mode
+  `0600`, renamed into place. A start that cannot write the file fails. The file is removed with
+  the socket on stop.
+- `GET /health?nonce=<nonce>` on the socket, with a nonce of 16 to 128 characters from
+  `A-Z a-z 0-9 _ -`, adds `proof`: the hex HMAC-SHA256 of `simplex-ui-socket-proof:` followed by the
+  nonce, keyed with those bytes. A TCP or tunnelled request gets no `proof`.
+- The desktop shell sends a fresh nonce with every probe and attaches only to an endpoint whose
+  proof matches the file. An answer with no `proof` is accepted only on a socket file the current
+  user owns, and never on a Windows pipe. Any other endpoint that answers counts as occupied: the
+  shell starts no solver over it, and while a status poll finds it so, the window's `/health` and
+  `/api/*` requests are rejected.

@@ -102,6 +102,22 @@ const AUTHORIZE_HEARTBEAT_SIGNER_TYPES = {
  */
 export class LimitOrderValidationError extends Error {}
 
+/** Errors a create threw once its row was written, with the row each one left. */
+const STORED_BEFORE_FAILING = new WeakMap<object, LimitOrder>()
+
+/**
+ * The order {@link LimitOrderService.create} had already stored when it threw
+ * `err`, if it had stored one.
+ *
+ * A create is refused before its row is written, so most failures leave nothing.
+ * Posting comes after, and a signer or an RPC that does not answer fails there:
+ * the row stays, to be posted again, and the error is marked with it. A caller
+ * that would send the request again reads this to know the order already exists.
+ */
+export function orderStoredBefore(err: unknown): LimitOrder | undefined {
+	return typeof err === "object" && err !== null ? STORED_BEFORE_FAILING.get(err) : undefined
+}
+
 /**
  * One limit order as the operator states it: what simplex takes in, and what it
  * pays out for that.
@@ -252,9 +268,11 @@ export class LimitOrderService {
 	 *
 	 * Everything the orderbook would refuse for is checked first, so a rejection
 	 * that does come back is either a race with the server's own limits or a bug
-	 * in what we encode. The one check that can cost a transaction, 7702
-	 * delegation, runs before the row is written: the orderbook deletes an
-	 * undelegated solver's orders outright, so posting without it achieves nothing.
+	 * in what we encode. Every check that can refuse the request runs before the
+	 * row is written, so a refusal always means nothing was stored. That includes
+	 * the one that can cost a transaction, 7702 delegation: the orderbook deletes
+	 * an undelegated solver's orders outright, so posting without it achieves
+	 * nothing.
 	 */
 	async create(given: CreateLimitOrderRequest): Promise<PostedLimitOrder> {
 		const limits = await this.limits()
@@ -281,6 +299,15 @@ export class LimitOrderService {
 			amountOut,
 		})
 
+		// Amounts far enough apart imply a rate that rounds to zero. Nothing can be
+		// signed or priced at one, and the op builder would say so only once the row
+		// exists.
+		if (price <= 0n) {
+			throw new LimitOrderValidationError(
+				"amountIn is too large against amountOut: the rate they imply rounds to zero",
+			)
+		}
+
 		// A same-asset fill hands back the same token it took in, so anything above
 		// par pays out more than it receives. That is the rule the curves expressed
 		// as ask-only and priced below par.
@@ -289,6 +316,11 @@ export class LimitOrderService {
 				`A ${request.tokenIn} for ${request.tokenIn} order must pay out no more than it takes in`,
 			)
 		}
+
+		// The posting is signed for the fill chain's EntryPoint, so a chain without
+		// one is refused here and not when the row is posted. A same-asset order is
+		// never posted and needs none.
+		if (!sameAsset) this.entryPointFor(request.fillChain)
 
 		await this.assertWalletCanPay(request.tokenOut, request.fillChain, amountOut)
 
@@ -329,7 +361,14 @@ export class LimitOrderService {
 			this.logger.info({ id: stored.id, symbol: book.base }, "Same-asset limit order stored; nothing to post")
 			return { order: stored, result: { kind: "unposted" } }
 		}
-		return this.post(stored)
+		try {
+			return await this.post(stored)
+		} catch (err) {
+			// Nothing refuses the request from here on, so this is the posting itself
+			// failing. The row stays, and the error says so: see `orderStoredBefore`.
+			if (typeof err === "object" && err !== null) STORED_BEFORE_FAILING.set(err, stored)
+			throw err
+		}
 	}
 
 	/**

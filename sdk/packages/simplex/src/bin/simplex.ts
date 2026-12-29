@@ -435,6 +435,8 @@ addRunOptions(program.command("run", { isDefault: true }))
 						configEncrypted: Boolean(protectedStore),
 						version: packageJson.version,
 						uiDistDir: resolveUiDistDir(),
+						// Where the server writes the key it proves itself with on the socket.
+						dataDir: resolveDataDir(options.dataDir),
 					})
 					server.setStartState("starting")
 					uiServer = server
@@ -520,6 +522,8 @@ addRunOptions(program.command("run", { isDefault: true }))
 				configEncrypted: Boolean(protectedStore),
 				version: packageJson.version,
 				uiDistDir: resolveUiDistDir(),
+				// Used only when the wizard is served on a socket, for the key it proves itself with.
+				dataDir: resolveDataDir(options.dataDir),
 				setup: {
 					configPath: outputPath,
 					writeConfigFile: protectedStore?.write,

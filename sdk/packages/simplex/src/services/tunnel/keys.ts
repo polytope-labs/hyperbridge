@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import ssh2 from "ssh2"
+import ssh2, { type ParsedKey } from "ssh2"
 
 // ssh2 is CommonJS: named imports resolve under vitest's transform but not in
 // the ESM binary, where Node cannot see them statically.
@@ -76,6 +76,31 @@ export function fingerprintOfKeyText(keyText: string): string {
 	return fingerprintOf(parsed.getPublicSSH())
 }
 
+/** The keys a device may hold, as an error message names them. */
+export const ACCEPTED_DEVICE_KEYS = "ssh-ed25519, ecdsa-sha2-nistp256, ecdsa-sha2-nistp384 or ecdsa-sha2-nistp521"
+
+/**
+ * What a key is, when it is one a device may not use; undefined when it may.
+ *
+ * One rule for the key an operator pastes and the key a login presents, so a
+ * key that can be paired can log in and no other can. A device key is Ed25519
+ * or ECDSA. ssh2 also reads RSA and DSA keys, and neither opens the dashboard,
+ * whatever its length.
+ */
+export function deviceKeyRefusal(key: ParsedKey): string | undefined {
+	switch (key.type) {
+		case "ssh-ed25519":
+		case "ecdsa-sha2-nistp256":
+		case "ecdsa-sha2-nistp384":
+		case "ecdsa-sha2-nistp521":
+			return undefined
+		case "ssh-rsa":
+			return "an RSA key"
+		default:
+			return `an ${key.type} key`
+	}
+}
+
 /**
  * Everything the tunnel keeps under `<dataDir>/tunnel/`: the operator key
  * (simplex → relay, the port identity), the host key the phone pins, the
@@ -103,10 +128,24 @@ export class TunnelKeyStore {
 	}
 
 	devices(): DeviceRecord[] {
+		return this.readDevices()
+	}
+
+	/**
+	 * Whether any device is paired. Asked for every stream the tunnel hands
+	 * over, so it stops at the first key it can read.
+	 */
+	hasDevices(): boolean {
+		return this.readDevices(1).length > 0
+	}
+
+	/** The paired devices in file order, at most `limit` of them. */
+	private readDevices(limit = Number.POSITIVE_INFINITY): DeviceRecord[] {
 		const path = join(this.dir, "authorized_keys")
 		if (!existsSync(path)) return []
 		const records: DeviceRecord[] = []
 		for (const raw of readFileSync(path, "utf8").split("\n")) {
+			if (records.length >= limit) break
 			const line = raw.trim()
 			if (!line || line.startsWith("#")) continue
 			const [type, blob, ...comment] = line.split(/\s+/)
@@ -239,17 +278,20 @@ function parseDeviceComment(comment: string): { label: string; addedAt: number }
  * Validates a pasted public key and returns it as `<type> <base64>`, dropping
  * whatever comment the phone's app attached. Refuses private keys outright:
  * the whole point of pasting is that the private half stays on the phone.
+ * Refuses a key a device could not log in with, by the rule the login applies.
  */
 export function normalizePublicKey(text: string): string {
 	const trimmed = text.trim()
 	if (!trimmed) throw new Error("Paste the device's public key")
 	if (/PRIVATE KEY/i.test(trimmed)) {
 		throw new Error(
-			"That is a private key. Paste the public key instead (the .pub line starting with ssh-ed25519, ecdsa-sha2-… or ssh-rsa)",
+			"That is a private key. Paste the public key instead (the .pub line starting with ssh-ed25519 or ecdsa-sha2-…)",
 		)
 	}
 	const parsed = utils.parseKey(trimmed)
 	if (parsed instanceof Error) throw new Error(`Not a valid SSH public key: ${parsed.message}`)
 	if (parsed.isPrivateKey()) throw new Error("That is a private key. Paste the public key instead")
+	const refusal = deviceKeyRefusal(parsed)
+	if (refusal !== undefined) throw new Error(`That is ${refusal}. A device key must be ${ACCEPTED_DEVICE_KEYS}`)
 	return `${parsed.type} ${parsed.getPublicSSH().toString("base64")}`
 }

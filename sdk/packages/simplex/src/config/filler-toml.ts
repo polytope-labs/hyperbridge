@@ -424,6 +424,13 @@ export function validateConfig(config: FillerTomlConfig, cliWatchOnly = false): 
 		}
 	}
 
+	// Remote access is on only for a real `true`, so a quoted "true" would
+	// otherwise leave it off without a word.
+	const tunnelEnabled: unknown = config.simplex.tunnel?.enabled
+	if (tunnelEnabled !== undefined && typeof tunnelEnabled !== "boolean") {
+		throw new Error(`simplex.tunnel.enabled must be true or false; got ${describeValue(tunnelEnabled)}`)
+	}
+
 	// Validate allowlist addresses (when present)
 	if (config.allowlist) {
 		for (const user of config.allowlist.users ?? []) {

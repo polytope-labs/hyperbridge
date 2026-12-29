@@ -1,8 +1,8 @@
 # Omniplex
 
 Omniplex is Hyperbridge's indexer, built on [rindexer](https://github.com/joshstevens19/rindexer).
-It writes the Postgres `app` tables that omnihedron serves. So it replaces the SubQuery indexer in
-`sdk/packages/indexer` without changing the GraphQL API.
+It writes the Postgres `app` tables that omnihedron serves. So it replaces the retired SubQuery
+indexer without changing the GraphQL API.
 
 ```
 cargo build -p omniplex
@@ -84,7 +84,7 @@ indexed in `governance._metadata` rather than the `app._metadata_0x…` table om
 The governance API reads its height from there. `import-subquery` gives the governance entry no
 cursor, so it starts at its start block.
 
-`governance-api` (in `governance/api`) serves those tables to the forum frontend, together with
+`governance-api` (in `omniplex/governance`) serves those tables to the forum frontend, together with
 the forum's off-chain content in its own `forum` schema. The compose file runs it under the
 `governance-api` profile, on the `mainnet` profile's database.
 

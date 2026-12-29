@@ -101,6 +101,7 @@ curl -s "$SIMPLEX/api/wallet/history?limit=50"
       "amount": "2000",
       "to": "0xC768c589647798a6EE01A91FdE98EF2ed046DBD6",
       "txHash": "0x…",
+      "orderId": null,
       "sponsored": true,
       "label": "Aave stataUSDC",
       "in":  { "symbol": "stataUSDC", "amount": "1911.2", "decimals": null, "icon": "USDC", "vault": true },
@@ -116,6 +117,7 @@ curl -s "$SIMPLEX/api/wallet/history?limit=50"
 | `ts` | When it happened, in milliseconds since the Unix epoch. |
 | `kind` | `send`, `sweep` (a deposit into a vault), `redeem` (a withdrawal from a vault) or `fill`. |
 | `chainId`, `txHash` | Where the transaction is. |
+| `orderId` | For a fill: the commitment of the order it filled. `null` for sends, sweeps and redeems. |
 | `token`, `amount`, `to` | For sends, sweeps and redeems: what left the wallet, and where it went. `null` for fills. |
 | `sponsored` | Whether a paymaster paid the gas. `null` for fills. |
 | `label` | The vault's name, for a sweep or redeem into a known vault. |

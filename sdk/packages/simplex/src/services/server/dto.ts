@@ -268,6 +268,8 @@ export interface WalletTxDto {
 	amount: string | null
 	to: string | null
 	txHash: string
+	/** A fill's order, by its commitment. Null for the wallet's own sends, sweeps and redeems. */
+	orderId: string | null
 	sponsored: boolean | null
 	/** Curated vault name when `to` is a known vault (sweep/redeem), else null. */
 	label: string | null

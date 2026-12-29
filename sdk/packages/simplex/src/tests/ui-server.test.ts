@@ -1063,11 +1063,14 @@ describe("UiServer (operator mode)", () => {
 			amount: "25",
 			to: body.to,
 			txHash: "0xabc123",
+			orderId: null,
 			sponsored: true,
 		})
+		// A fill names its order, so a client can link the two.
 		expect(history.txs.find((t: { kind: string }) => t.kind === "fill")).toMatchObject({
 			chainId: 56,
 			txHash: "0xf1",
+			orderId: "0xorder",
 		})
 	})
 

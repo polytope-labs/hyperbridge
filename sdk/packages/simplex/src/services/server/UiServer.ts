@@ -1237,6 +1237,7 @@ export class UiServer {
 					return {
 						...tx,
 						id: `wallet-${tx.id}`,
+						orderId: null,
 						label: vaultTx ? vaultLabel(tx.chainId, tx.to) : null,
 						in: legOf(tokenIn, amountIn, tx.kind === "sweep"),
 						out: legOf(tx.token, tx.amount, tx.kind === "redeem"),
@@ -1251,6 +1252,7 @@ export class UiServer {
 					amount: null,
 					to: null,
 					txHash: event.txHash as string,
+					orderId: event.orderId,
 					sponsored: null,
 					label: null,
 					in: orderLeg(event.order?.inputs[0]),

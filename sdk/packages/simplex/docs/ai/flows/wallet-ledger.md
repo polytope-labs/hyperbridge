@@ -6,7 +6,8 @@
 The server maps each row to `in` and `out` `LedgerLeg`s — for fills from the order summary (input
 received, output paid, raw base units + decimals); for vault rows from the decimal strings, with
 `vault: true` and `icon` = the underlying's symbol for share tokens — and adds `label`, the
-registry's vault name for `to`. `Wallet.tsx` renders an action icon per kind, Amount in (green)
+registry's vault name for `to`, and `orderId`, the commitment of the order a fill filled (null on
+every other row). `Wallet.tsx` renders an action icon per kind, Amount in (green)
 and Amount out (red) with token logos (a vault badge on share tokens; sends show the recipient,
 vault rows nothing more), the chain with its logo, the explorer link and the time.
 Rows recorded before amounts existed are backfilled at boot: `backfillVaultLedger` reads each

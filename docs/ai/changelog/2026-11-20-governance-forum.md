@@ -1,7 +1,7 @@
 # Governance forum on omniplex
 
 Hyperbridge runs its own governance forum: the SubSquare frontend fork, served by our API in
-`governance/api`, reading Nexus governance indexed by omniplex.
+`omniplex/governance`, reading Nexus governance indexed by omniplex.
 
 ## substrate-eth-rpc
 

@@ -1,4 +1,4 @@
-//! Services several handler areas share, ported from `sdk/packages/indexer/src/services`.
+//! Services several handler areas share, ported from the SubQuery indexer's services.
 
 pub mod decimal;
 pub mod lenient;

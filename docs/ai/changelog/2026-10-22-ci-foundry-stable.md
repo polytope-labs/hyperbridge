@@ -1,7 +1,6 @@
 # CI on Foundry stable
 
-`evm.yml` and `test-solver-inventory.yml` now install Foundry `stable` instead of
-v1.7.1. The pin worked around Foundry v1.8.0's `anvil_nodeInfo` probe, which broke
+`evm.yml` now installs Foundry `stable` instead of v1.7.1. The pin worked around Foundry v1.8.0's `anvil_nodeInfo` probe, which broke
 forks against RPC providers that reject that call. Foundry v1.8.1 made the probe
 optional.
 

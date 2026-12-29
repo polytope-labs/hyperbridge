@@ -137,7 +137,7 @@ members = [
     "tesseract/relayer",
 
     # governance
-    "governance/api",
+    "omniplex/governance",
 
     # omniplex: the indexer
     "omniplex",

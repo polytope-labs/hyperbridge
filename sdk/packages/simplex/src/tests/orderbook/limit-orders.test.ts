@@ -1081,6 +1081,74 @@ describe("reposting when the old entry will not come down", () => {
 		expect(await service.repost(created.order)).toBeNull()
 		expect((await store.get(created.order.id))?.status).toBe("cancelled")
 	})
+
+	describe("after a fill lowered what is left", () => {
+		const filledDown = async () => {
+			const posting = (commitment: HexString, whole: bigint) =>
+				postedOrder({ commitment, quotedAmount: (whole * ONE).toString() })
+			const first = posting("0xa1", 1_500_000n)
+			const second = posting("0xa2", 1_000_000n)
+			const client = fakeClient(
+				[
+					{ kind: "accepted", order: first, surfaced: true },
+					{ kind: "accepted", order: second, surfaced: true },
+				],
+				[{ kind: "failed", message: "connect ECONNREFUSED" }],
+			)
+			const { service, store } = makeService(client)
+			const paid: bigint[] = []
+			const contracts = (service as any).contractService
+			const prepare = contracts.prepareLimitOrderUserOp
+			contracts.prepareLimitOrderUserOp = async (params: { orderNonce: bigint; outputAmount: bigint }) => {
+				paid.push(params.outputAmount)
+				return prepare(params)
+			}
+			const { order } = await service.create(REQUEST)
+			client.entries = [first]
+			await settleFill(service, order.id, 500_000n * ONE)
+			return { client, service, store, id: order.id, paid, second }
+		}
+
+		it("is put right by the next reconciliation, at the new size, once", async () => {
+			const { client, service, store, id, paid, second } = await filledDown()
+			// The withdrawal failed, so the old entry is still up at the size before the fill.
+			expect(await store.get(id)).toMatchObject({
+				status: "open",
+				commitment: "0xa1",
+				remaining: (1_000_000n * ONE).toString(),
+			})
+			expect(client.submitted).toEqual(["0x00"])
+
+			expect(await service.reconcile()).toEqual({ cancelled: 0, reposted: 1, underFunded: 0 })
+			expect(paid).toEqual([1_500_000n * ONE, 1_000_000n * ONE])
+			expect(await store.get(id)).toMatchObject({ status: "open", commitment: "0xa2", lastError: null })
+
+			client.entries = [second]
+			expect(await service.reconcile()).toEqual({ cancelled: 0, reposted: 0, underFunded: 0 })
+			expect(client.submitted).toHaveLength(2)
+		})
+
+		it("is not counted as reposted while the old entry still will not come down", async () => {
+			const { client, service, store, id } = await filledDown()
+			client.cancelOrder = async () => ({ kind: "failed", message: "connect ECONNREFUSED" })
+
+			expect(await service.reconcile()).toMatchObject({ reposted: 0 })
+			expect(client.submitted).toEqual(["0x00"])
+			expect(await store.get(id)).toMatchObject({ status: "open", commitment: "0xa1" })
+		})
+
+		it("is left to a repost in flight, and taken over once that one must have died", async () => {
+			const { client, service, store, id } = await filledDown()
+			await store.setStatus(id, "resizing")
+
+			expect(await service.reconcile()).toMatchObject({ reposted: 0 })
+			expect(client.submitted).toEqual(["0x00"])
+
+			const later = new Date(Date.now() + 10 * 60 * 1000)
+			expect(await service.reconcile(later)).toMatchObject({ reposted: 1 })
+			expect(await store.get(id)).toMatchObject({ status: "open", commitment: "0xa2" })
+		})
+	})
 })
 
 describe("a posting that lands after the order moved on", () => {

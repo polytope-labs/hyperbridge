@@ -591,7 +591,7 @@ describe("a posting through a fill and a reconciliation", () => {
 		expect(client.cancelled).toEqual(["0xa1"])
 
 		// The orderbook now holds exactly what the row says it does.
-		client.entries = [postedOrder({ commitment: "0xa2" })]
+		client.entries = [postedOrder({ commitment: "0xa2", quotedAmount: resized.remaining })]
 		expect(await service.reconcile()).toEqual({ cancelled: 0, reposted: 0, underFunded: 0 })
 		expect(client.submitted).toHaveLength(2)
 		expect((await store.get(order.id))?.status).toBe("open")

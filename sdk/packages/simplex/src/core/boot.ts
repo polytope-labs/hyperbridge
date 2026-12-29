@@ -403,7 +403,7 @@ export async function bootFiller(config: FillerTomlConfig, options: BootOptions)
 			logger.info("Binance CEX rebalancing configured")
 		}
 
-		rebalancingService = new RebalancingService(chainClientManager, configService, binanceConfig)
+		rebalancingService = new RebalancingService(chainClientManager, configService, binanceConfig, vaultVenue)
 		logger.info("Rebalancing service initialized")
 	}
 

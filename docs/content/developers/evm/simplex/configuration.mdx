@@ -59,7 +59,7 @@ minPartialFillUsd   = 20
 
 ```
 
-`minOrderSizeUsd` decides which orders must pay for their own execution. An order worth less than this is skipped unless its `order.fees` cover the fill gas plus, for a cross-chain order, the relayer fee. An order worth at least this much is filled whatever fees it carries, and the margin in your limit order's rate pays for the gas. Raise it if gas on your chains costs more than that margin earns on a $20 fill. An order Simplex cannot value in dollars is treated as below it.
+`minOrderSizeUsd` decides which orders must pay for their own execution. An order worth less than this is skipped unless its `order.fees` cover the fill gas plus, for a cross-chain order, the relayer fee. An order worth at least this much can be filled with fees that fall short, and the margin in your limit order's rate pays for the rest. When your own book shows that margin to be too thin, the order is [skipped](/developers/evm/simplex/limit-orders#how-orders-are-matched-and-filled). Raise it if gas on your chains costs more than that margin earns on a $20 fill. An order Simplex cannot value in dollars is treated as below it.
 
 `minPartialFillUsd` is the same kind of floor for a partial fill, one that pays out less than the order asks, or that fills one leg of a multi-leg order. A partial collects none of the order's fees, so without a floor a nearly used-up limit order, or a wallet just above its gas reserve, would bid dust on every matching order and pay fill gas and the relayer fee each time. A partial worth less than this is skipped. The bid is valued by its payout at your limit orders' rates, or by the input it releases when nothing prices the payout. Full fills are not affected.
 

@@ -128,3 +128,121 @@ describe("executePortfolioRebalancing", () => {
 		expect(result.executedTransfers).toEqual([{ transfer: transfers[1], result: { ok: "2" } }])
 	})
 })
+
+const USDC = "0x1111111111111111111111111111111111111111"
+const VAULT = "0x9999999999999999999999999999999999999999"
+const PAYMASTER = "0x8888888888888888888888888888888888888888"
+const usdc = (whole: number) => BigInt(Math.round(whole * 1e6))
+
+/** The service over USDC balances per chain id, with a 50% trigger. */
+function balancedService(
+	wallet: Record<number, number>,
+	vaults: Record<number, { position: number; reserve?: number }> | Error = {},
+	base = 10_000,
+	paymaster = false,
+) {
+	const chainIds = Object.keys(wallet).map(Number)
+	const service = makeService(vi.fn())
+	Object.assign(service, {
+		walletAddress: "0x3333333333333333333333333333333333333333",
+		configService: {
+			getRebalancingConfig: () => ({ triggerPercentage: 0.5 }),
+			getConfiguredChainIds: () => chainIds,
+			getBaseBalance: (_chainId: number, asset: string) => (asset === "USDC" ? base : undefined),
+			getUsdcAsset: () => USDC,
+			getUsdcDecimals: () => 6,
+			getUsdtAsset: () => "0x",
+			getUsdtDecimals: () => 6,
+			getSimplexPaymasterAddress: () => (paymaster ? PAYMASTER : undefined),
+		},
+		chainClientManager: {
+			getPublicClient: (chain: string) => ({
+				readContract: async ({ functionName }: { functionName: string }) =>
+					functionName === "decimals" ? 6 : usdc(wallet[Number(chain.slice(4))]),
+			}),
+		},
+		vaultBalances: {
+			getBalanceSnapshot: async (chain: string) => {
+				if (vaults instanceof Error) throw vaults
+				const held = vaults[Number(chain.slice(4))]
+				if (!held) return []
+				const position = {
+					chain,
+					vault: VAULT,
+					asset: USDC,
+					symbol: "USDC",
+					decimals: 6,
+					positionAssets: usdc(held.position),
+					availableAssets: usdc(held.position),
+					walletReserve: usdc(held.reserve ?? 0),
+					acceptsDeposits: true,
+				}
+				// Another token's vault on the same chain, which must not count.
+				return [position, { ...position, asset: VAULT, positionAssets: usdc(1_000_000) }]
+			},
+		},
+	})
+	return service
+}
+
+describe("balances held in vaults", () => {
+	it("does not read a chain whose float was swept into a vault as short", async () => {
+		const service = balancedService({ 1: 3_000 }, { 1: { position: 7_000, reserve: 3_000 } })
+		expect(await service.checkRebalanceTriggers()).toEqual({ triggered: false, triggeredChains: [] })
+	})
+
+	it("still triggers when the wallet and the vault together are short, by what both lack", async () => {
+		const service = balancedService({ 1: 1_000 }, { 1: { position: 2_000 } })
+		expect(await service.checkRebalanceTriggers()).toEqual({
+			triggered: true,
+			triggeredChains: [{ chain: "EVM-1", asset: "USDC", deficit: 7_000 }],
+		})
+	})
+
+	it("triggers nothing on a chain whose vaults cannot be read", async () => {
+		const service = balancedService({ 1: 0 }, new Error("rpc down"))
+		expect((await service.checkRebalanceTriggers()).triggered).toBe(false)
+	})
+
+	it("sends only what the wallet holds above the vault's minBalance", async () => {
+		// Base holds 14,000 over its base, but only 5,000.009 of it can leave the wallet.
+		const service = balancedService({ 1: 4_000, 8453: 8_000.009 }, { 8453: { position: 16_000, reserve: 3_000 } })
+		const short = (deficit: number) => [{ chain: "EVM-1", asset: "USDC" as const, deficit }]
+
+		await expect(service.planPortfolioRebalancing(short(6_000))).rejects.toThrow(/Insufficient wallet surplus/)
+		expect(await service.planPortfolioRebalancing(short(5_000))).toEqual([leg("EVM-8453", "EVM-1", "5000.00")])
+	})
+
+	it("keeps the paymaster gas reserve even with no vault configured", async () => {
+		// Base holds 19 over its $1 base, but $5 of the wallet stays for the paymaster's gas pull.
+		const service = balancedService({ 1: 0, 8453: 20 }, {}, 1, true)
+		const short = (deficit: number) => [{ chain: "EVM-1", asset: "USDC" as const, deficit }]
+
+		await expect(service.planPortfolioRebalancing(short(19))).rejects.toThrow(/Insufficient wallet surplus/)
+		expect(await service.planPortfolioRebalancing(short(15))).toEqual([leg("EVM-8453", "EVM-1", "15.00")])
+	})
+})
+
+describe("recipientAddress", () => {
+	const recipientAddress = "0x4444444444444444444444444444444444444444" as const
+
+	it.each([
+		["USDC", "Cctp", "cctp"],
+		["USDT", "Usdt0", "usdt0"],
+	] as const)("reaches the %s route when sending and when estimating", async (coin, name, method) => {
+		const service = Object.create(RebalancingService.prototype) as RebalancingService
+		const send = vi.fn(async () => ({}))
+		const estimate = vi.fn(async () => ({}))
+		Object.assign(service, {
+			logger: { info: vi.fn() },
+			[`send${name}`]: send,
+			[`estimate${name}`]: estimate,
+		})
+		const route = { amount: "10", source: "EVM-8453", destination: "EVM-1", recipientAddress }
+
+		await service.rebalance({ ...route, coin })
+		expect(send).toHaveBeenCalledWith(route)
+		expect((await service.estimate({ ...route, coin })).method).toBe(method)
+		expect(estimate).toHaveBeenCalledWith(route)
+	})
+})

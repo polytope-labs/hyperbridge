@@ -1,0 +1,52 @@
+# 2026-12-30 — Fills, postings and transfers that could lose money
+
+## Reconciliation replaces a posting larger than its order
+
+When a fill lowers an order and the orderbook does not confirm withdrawing the old entry, the row
+goes back to `open` on that entry, at the lower `remaining`. The old entry quotes more than the
+order's on-chain budget has left, so a fill on it reverts `LimitOrderExceeded`.
+
+`LimitOrderService.reconcile` compares each entry's `quotedAmount` with its order's `remaining`. An
+entry quoting more is withdrawn and posted again at the present size, as an entry signed for an old
+EntryPoint already was. A row in `resizing` is left to the repost holding it until it has been
+untouched for `POST_GRACE_MS`. An entry that still will not come down is tried again on the next pass.
+
+## Rebalancing counts vault balances
+
+`RebalancingService` takes the vault venue and compares a chain's base balance with the wallet plus
+the solver's position in the configured vault for that asset. A chain whose float was swept into a
+vault no longer reads as short. When the vaults cannot be read, the chain is skipped for that pass.
+
+Transfers are paid from the wallet, so a chain's surplus is also capped at what the wallet holds
+above the vault's `minBalance` and the paymaster's stablecoin gas reserve. The reserve is built in
+from the existing paymaster configuration, so a chain with no vault still keeps the wallet's
+gas-token headroom. Nothing is withdrawn from a vault to fund a transfer: when the surplus is all
+in vaults, planning fails with `Insufficient wallet surplus`.
+
+`rebalance()` and `estimate()` pass `recipientAddress` to the CCTP and USDT0 routes. The CEX route
+ignores it, as `RebalanceOptions` documents.
+
+## A fill its fees do not pay for is held to its margin
+
+Partial fills, and full fills at or above `minOrderSizeUsd` whose fees fall short, are exempt from
+the profit floor because the limit order's margin pays for them. `FXFiller` now measures that margin
+where the operator's own book shows it (`bookMargin` in `src/orderbook/margin.ts`), and skips the bid
+unless the margin is above the execution cost the fees leave uncovered:
+
+- A same-asset fill keeps what it takes in less what it pays.
+- Any other fill is valued at the open orders on the opposite side of the same book that fill on
+  the same chain, using the one that gives the most back. Prices can differ by chain. A bid is refused
+  only when it loses at every price the operator quotes there.
+
+A bid measured this way scores its margin net of cost. The check applies when `minOrderSizeUsd` or
+`minPartialFillUsd` is 0 too.
+
+**The margin is unknown when nothing quotes the opposite side on that chain, or the payout token
+has no dollar value.** Those bids go out as before, on the operator's rate alone.
+
+## Same-asset spread uses the gateway's rounding
+
+`settleLeg` in `src/orderbook/amounts.ts` mirrors `IntentsBase._priceLeg` for a leg nobody has filled:
+the credit and the released escrow round down, the charge rounds up. The same-asset spread check and
+the margin check read its `released` and `paid`, so a partial whose spread rounds away is skipped. So
+is a quote the gateway would refuse. The two must change together.

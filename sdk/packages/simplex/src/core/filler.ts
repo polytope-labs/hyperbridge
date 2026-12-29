@@ -1504,12 +1504,13 @@ export class IntentFiller {
 
 		// A partial fill is exempt from the profit floor. It collects no `order.fees`
 		// and hands over less than the order asked for, so what it earns is the margin
-		// the operator already built into the pair's own curve — a figure the engine
-		// cannot see and therefore scores at or near zero. The decision to fill at
-		// that curve was made when the curve was configured.
+		// the operator built into the limit order. The strategy has already refused one
+		// whose margin the operator's book shows to be too thin; one the book cannot
+		// measure scores zero, and stands on the operator's rate.
 		const fillsPartially = this.fillsPartially(order)
 		// So is an order at or above `minOrderSizeUsd` whose fees fall short of its gas:
-		// the strategy let it through without the fee check, and it scores the shortfall.
+		// the strategy let it through without the fee check, and it scores the shortfall
+		// when the book cannot measure its margin.
 		const feeCheckWaived = this.feeCheckWaived(order)
 		const validStrategies = eligibleStrategies
 			.filter(

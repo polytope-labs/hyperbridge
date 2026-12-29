@@ -221,3 +221,38 @@ export function inputFor(params: {
 	const unit = inputDecimals >= 18 ? 1n : 10n ** BigInt(18 - inputDecimals)
 	return divCeil(scaled, unit) * unit
 }
+
+/** What the gateway does with one leg of a bid, in the tokens' own units. */
+export interface LegSettlement {
+	/** The input escrow the fill releases to the solver. */
+	released: bigint
+	/** The output the solver is charged. */
+	paid: bigint
+}
+
+/**
+ * How the gateway settles a bid on a leg nobody has filled yet: `IntentsBase._priceLeg`, with
+ * its roundings. The credit and the escrow it releases are both rounded down and the charge is
+ * rounded up, so a partial fill can release less than the take it signed for the whole of what
+ * it offered. Null for a bid the gateway refuses (`RateBelowOrder`, `RateFillTooSmall`).
+ */
+export function settleLeg(params: {
+	/** The leg's whole input and the whole output it asks for. */
+	escrowInput: bigint
+	requiredOutput: bigint
+	/** The take and the output the bid signs. */
+	quotedInput: bigint
+	offeredOutput: bigint
+}): LegSettlement | null {
+	const { escrowInput, requiredOutput, quotedInput, offeredOutput } = params
+	if (escrowInput <= 0n || requiredOutput <= 0n || quotedInput <= 0n || offeredOutput <= 0n) return null
+	if (divCeil(quotedInput * requiredOutput, escrowInput) > offeredOutput) return null
+
+	const quotedCredit = (quotedInput * requiredOutput) / escrowInput
+	const credited = quotedCredit < requiredOutput ? quotedCredit : requiredOutput
+	const released = credited === requiredOutput ? escrowInput : (escrowInput * credited) / requiredOutput
+	if (credited === 0n || released === 0n) return null
+
+	const atRate = divCeil(offeredOutput * released, quotedInput)
+	return { released, paid: atRate > credited ? atRate : credited }
+}

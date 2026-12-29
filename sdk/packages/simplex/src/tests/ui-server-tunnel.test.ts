@@ -15,12 +15,19 @@ import { SignerType } from "@/services/wallet"
 const CSRF = { "X-Simplex-UI": "1", "Content-Type": "application/json" }
 
 /** An in-memory tunnel: records what the UI asked for, no sockets. */
-function fakeTunnel(): TunnelControls & { calls: unknown[]; enabled: boolean; relay: string; devices: string[] } {
+function fakeTunnel(): TunnelControls & {
+	calls: unknown[]
+	enabled: boolean
+	relay: string
+	devices: string[]
+	pairing?: { label: string; expiresAt: number }
+} {
 	const state = {
 		calls: [] as unknown[],
 		enabled: false,
 		relay: "simplex.tunnel.polytope.technology:443",
 		devices: [] as string[],
+		pairing: undefined as { label: string; expiresAt: number } | undefined,
 	}
 	const status = (): TunnelStatusDto => ({
 		enabled: state.enabled,
@@ -43,6 +50,7 @@ function fakeTunnel(): TunnelControls & { calls: unknown[]; enabled: boolean; re
 			hostFingerprint: "SHA256:host",
 			localForward: "8686:127.0.0.1:8686",
 		},
+		pairing: state.pairing,
 	})
 	return Object.assign(state, {
 		status,
@@ -70,6 +78,14 @@ function fakeTunnel(): TunnelControls & { calls: unknown[]; enabled: boolean; re
 			if (Number.isNaN(index) || index >= state.devices.length) return false
 			state.devices.splice(index, 1)
 			return true
+		}),
+		offerPairing: vi.fn((label: string) => {
+			if (label.trim().length > 64) throw new Error("Device label must be 64 characters or fewer")
+			state.pairing = { label: label.trim(), expiresAt: 1790000300000 }
+			return { ...state.pairing, code: '{"simplexPairing":1,"token":"secret-token"}' }
+		}),
+		cancelPairing: vi.fn(() => {
+			state.pairing = undefined
 		}),
 	})
 }
@@ -197,6 +213,41 @@ describe("UiServer remote-access routes", () => {
 		})
 		expect(noCsrf.status).toBe(403)
 		expect(tunnel.calls).toEqual([])
+	})
+
+	it("issues and withdraws a pairing code, and shows the code only to whoever asked for it", async () => {
+		const tunnel = fakeTunnel()
+		const { base } = await start(tunnel)
+		const offer = (body: unknown) =>
+			fetch(`${base}/api/tunnel/pairing`, { method: "POST", headers: CSRF, body: JSON.stringify(body) })
+
+		// A code names the leased port, so there is none while the tunnel is off.
+		const early = await offer({ label: "phone" })
+		expect(early.status).toBe(409)
+		expect(tunnel.offerPairing).not.toHaveBeenCalled()
+
+		tunnel.enabled = true
+		expect((await offer({})).status).toBe(400)
+		expect((await offer({ label: "  " })).status).toBe(400)
+		expect((await offer({ label: "x".repeat(65) })).status).toBe(400)
+		expect((await fetch(`${base}/api/tunnel/pairing`)).status).toBe(405)
+
+		const issued = await offer({ label: " phone " })
+		expect(issued.status).toBe(201)
+		expect(await issued.json()).toEqual({
+			label: "phone",
+			expiresAt: 1790000300000,
+			code: '{"simplexPairing":1,"token":"secret-token"}',
+		})
+		// Reading the status says a code is out and for whom. It never repeats the code.
+		const status = await (await fetch(`${base}/api/tunnel`)).text()
+		expect(JSON.parse(status).pairing).toEqual({ label: "phone", expiresAt: 1790000300000 })
+		expect(status).not.toContain("secret-token")
+
+		const withdrawn = await fetch(`${base}/api/tunnel/pairing`, { method: "DELETE", headers: CSRF })
+		expect(withdrawn.status).toBe(200)
+		expect(await withdrawn.json()).toEqual({ cancelled: true })
+		expect((await (await fetch(`${base}/api/tunnel`)).json()).pairing).toBeUndefined()
 	})
 
 	it("pairs and revokes devices", async () => {

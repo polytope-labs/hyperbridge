@@ -4,6 +4,7 @@ import ssh2, { type Connection, type Server as SshServerType } from "ssh2"
 import { getLogger } from "../Logger"
 import { isLoopbackHost, markProvenance } from "../server/http-util"
 import { fingerprintOf } from "./keys"
+import { pairingTokenOf } from "./pairing"
 
 // ssh2 is CommonJS: named imports resolve under vitest's transform but not in
 // the ESM binary, where Node cannot see them statically.
@@ -14,6 +15,20 @@ export interface EmbeddedSshServerOptions {
 	hostKey: string
 	/** Whether a device key (by SHA256 fingerprint) may open the UI. Consulted on every attempt, so revocation is immediate. */
 	isAuthorized: (fingerprint: string) => boolean
+	/**
+	 * Pairs a key nobody has authorized, when its login presents the outstanding
+	 * pairing code. Without it only authorized keys get in.
+	 */
+	pairing?: {
+		/** Whether `token` is the outstanding code. Asked for a key's probe, so it must not spend the code. */
+		accepts: (token: string) => boolean
+		/**
+		 * Spends the code on a key that has just proved itself with a signature,
+		 * and authorizes that key. `publicKey` is its `<type> <base64>` line.
+		 * False when the code is no longer outstanding.
+		 */
+		redeem: (token: string, publicKey: string) => boolean
+	}
 	/** Where `direct-tcpip` channels may go: the UI server, and nothing else. Resolved per channel so a late bind still works. */
 	target: () => { host: string; port: number }
 	/**
@@ -325,7 +340,16 @@ export class EmbeddedSshServer {
 				return fail(`key type ${key.type} does not match offered algorithm ${ctx.key.algo}`)
 			}
 			const fingerprint = fingerprintOf(ctx.key.data)
-			if (!this.opts.isAuthorized(fingerprint)) return fail(`unknown device key ${fingerprint}`)
+			// A key nobody has authorized gets one other way in: the outstanding
+			// pairing code, presented as the username. An authorized key ignores
+			// whatever username it sends, as it always has. The token itself is
+			// never logged.
+			const authorized = this.opts.isAuthorized(fingerprint)
+			const pairingToken = authorized ? undefined : pairingTokenOf(ctx.username)
+			if (!authorized && (pairingToken === undefined || !this.opts.pairing?.accepts(pairingToken))) {
+				const withCode = pairingToken === undefined ? "" : ", with a pairing code that is not outstanding"
+				return fail(`unknown device key ${fingerprint}${withCode}`)
+			}
 			// A probe carries neither half: the client is asking whether this key
 			// would be accepted, and saying yes only tells it to sign.
 			if (ctx.signature === undefined && ctx.blob === undefined) return ctx.accept()
@@ -344,6 +368,16 @@ export class EmbeddedSshServer {
 			// treats that Error as falsy and so lets it through — an auth bypass.
 			// Require a strict boolean `true`.
 			if (key.verify(ctx.blob, ctx.signature, ctx.hashAlgo) !== true) return fail("bad signature")
+			// Only now is the code spent: the signature covers the username, so it
+			// proves this key's holder is the one presenting the token, on this
+			// connection. Spending it authorizes the key, which is what the
+			// per-channel check below reads from here on.
+			if (pairingToken !== undefined) {
+				const publicKey = `${key.type} ${ctx.key.data.toString("base64")}`
+				if (!this.opts.pairing?.redeem(pairingToken, publicKey)) {
+					return fail(`pairing code was spent before ${fingerprint} could redeem it`)
+				}
+			}
 			authenticated = true
 			if (guard) guard.authenticated = true
 			deviceFingerprint = fingerprint

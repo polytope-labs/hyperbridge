@@ -1413,6 +1413,37 @@ export class UiServer {
 			return sendJson(res, 405, { error: "Method not allowed" })
 		}
 
+		if (path === "/api/tunnel/pairing") {
+			if (this.mode !== "operator") return sendJson(res, 409, { error: "Filler is not running" })
+			const tunnel = this.operator!.tunnel
+			if (!tunnel) return sendJson(res, 404, { error: "Remote access is not available in this filler" })
+			if (method === "DELETE") {
+				tunnel.cancelPairing()
+				return sendJson(res, 200, { cancelled: true })
+			}
+			if (method !== "POST") return sendJson(res, 405, { error: "Method not allowed" })
+			let body: { label?: unknown }
+			try {
+				body = JSON.parse(await readBody(req))
+			} catch {
+				return sendJson(res, 400, { error: "Invalid JSON body" })
+			}
+			if (typeof body.label !== "string" || !body.label.trim())
+				return sendJson(res, 400, { error: "label is required" })
+			// A code names the port the relay leased, so there is none to give before
+			// the tunnel is up. That is the tunnel's state, not a mistake in the request.
+			if (tunnel.status().state !== "connected") {
+				return sendJson(res, 409, {
+					error: "Remote access is not connected yet. Turn it on and wait for it to connect.",
+				})
+			}
+			try {
+				return sendJson(res, 201, tunnel.offerPairing(body.label))
+			} catch (err) {
+				return sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) })
+			}
+		}
+
 		if (path === "/api/tunnel/devices" || path === "/api/tunnel/devices/revoke") {
 			if (this.mode !== "operator") return sendJson(res, 409, { error: "Filler is not running" })
 			if (method !== "POST") return sendJson(res, 405, { error: "Method not allowed" })

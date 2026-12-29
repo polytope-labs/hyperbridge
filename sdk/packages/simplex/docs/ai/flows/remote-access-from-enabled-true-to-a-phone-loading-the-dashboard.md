@@ -20,7 +20,10 @@ relay on 2026-09-07.
 5. `EmbeddedSshServer.onConnection`: a 30s auth timer; `authentication` accepts only `publickey`,
    looks the fingerprint up in `authorized_keys` on every attempt (so revocation is immediate),
    verifies the signature, and after three failures ends the connection; a source with ten
-   failures in ten minutes is refused at `inject`. After `ready`, `session`, `openssh.streamlocal`
+   failures in ten minutes is refused at `inject`. A key that is not in `authorized_keys` is
+   considered only when its user name is `pair:<token>` and `PairingCodes.accepts` the token; once
+   its signature verifies, `redeem` spends the code, `TunnelKeyStore.addDevice` authorizes the key
+   under the code's label, and the same login continues. After `ready`, `session`, `openssh.streamlocal`
    and global requests are rejected; a `tcpip` request is accepted only when its destination is
    the UI port on the UI host (or any loopback name when the UI is on loopback), then piped to a
    `net.connect` to the UI server.
@@ -36,5 +39,9 @@ relay on 2026-09-07.
    `POST /api/tunnel/devices` with `publicKey` normalises and authorizes the phone's own key
    (`normalizePublicKey` → `TunnelKeyStore.addDevice`) and returns no private key; without it,
    `addDevice` mints a pair and returns the private key once; `POST /api/tunnel/devices/revoke`
-   deletes the line. `RemoteAccess.tsx` polls the
-   status every 3s while the sheet is open and renders the private key as a QR code with `qrcode`.
+   deletes the line. `POST /api/tunnel/pairing` calls `TunnelService.offerPairing`, which issues a
+   one-time code (`PairingCodes`: in memory, five minutes, one outstanding) and returns the QR text
+   from `encodePairingCode`; `DELETE` withdraws it, as does the tunnel dropping; `status().pairing`
+   carries its label and expiry, never the token. `RemoteAccess.tsx` polls the
+   status every 3s while the sheet is open, and every second while a pairing code is on screen, and
+   renders the private key or the pairing code as a QR code with `qrcode`.

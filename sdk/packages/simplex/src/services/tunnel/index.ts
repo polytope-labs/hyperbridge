@@ -9,3 +9,5 @@ export type { TunnelConfig, TunnelControls, TunnelServiceOptions } from "./Tunne
 export { TunnelKeyStore, fingerprintOf, fingerprintOfKeyText, normalizePublicKey } from "./keys"
 export type { DeviceRecord, StoredKey } from "./keys"
 export { EmbeddedSshServer } from "./EmbeddedSshServer"
+export { PairingCodes, PAIRING_CODE_TTL_MS, encodePairingCode } from "./pairing"
+export type { PairingTarget } from "./pairing"

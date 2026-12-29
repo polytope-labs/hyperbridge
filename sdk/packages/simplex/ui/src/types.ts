@@ -55,6 +55,7 @@ export type {
 	TunnelConnectionDto,
 	TunnelDeviceDto,
 	TunnelNewDeviceDto,
+	TunnelPairingCodeDto,
 	TunnelStatusDto,
 	VaultSweepDto,
 	WalletTxDto,

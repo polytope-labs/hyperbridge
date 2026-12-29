@@ -1,6 +1,6 @@
 ---
 title: Remote access
-description: Read the remote access tunnel's state, turn it on or off, and pair and revoke devices over the solver's HTTP API.
+description: Read the remote access tunnel's state, turn it on or off, pair devices by key or by a scanned code, and revoke them over the solver's HTTP API.
 ---
 
 # Remote access
@@ -59,6 +59,7 @@ curl -s $SIMPLEX/api/tunnel
 | `devices` | Each paired device's key fingerprint, label, when it was paired, and whether it is `connected` right now. `addedAt` is `0` for a key added to `authorized_keys` by hand. |
 | `activeConnections` | How many connections to the SSH server inside Simplex are open right now, including one that has not logged in yet. |
 | `connection` | What to enter in the device's SSH app: host, port, username, the host key to expect, and the local port forward. |
+| `pairing` | The `label` and `expiresAt` of the [pairing code](#post-apitunnelpairing) that is waiting to be scanned. Absent when there is none. The code itself is never returned here. |
 | `readOnly` | `true` when this request came through the tunnel, where these settings cannot be changed. |
 
 ## PUT /api/tunnel
@@ -99,6 +100,49 @@ curl -s -X POST $SIMPLEX/api/tunnel/devices \
 It answers `201`. Leave out `publicKey` and Simplex generates the key pair. The response then includes `privateKey`, in OpenSSH format, and this is the only time it is shown. Simplex does not keep it.
 
 `label` is required, and at most 64 characters. A key that is already paired answers `400`.
+
+## POST /api/tunnel/pairing
+
+Issues a pairing code, for an app that carries its own SSH client and pairs by scanning. The app pairs the key it made itself, so no key is typed or copied and the private key never leaves the device.
+
+```bash lineNumbers
+curl -s -X POST $SIMPLEX/api/tunnel/pairing \
+    -H 'Content-Type: application/json' -H 'X-Simplex-UI: 1' \
+    -d '{ "label": "iPhone" }'
+```
+
+```json lineNumbers
+{
+  "label": "iPhone",
+  "expiresAt": 1790243821334,
+  "code": "{\"simplexPairing\":1,\"host\":\"simplex.tunnel.polytope.technology\",\"port\":41022,\"hostFingerprint\":\"SHA256:…\",\"apiHost\":\"127.0.0.1\",\"apiPort\":8686,\"token\":\"…\"}"
+}
+```
+
+It answers `201`. `code` is the text to show as a QR code, and this is the only time it is returned. It is a JSON object:
+
+| Field | Description |
+|---|---|
+| `simplexPairing` | The format version, `1`. |
+| `host`, `port` | Where the device connects: the relay and the port it leased to this solver. |
+| `hostFingerprint` | The host key of the SSH server inside Simplex. The device checks it before it sends anything. |
+| `apiHost`, `apiPort` | Where the device forwards its requests once it is connected. |
+| `token` | What the device proves it holds. |
+
+A code works once, for five minutes. There is one at a time: asking for another replaces it, and it is withdrawn when the tunnel disconnects.
+
+To use it, the device connects to `host:port`, checks the host key, and logs in by public key with the username `pair:<token>`. Simplex pairs that key under the code's `label` as soon as the login's signature checks out, and the same session carries on as a paired device. A code that is wrong, used or expired is refused like any unknown key.
+
+`label` is required, and at most 64 characters. The route answers `409` while the tunnel is not connected, since there is no port for a device to reach yet.
+
+## DELETE /api/tunnel/pairing
+
+Withdraws the pairing code that is waiting to be scanned, if there is one.
+
+```bash lineNumbers
+curl -s -X DELETE $SIMPLEX/api/tunnel/pairing -H 'X-Simplex-UI: 1'
+# → { "cancelled": true }
+```
 
 ## POST /api/tunnel/devices/revoke
 

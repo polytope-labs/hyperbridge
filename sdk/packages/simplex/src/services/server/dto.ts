@@ -346,6 +346,12 @@ export interface TunnelStatusDto {
 	 * it stays one shape whether it comes from here or from pairing.
 	 */
 	connection: TunnelConnectionDto
+	/**
+	 * The pairing code waiting to be scanned, when there is one: who it pairs and
+	 * when it lapses, never the code. It goes when the code is used, cancelled,
+	 * replaced or expired, or when the tunnel drops.
+	 */
+	pairing?: { label: string; expiresAt: number }
 	/** True when this status was read through the tunnel, where remote access cannot be changed. */
 	readOnly?: boolean
 }
@@ -373,4 +379,21 @@ export interface TunnelNewDeviceDto {
 	privateKey?: string
 	publicKey: string
 	connection: TunnelConnectionDto
+}
+
+/**
+ * POST /api/tunnel/pairing. A code for a device that pairs by scanning: the
+ * device makes its own key and pairs it by logging in with the code, so no
+ * key is typed or shown anywhere.
+ */
+export interface TunnelPairingCodeDto {
+	/** The label the device is paired under. */
+	label: string
+	/** Unix milliseconds after which the code pairs nothing. */
+	expiresAt: number
+	/**
+	 * The text to show as a QR code: where the solver is reached, its host key
+	 * fingerprint, and a token that pairs one key, once. Returned here only.
+	 */
+	code: string
 }

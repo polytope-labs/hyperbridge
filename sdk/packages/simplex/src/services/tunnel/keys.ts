@@ -58,6 +58,14 @@ export interface KnownRelay {
 
 const DEVICE_COMMENT_PREFIX = "simplex-device:"
 
+/** A device's label as it is stored: trimmed, and refused when empty or over 64 characters. */
+export function deviceLabel(label: string): string {
+	const clean = label.trim()
+	if (!clean) throw new Error("Device label is required")
+	if (clean.length > 64) throw new Error("Device label must be 64 characters or fewer")
+	return clean
+}
+
 /** OpenSSH-style `SHA256:` fingerprint (unpadded base64) of a public key blob. */
 export function fingerprintOf(publicKeyBlob: Buffer): string {
 	return `SHA256:${createHash("sha256").update(publicKeyBlob).digest("base64").replace(/=+$/, "")}`
@@ -128,9 +136,7 @@ export class TunnelKeyStore {
 	 * pair is minted and the private half returned once, never stored.
 	 */
 	addDevice(label: string, publicKey?: string): { device: DeviceRecord; privateKey?: string } {
-		const cleanLabel = label.trim()
-		if (!cleanLabel) throw new Error("Device label is required")
-		if (cleanLabel.length > 64) throw new Error("Device label must be 64 characters or fewer")
+		const cleanLabel = deviceLabel(label)
 		const addedAt = Date.now()
 		const comment = `${DEVICE_COMMENT_PREFIX}${encodeURIComponent(cleanLabel)}:${addedAt}`
 		let publicLine: string

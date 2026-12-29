@@ -5,11 +5,13 @@ import type {
 	TunnelConnectionDto,
 	TunnelDeviceDto,
 	TunnelNewDeviceDto,
+	TunnelPairingCodeDto,
 	TunnelState,
 	TunnelStatusDto,
 } from "../server/dto"
 import { EmbeddedSshServer } from "./EmbeddedSshServer"
-import { fingerprintOf, TunnelKeyStore, type StoredKey } from "./keys"
+import { deviceLabel, fingerprintOf, TunnelKeyStore, type StoredKey } from "./keys"
+import { encodePairingCode, PairingCodes } from "./pairing"
 
 // ssh2 is CommonJS: named imports resolve under vitest's transform but not in
 // the ESM binary, where Node cannot see them statically.
@@ -84,6 +86,13 @@ export interface TunnelControls {
 	/** Pairs a device: with `publicKey` the phone keeps its own private key; without, one is minted and returned once. */
 	addDevice(label: string, publicKey?: string): TunnelNewDeviceDto
 	removeDevice(fingerprint: string): boolean
+	/**
+	 * Issues the code a device scans to pair its own key under `label`, replacing
+	 * any code issued before. Throws until the tunnel is connected.
+	 */
+	offerPairing(label: string): TunnelPairingCodeDto
+	/** Withdraws the outstanding pairing code, if there is one. */
+	cancelPairing(): void
 }
 
 export interface TunnelServiceOptions {
@@ -140,6 +149,7 @@ export class TunnelService implements TunnelControls {
 	private readonly operatorKey: StoredKey
 	private readonly hostKey: StoredKey
 	private readonly server: EmbeddedSshServer
+	private readonly pairingCodes = new PairingCodes()
 	private readonly maxBackoffMs: number
 	private config: TunnelConfig
 	private client?: SshClientType
@@ -165,6 +175,10 @@ export class TunnelService implements TunnelControls {
 		this.server = new EmbeddedSshServer({
 			hostKey: this.hostKey.privateKey,
 			isAuthorized: (fingerprint) => this.keys.isAuthorized(fingerprint),
+			pairing: {
+				accepts: (token) => this.pairingCodes.accepts(token),
+				redeem: (token, publicKey) => this.redeemPairingCode(token, publicKey),
+			},
 			target: opts.uiTarget,
 			deliver: (socket, origin) => (opts.deliver ? opts.deliver(socket, origin) : false),
 		})
@@ -211,6 +225,7 @@ export class TunnelService implements TunnelControls {
 			devices: this.keys.devices().map((device) => toDeviceDto(device, this.server.isDeviceConnected(device.fingerprint))),
 			activeConnections: this.server.connections,
 			connection: this.connection(),
+			pairing: this.pairingCodes.outstanding(),
 		}
 	}
 
@@ -284,6 +299,49 @@ export class TunnelService implements TunnelControls {
 		}
 	}
 
+	offerPairing(label: string): TunnelPairingCodeDto {
+		const clean = deviceLabel(label)
+		const { host, port, hostFingerprint } = this.connection()
+		// The code names the port the relay leased, so until there is one there is
+		// nothing for a device to scan.
+		if (this.state !== "connected" || port === undefined) {
+			throw new Error("Remote access is not connected yet, so there is nothing for a device to reach")
+		}
+		const ui = this.opts.uiTarget()
+		const { token, expiresAt } = this.pairingCodes.issue(clean)
+		this.logger.info({ label: clean, expiresAt }, "Issued a remote-access pairing code")
+		return {
+			label: clean,
+			expiresAt,
+			code: encodePairingCode({ host, port, hostFingerprint, apiHost: ui.host, apiPort: ui.port }, token),
+		}
+	}
+
+	cancelPairing(): void {
+		this.pairingCodes.cancel()
+	}
+
+	/**
+	 * Spends the pairing code on a key that has just proved itself to the SSH
+	 * server, and authorizes it under the label the code was issued for. Never
+	 * throws: it runs inside a login, where an exception would be the filler's.
+	 */
+	private redeemPairingCode(token: string, publicKey: string): boolean {
+		const label = this.pairingCodes.redeem(token)
+		if (label === undefined) return false
+		try {
+			const { device } = this.keys.addDevice(label, publicKey)
+			this.logger.info(
+				{ label: device.label, fingerprint: device.fingerprint, generated: false, pairingCode: true },
+				"Paired a new device for remote access",
+			)
+			return true
+		} catch (err) {
+			this.logger.warn({ label, err }, "A pairing code was redeemed, but its key could not be stored")
+			return false
+		}
+	}
+
 	removeDevice(fingerprint: string): boolean {
 		const removed = this.keys.removeDevice(fingerprint)
 		if (!removed) return false
@@ -344,6 +402,7 @@ export class TunnelService implements TunnelControls {
 			this.client = undefined
 			this.port = undefined
 			this.connectedAt = undefined
+			this.pairingCodes.cancel()
 			if (this.stopped || !this.enabled) {
 				this.state = this.enabled ? "disconnected" : "disabled"
 				return
@@ -422,6 +481,9 @@ export class TunnelService implements TunnelControls {
 		this.client = undefined
 		this.port = undefined
 		this.connectedAt = undefined
+		// A pairing code names the port this connection leased. Once that is gone
+		// the code leads nowhere, and the next connection may be to another relay.
+		this.pairingCodes.cancel()
 		client?.end()
 	}
 }

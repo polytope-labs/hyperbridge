@@ -162,6 +162,8 @@ Open **Operations → Remote access** in the dashboard and turn it on.
 
 Create a key in the device's SSH app, then paste its public key with a name — the private key never leaves the device. For apps that cannot generate keys, Simplex can generate the pair and show the private key once, with a QR code. The panel then lists everything the SSH app needs: host, port, username, host key fingerprint, and the local port forward.
 
+An app that carries its own SSH client can pair by scanning instead. Choose **Scan a code**, name the device, and the panel shows a QR code for five minutes. The app pairs the key it made itself, and the device appears in the list as soon as it has. The code pairs the first device that scans it, so show it only to the device you are pairing.
+
 In the SSH app, save a connection to that host and port, add the local forward, accept the host key after checking it against the fingerprint shown, and open `http://localhost:8686` in the device's browser.
 
 <Callout type="warn">

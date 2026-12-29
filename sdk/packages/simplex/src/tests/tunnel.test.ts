@@ -1066,7 +1066,7 @@ describe("TunnelService", { timeout: 30_000 }, () => {
 		expect(service.status().pairing).toBeUndefined()
 
 		// The code is spent: it pairs nobody else.
-		const second = utils.generateKeyPairSync("ed25519")
+		const second = generateKeyPair()
 		await expect(
 			phoneConnect({ port: port!, privateKey: second.private, username: `pair:${code.token}` }),
 		).rejects.toThrow()
@@ -1086,7 +1086,7 @@ describe("TunnelService", { timeout: 30_000 }, () => {
 		const service = startTunnel()
 		await waitFor(() => service.status().state === "connected")
 		const port = service.status().port!
-		const stranger = utils.generateKeyPairSync("ed25519")
+		const stranger = generateKeyPair()
 
 		// No code out: the username means nothing.
 		await expect(phoneConnect({ port, privateKey: stranger.private, username: "pair:" })).rejects.toThrow()
@@ -1140,7 +1140,7 @@ describe("TunnelService", { timeout: 30_000 }, () => {
 		expect(service.status().pairing).toBeUndefined()
 		await service.configure({ enabled: true })
 		await waitFor(() => service.status().state === "connected")
-		const stranger = utils.generateKeyPairSync("ed25519")
+		const stranger = generateKeyPair()
 		await expect(
 			phoneConnect({ port: service.status().port!, privateKey: stranger.private, username: `pair:${token}` }),
 		).rejects.toThrow()

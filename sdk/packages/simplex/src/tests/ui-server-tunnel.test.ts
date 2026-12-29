@@ -20,14 +20,14 @@ function fakeTunnel(): TunnelControls & {
 	enabled: boolean
 	relay: string
 	devices: string[]
-	pairing?: { label: string; expiresAt: number }
+	pairing?: { expiresAt: number }
 } {
 	const state = {
 		calls: [] as unknown[],
 		enabled: false,
 		relay: "simplex.tunnel.polytope.technology:443",
 		devices: [] as string[],
-		pairing: undefined as { label: string; expiresAt: number } | undefined,
+		pairing: undefined as { expiresAt: number } | undefined,
 	}
 	const status = (): TunnelStatusDto => ({
 		enabled: state.enabled,
@@ -59,19 +59,11 @@ function fakeTunnel(): TunnelControls & {
 			if (update.enabled !== undefined) state.enabled = update.enabled
 			if (update.relay !== undefined) state.relay = update.relay
 		}),
-		addDevice: vi.fn((label: string, publicKey?: string) => {
+		addDevice: vi.fn((label: string, publicKey: string) => {
 			if (publicKey === "bad") throw new Error("Not a valid SSH public key")
 			state.devices.push(label)
 			const device = status().devices.at(-1)!
-			return {
-				device,
-				privateKey:
-					publicKey === undefined
-						? "-----BEGIN OPENSSH PRIVATE KEY-----\nfake\n-----END OPENSSH PRIVATE KEY-----\n"
-						: undefined,
-				publicKey: publicKey ?? "ssh-ed25519 AAAA",
-				connection: status().connection,
-			}
+			return { device, publicKey, connection: status().connection }
 		}),
 		removeDevice: vi.fn((fingerprint: string) => {
 			const index = Number(fingerprint.replace("SHA256:dev", ""))
@@ -79,9 +71,8 @@ function fakeTunnel(): TunnelControls & {
 			state.devices.splice(index, 1)
 			return true
 		}),
-		offerPairing: vi.fn((label: string) => {
-			if (label.trim().length > 64) throw new Error("Device label must be 64 characters or fewer")
-			state.pairing = { label: label.trim(), expiresAt: 1790000300000 }
+		offerPairing: vi.fn(() => {
+			state.pairing = { expiresAt: 1790000300000 }
 			return { ...state.pairing, code: '{"simplexPairing":1,"token":"secret-token"}' }
 		}),
 		cancelPairing: vi.fn(() => {
@@ -137,7 +128,6 @@ function operatorContext(tunnel?: TunnelControls): OperatorContext & { configPat
 		bids: data.bids,
 		setPaused: vi.fn(),
 		setLogLevel: vi.fn(),
-		applyAllowlist: vi.fn(),
 		applyRebalancing: vi.fn(),
 		tunnel,
 		version: "0.0.0-test",
@@ -218,30 +208,26 @@ describe("UiServer remote-access routes", () => {
 	it("issues and withdraws a pairing code, and shows the code only to whoever asked for it", async () => {
 		const tunnel = fakeTunnel()
 		const { base } = await start(tunnel)
-		const offer = (body: unknown) =>
-			fetch(`${base}/api/tunnel/pairing`, { method: "POST", headers: CSRF, body: JSON.stringify(body) })
+		// Nothing to send: the device says what it is called when it pairs.
+		const offer = () => fetch(`${base}/api/tunnel/pairing`, { method: "POST", headers: CSRF })
 
 		// A code names the leased port, so there is none while the tunnel is off.
-		const early = await offer({ label: "phone" })
+		const early = await offer()
 		expect(early.status).toBe(409)
 		expect(tunnel.offerPairing).not.toHaveBeenCalled()
 
 		tunnel.enabled = true
-		expect((await offer({})).status).toBe(400)
-		expect((await offer({ label: "  " })).status).toBe(400)
-		expect((await offer({ label: "x".repeat(65) })).status).toBe(400)
 		expect((await fetch(`${base}/api/tunnel/pairing`)).status).toBe(405)
 
-		const issued = await offer({ label: " phone " })
+		const issued = await offer()
 		expect(issued.status).toBe(201)
 		expect(await issued.json()).toEqual({
-			label: "phone",
 			expiresAt: 1790000300000,
 			code: '{"simplexPairing":1,"token":"secret-token"}',
 		})
-		// Reading the status says a code is out and for whom. It never repeats the code.
+		// Reading the status says a code is out and until when. It never repeats the code.
 		const status = await (await fetch(`${base}/api/tunnel`)).text()
-		expect(JSON.parse(status).pairing).toEqual({ label: "phone", expiresAt: 1790000300000 })
+		expect(JSON.parse(status).pairing).toEqual({ expiresAt: 1790000300000 })
 		expect(status).not.toContain("secret-token")
 
 		const withdrawn = await fetch(`${base}/api/tunnel/pairing`, { method: "DELETE", headers: CSRF })
@@ -253,22 +239,25 @@ describe("UiServer remote-access routes", () => {
 	it("pairs and revokes devices", async () => {
 		const tunnel = fakeTunnel()
 		const { base } = await start(tunnel)
-		const missing = await fetch(`${base}/api/tunnel/devices`, {
-			method: "POST",
-			headers: CSRF,
-			body: JSON.stringify({ label: "  " }),
-		})
-		expect(missing.status).toBe(400)
+		const pair = (body: unknown) =>
+			fetch(`${base}/api/tunnel/devices`, { method: "POST", headers: CSRF, body: JSON.stringify(body) })
+		expect((await pair({ label: "  ", publicKey: "ssh-ed25519 AAAAown" })).status).toBe(400)
+		// A device brings its own public key: without one there is nothing to
+		// pair, and Simplex does not make a key pair for it.
+		for (const publicKey of [undefined, "", "   ", 42]) {
+			const refused = await pair({ label: "phone", publicKey })
+			expect(refused.status, String(publicKey)).toBe(400)
+			expect(((await refused.json()) as { error: string }).error).toBe("publicKey is required")
+		}
+		expect(tunnel.addDevice).not.toHaveBeenCalled()
 
-		const paired = await fetch(`${base}/api/tunnel/devices`, {
-			method: "POST",
-			headers: CSRF,
-			body: JSON.stringify({ label: "phone" }),
-		})
+		const paired = await pair({ label: "phone", publicKey: "ssh-ed25519 AAAAown" })
 		expect(paired.status).toBe(201)
-		const body = (await paired.json()) as { device: { label: string; fingerprint: string }; privateKey: string }
+		const body = (await paired.json()) as { device: { label: string; fingerprint: string }; publicKey: string }
+		expect(Object.keys(body).sort()).toEqual(["connection", "device", "publicKey"])
 		expect(body.device.label).toBe("phone")
-		expect(body.privateKey).toContain("OPENSSH PRIVATE KEY")
+		expect(body.publicKey).toBe("ssh-ed25519 AAAAown")
+		expect(tunnel.addDevice).toHaveBeenLastCalledWith("phone", "ssh-ed25519 AAAAown")
 		expect((await (await fetch(`${base}/api/tunnel`)).json()).devices).toHaveLength(1)
 
 		const revoked = await fetch(`${base}/api/tunnel/devices/revoke`, {
@@ -285,24 +274,6 @@ describe("UiServer remote-access routes", () => {
 		expect(again.status).toBe(404)
 		expect((await (await fetch(`${base}/api/tunnel`)).json()).devices).toHaveLength(0)
 
-		// Pasting a public key returns no private key. (The fake indexes devices by
-		// position, so this runs after the revoke checks.)
-		const pasted = await fetch(`${base}/api/tunnel/devices`, {
-			method: "POST",
-			headers: CSRF,
-			body: JSON.stringify({ label: "own", publicKey: "ssh-ed25519 AAAAown" }),
-		})
-		expect(pasted.status).toBe(201)
-		const pastedBody = (await pasted.json()) as { privateKey?: string; publicKey: string }
-		expect(pastedBody.privateKey).toBeUndefined()
-		expect(pastedBody.publicKey).toBe("ssh-ed25519 AAAAown")
-		expect(tunnel.addDevice).toHaveBeenLastCalledWith("own", "ssh-ed25519 AAAAown")
-		const wrongType = await fetch(`${base}/api/tunnel/devices`, {
-			method: "POST",
-			headers: CSRF,
-			body: JSON.stringify({ label: "x", publicKey: 42 }),
-		})
-		expect(wrongType.status).toBe(400)
 		const invalid = await fetch(`${base}/api/tunnel/devices`, {
 			method: "POST",
 			headers: CSRF,
@@ -310,6 +281,6 @@ describe("UiServer remote-access routes", () => {
 		})
 		expect(invalid.status).toBe(400)
 		expect(((await invalid.json()) as { error: string }).error).toMatch(/Not a valid/)
-		expect((await (await fetch(`${base}/api/tunnel`)).json()).devices).toHaveLength(1)
+		expect((await (await fetch(`${base}/api/tunnel`)).json()).devices).toHaveLength(0)
 	})
 })

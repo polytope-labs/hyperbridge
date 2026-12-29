@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto"
 import { lstatSync, unlinkSync, type Stats } from "node:fs"
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http"
 import { connect } from "node:net"
@@ -21,18 +20,16 @@ import {
 	type VaultToml,
 } from "@/config/filler-toml"
 import { emitFillerToml, writeConfigFileAtomic } from "@/cli/init/emit-toml"
-import { formatUnits, isAddress } from "viem"
-import { validateRpcUrls, type AllowlistConfig } from "@/services/FillerConfigService"
+import { formatUnits } from "viem"
+import { validateRpcUrls } from "@/services/FillerConfigService"
 import { withTimeout, PROBE_TIMEOUT_MS } from "@/cli/init/prompt-utils"
 import type { ActivityRecorder } from "@/data/recorder"
 import type {
 	ActivityEvent,
 	BidStore,
 	LimitOrderFilter,
-	NotificationSettings,
 	OrderLeg,
 	StateStore,
-	StoredPushSubscription,
 } from "@/data/types"
 import { OrderbookRequestError } from "@/orderbook/client"
 import { LimitOrderValidationError, type CreateLimitOrderRequest } from "@/orderbook/limit-orders"
@@ -56,7 +53,6 @@ import {
 } from "./http-util"
 import { matchesLogQuery, type LogQuery, type LogTail } from "./LogStore"
 import { serveStatic } from "./static"
-import { NotificationService, type OperatorNotification, type PushDelivery } from "./NotificationService"
 import {
 	handleSetupRequest,
 	maskToml,
@@ -87,7 +83,7 @@ import {
 
 const SSE_HEARTBEAT_INTERVAL_MS = 25_000
 
-/** Opens one self-cleaning SSE response shared by activity and native notifications. */
+/** Opens one self-cleaning SSE response. */
 function openSseStream(req: IncomingMessage, res: ServerResponse, clients: Set<ServerResponse>): void {
 	res.writeHead(200, {
 		"Content-Type": "text/event-stream",
@@ -142,7 +138,7 @@ export interface OperatorContext {
 	filler: PauseControl
 	/** `refresh` re-reads every chain now; absent, the snapshot is served as last refreshed. */
 	balances: Pick<BalanceProvider, "getSnapshot" | "on" | "off"> & Partial<Pick<BalanceProvider, "refresh">>
-	/** The running config; runtime edits (curves, allowlist, log level) are persisted back into it at configPath. */
+	/** The running config; runtime edits (curves, log level) are persisted back into it at configPath. */
 	/**
 	 * The running config. Typed as the file shape because `persistConfig`
 	 * regenerates the TOML from it: a `[simplex.signer]` block the binary parsed
@@ -156,7 +152,7 @@ export interface OperatorContext {
 		ActivityRecorder,
 		"recent" | "on" | "off" | "record" | "recordWalletTx" | "walletTxs" | "fills" | "orderHistory"
 	>
-	/** Durable operator state shared by pause and notification preferences. */
+	/** Durable operator state, where a pause is kept. */
 	state: StateStore
 	bids?: Pick<BidStore, "recent" | "stats" | "byCommitments">
 	/** The operator's limit orders. Always present: simplex prices from them. */
@@ -194,8 +190,6 @@ export interface OperatorContext {
 		reconfigure(vaults: VaultToml[], sweepIntervalMs?: number): Promise<void>
 	}
 	rebalancing?: { checkTriggers(): Promise<unknown> }
-	/** Applies a new allowlist to the running filler (persistence handled by the server). */
-	applyAllowlist(allowlist: AllowlistConfig | undefined): void
 	/** Applies rebalancing settings to the running filler; trigger checks read them live. */
 	applyRebalancing(rebalancing: FillerTomlConfig["rebalancing"]): void
 	/** First RPC URL for a running chain (state machine id) — backs the custom-token verify probe. */
@@ -374,13 +368,6 @@ export class UiServer {
 	/** Open log tails, each mapped to the unsubscribe that detaches it from the buffer. */
 	private logClients = new Map<ServerResponse, () => void>()
 	private activityListener?: (event: ActivityEvent) => void
-	private notifications?: NotificationService
-	private notificationClients = new Set<ServerResponse>()
-	private notificationListener?: (notification: OperatorNotification) => void
-	private nativeNotificationReceipts = new Map<
-		string,
-		{ resolve: (received: boolean) => void; timer: NodeJS.Timeout }
-	>()
 	private boundLoopback = true
 	/** How connections this server accepted arrived; stamped onto each socket. */
 	private listenProvenance: Provenance = "tcp"
@@ -395,7 +382,6 @@ export class UiServer {
 	 */
 	private configuredChainIds?: number[]
 	private readonly version: string
-	private readonly notificationAckTimeoutMs: number
 	/** Whether the config file is saved encrypted. The setup wizard tells the operator which it is. */
 	readonly configEncrypted: boolean
 
@@ -409,8 +395,6 @@ export class UiServer {
 		version?: string
 		/** Test injection for the operator-mode network probes (chain editor, token verify). */
 		deps?: SetupDeps
-		/** Test-only override for how long a native test waits for Electron to confirm it invoked the OS API. */
-		notificationAckTimeoutMs?: number
 	}) {
 		this.mode = opts.mode
 		this.configEncrypted = opts.configEncrypted === true
@@ -418,13 +402,9 @@ export class UiServer {
 		this.setup = opts.setup
 		this.uiDistDir = opts.uiDistDir
 		this.version = opts.version ?? opts.operator?.version ?? "unknown"
-		this.notificationAckTimeoutMs = opts.notificationAckTimeoutMs ?? 5_000
 		this.deps = resolveSetupDeps(opts.deps)
 		if (this.mode === "operator") this.startState = "running"
-		if (this.operator) {
-			this.subscribeActivity()
-			this.subscribeNotifications()
-		}
+		if (this.operator) this.subscribeActivity()
 		this.server = createServer((req, res) => {
 			this.handle(req, res).catch((err) => {
 				this.logger.error({ err }, "Unhandled UI request error")
@@ -682,19 +662,6 @@ export class UiServer {
 		}
 		for (const client of this.sseClients) client.end()
 		this.sseClients.clear()
-		if (this.notificationListener && this.notifications) {
-			this.notifications.off("notification", this.notificationListener)
-		}
-		this.notificationListener = undefined
-		this.notifications?.stop()
-		this.notifications = undefined
-		for (const { resolve, timer } of this.nativeNotificationReceipts.values()) {
-			clearTimeout(timer)
-			resolve(false)
-		}
-		this.nativeNotificationReceipts.clear()
-		for (const client of this.notificationClients) client.end()
-		this.notificationClients.clear()
 		for (const [client, unsubscribe] of this.logClients) {
 			unsubscribe()
 			client.end()
@@ -740,7 +707,6 @@ export class UiServer {
 		this.startState = "running"
 		this.startError = undefined
 		this.subscribeActivity()
-		this.subscribeNotifications()
 		this.logger.info("Setup complete — UI now in operator mode")
 	}
 
@@ -754,51 +720,6 @@ export class UiServer {
 			}
 		}
 		this.operator.activity.on("event", this.activityListener)
-	}
-
-	/** One alert source feeds native desktop SSE and every stored browser Push subscription. */
-	private subscribeNotifications(): void {
-		if (this.notifications || !this.operator) return
-		this.notifications = new NotificationService(
-			this.operator.state,
-			this.operator.balances,
-			this.operator.activity,
-			this.logger,
-		)
-		this.notificationListener = (notification) => {
-			const frame = `data: ${JSON.stringify(notification)}\n\n`
-			for (const client of this.notificationClients) client.write(frame)
-		}
-		this.notifications.on("notification", this.notificationListener)
-	}
-
-	/** Resolves only when Electron confirms it passed a native test alert to the operating system. */
-	private waitForNativeNotificationReceipt(receiptId: string): Promise<boolean> {
-		return new Promise((resolve) => {
-			const timer = setTimeout(() => {
-				this.nativeNotificationReceipts.delete(receiptId)
-				resolve(false)
-			}, this.notificationAckTimeoutMs)
-			timer.unref()
-			this.nativeNotificationReceipts.set(receiptId, { resolve, timer })
-		})
-	}
-
-	private cancelNativeNotificationReceipt(receiptId: string): void {
-		const pending = this.nativeNotificationReceipts.get(receiptId)
-		if (!pending) return
-		this.nativeNotificationReceipts.delete(receiptId)
-		clearTimeout(pending.timer)
-		pending.resolve(false)
-	}
-
-	private acknowledgeNativeNotification(receiptId: string): boolean {
-		const pending = this.nativeNotificationReceipts.get(receiptId)
-		if (!pending) return false
-		this.nativeNotificationReceipts.delete(receiptId)
-		clearTimeout(pending.timer)
-		pending.resolve(true)
-		return true
 	}
 
 	/** Reported by /api/setup/start-status while save-and-start boots the filler. */
@@ -1021,147 +942,6 @@ export class UiServer {
 			return sendJson(res, 200, balances.getSnapshot())
 		}
 
-		if (path === "/api/notifications") {
-			if (this.mode !== "operator" || !this.notifications)
-				return sendJson(res, 409, { error: "Filler is not running" })
-			if (method === "GET") {
-				try {
-					return sendJson(res, 200, await this.notifications.status())
-				} catch (err) {
-					return sendJson(res, 503, {
-						error: `Notifications are temporarily unavailable: ${err instanceof Error ? err.message : String(err)}`,
-					})
-				}
-			}
-			if (method !== "PUT") return sendJson(res, 405, { error: "Method not allowed" })
-			let body: Partial<NotificationSettings>
-			try {
-				body = JSON.parse(await readBody(req)) as Partial<NotificationSettings>
-			} catch {
-				return sendJson(res, 400, { error: "Invalid JSON body" })
-			}
-			const threshold = body.lowLiquidityThresholdUsd
-			if (
-				threshold !== null &&
-				(typeof threshold !== "number" || !Number.isFinite(threshold) || threshold <= 0)
-			) {
-				return sendJson(res, 400, { error: "lowLiquidityThresholdUsd must be a positive number or null" })
-			}
-			if (typeof body.swaps !== "boolean") return sendJson(res, 400, { error: "swaps must be a boolean" })
-			try {
-				return sendJson(
-					res,
-					200,
-					await this.notifications.updateSettings({ lowLiquidityThresholdUsd: threshold, swaps: body.swaps }),
-				)
-			} catch (err) {
-				return sendJson(res, 503, {
-					error: `Notifications are temporarily unavailable: ${err instanceof Error ? err.message : String(err)}`,
-				})
-			}
-		}
-
-		if (path === "/api/notifications/subscription") {
-			if (this.mode !== "operator" || !this.notifications)
-				return sendJson(res, 409, { error: "Filler is not running" })
-			if (method !== "POST" && method !== "DELETE") return sendJson(res, 405, { error: "Method not allowed" })
-			let body: StoredPushSubscription | { endpoint?: unknown }
-			try {
-				body = JSON.parse(await readBody(req)) as StoredPushSubscription | { endpoint?: unknown }
-			} catch {
-				return sendJson(res, 400, { error: "Invalid JSON body" })
-			}
-			try {
-				if (method === "DELETE") {
-					if (typeof body.endpoint !== "string") return sendJson(res, 400, { error: "endpoint is required" })
-					return sendJson(res, 200, await this.notifications.unsubscribe(body.endpoint))
-				}
-				return sendJson(res, 200, await this.notifications.subscribe(body as StoredPushSubscription))
-			} catch (err) {
-				const message = err instanceof Error ? err.message : String(err)
-				return sendJson(res, message === "Invalid push subscription" ? 400 : 503, { error: message })
-			}
-		}
-
-		if (path === "/api/notifications/test") {
-			if (this.mode !== "operator" || !this.notifications)
-				return sendJson(res, 409, { error: "Filler is not running" })
-			if (method !== "POST") return sendJson(res, 405, { error: "Method not allowed" })
-			try {
-				const raw = await readBody(req)
-				const body = raw ? (JSON.parse(raw) as { endpoint?: unknown; native?: unknown }) : {}
-				if (body.endpoint !== undefined && typeof body.endpoint !== "string") {
-					return sendJson(res, 400, { error: "endpoint must be a string" })
-				}
-				if (body.native !== undefined && typeof body.native !== "boolean") {
-					return sendJson(res, 400, { error: "native must be a boolean" })
-				}
-				const endpoint = body.endpoint as string | undefined
-				const native = body.native === true
-				if ((endpoint ? 1 : 0) + (native ? 1 : 0) !== 1) {
-					return sendJson(res, 400, {
-						error: "Select exactly one browser endpoint or the native desktop client",
-					})
-				}
-				const nativeClients = native ? this.notificationClients.size : 0
-				if (native && nativeClients === 0) {
-					return sendJson(res, 409, { error: "No connected notification device was found", nativeClients })
-				}
-				const receiptId = native ? randomUUID() : undefined
-				const nativeReceipt = receiptId ? this.waitForNativeNotificationReceipt(receiptId) : undefined
-				let delivery: PushDelivery
-				try {
-					delivery = await this.notifications.test({ endpoint, native, push: !native, receiptId })
-				} catch (err) {
-					if (receiptId) this.cancelNativeNotificationReceipt(receiptId)
-					return sendJson(res, 503, {
-						error: `Notifications are temporarily unavailable: ${err instanceof Error ? err.message : String(err)}`,
-					})
-				}
-				const nativeReceived = nativeReceipt && (await nativeReceipt) ? 1 : 0
-				if (delivery.pushSent + nativeReceived === 0) {
-					return sendJson(res, delivery.pushFailed > 0 ? 502 : 409, {
-						error:
-							delivery.pushFailed > 0
-								? "The notification service could not deliver to this device"
-								: endpoint
-									? "This browser is no longer subscribed"
-									: "The desktop app did not confirm displaying the notification",
-						...delivery,
-						nativeClients,
-						nativeReceived,
-					})
-				}
-				return sendJson(res, 200, { sent: true, ...delivery, nativeClients, nativeReceived })
-			} catch (err) {
-				return sendJson(res, 400, { error: err instanceof Error ? err.message : "Invalid JSON body" })
-			}
-		}
-
-		if (path === "/api/notifications/receipt") {
-			if (this.mode !== "operator" || !this.notifications)
-				return sendJson(res, 409, { error: "Filler is not running" })
-			if (method !== "POST") return sendJson(res, 405, { error: "Method not allowed" })
-			try {
-				const body = JSON.parse(await readBody(req)) as { receiptId?: unknown }
-				if (typeof body.receiptId !== "string") return sendJson(res, 400, { error: "receiptId is required" })
-				if (!this.acknowledgeNativeNotification(body.receiptId)) {
-					return sendJson(res, 404, { error: "Notification receipt was not found" })
-				}
-				return sendJson(res, 204, {})
-			} catch (err) {
-				return sendJson(res, 400, { error: err instanceof Error ? err.message : "Invalid JSON body" })
-			}
-		}
-
-		if (path === "/api/notifications/stream") {
-			if (this.mode !== "operator" || !this.notifications)
-				return sendJson(res, 409, { error: "Filler is not running" })
-			if (method !== "GET") return sendJson(res, 405, { error: "Method not allowed" })
-			openSseStream(req, res, this.notificationClients)
-			return
-		}
-
 		if (path === "/api/activity/orders") {
 			if (this.mode !== "operator") return sendJson(res, 409, { error: "Filler is not running" })
 			if (method !== "GET") return sendJson(res, 405, { error: "Method not allowed" })
@@ -1293,7 +1073,6 @@ export class UiServer {
 				toml: maskToml(op.config),
 				logLevel: op.config.simplex.logging ?? "info",
 				vaultConfigured: Boolean(op.vault),
-				allowlistUsers: op.config.allowlist?.users ?? [],
 				vaults: op.config.vault?.vaults ?? [],
 				sendTokens: this.sendTokenOptions(op),
 				knownVaults: this.knownVaultCatalog(op),
@@ -1345,12 +1124,6 @@ export class UiServer {
 			if (method !== "GET") return sendJson(res, 405, { error: "Method not allowed" })
 			if (!this.operator!.logs) return sendJson(res, 409, { error: LOGS_UNAVAILABLE })
 			return await this.streamLogs(req, res)
-		}
-
-		if (path === "/api/allowlist") {
-			if (this.mode !== "operator") return sendJson(res, 409, { error: "Filler is not running" })
-			if (method !== "PUT") return sendJson(res, 405, { error: "Method not allowed" })
-			return this.handleAllowlist(req, res)
 		}
 
 		if (path === "/api/bridge-top-up" || path.startsWith("/api/bridge-top-up/")) {
@@ -1424,14 +1197,6 @@ export class UiServer {
 				return sendJson(res, 200, { cancelled: true })
 			}
 			if (method !== "POST") return sendJson(res, 405, { error: "Method not allowed" })
-			let body: { label?: unknown }
-			try {
-				body = JSON.parse(await readBody(req))
-			} catch {
-				return sendJson(res, 400, { error: "Invalid JSON body" })
-			}
-			if (typeof body.label !== "string" || !body.label.trim())
-				return sendJson(res, 400, { error: "label is required" })
 			// A code names the port the relay leased, so there is none to give before
 			// the tunnel is up. That is the tunnel's state, not a mistake in the request.
 			if (tunnel.status().state !== "connected") {
@@ -1440,7 +1205,7 @@ export class UiServer {
 				})
 			}
 			try {
-				return sendJson(res, 201, tunnel.offerPairing(body.label))
+				return sendJson(res, 201, tunnel.offerPairing())
 			} catch (err) {
 				return sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) })
 			}
@@ -1460,8 +1225,10 @@ export class UiServer {
 			if (path === "/api/tunnel/devices") {
 				if (typeof body.label !== "string" || !body.label.trim())
 					return sendJson(res, 400, { error: "label is required" })
-				if (body.publicKey !== undefined && typeof body.publicKey !== "string") {
-					return sendJson(res, 400, { error: "publicKey must be a string" })
+				// The device's own public key, always: Simplex does not make a device's
+				// key pair, so a private key is never generated, shown or sent from here.
+				if (typeof body.publicKey !== "string" || !body.publicKey.trim()) {
+					return sendJson(res, 400, { error: "publicKey is required" })
 				}
 				try {
 					return sendJson(res, 201, tunnel.addDevice(body.label, body.publicKey))
@@ -2226,37 +1993,6 @@ export class UiServer {
 		const applied = Boolean(op.rebalancing)
 		this.logger.warn({ trigger, chains: entries.length }, "Rebalancing settings updated from the UI")
 		return sendJson(res, 200, { applied, restartNeeded: !applied, persisted })
-	}
-
-	private async handleAllowlist(req: IncomingMessage, res: ServerResponse): Promise<void> {
-		let body: { users?: string[] }
-		try {
-			body = JSON.parse(await readBody(req))
-		} catch {
-			return sendJson(res, 400, { error: "Invalid JSON body" })
-		}
-		if (!Array.isArray(body.users)) {
-			return sendJson(res, 400, { error: "Provide users as an array (empty to accept all users)" })
-		}
-		const users = body.users.map((u) => String(u).trim()).filter(Boolean)
-		const invalid = users.find((u) => !isAddress(u))
-		if (invalid) {
-			return sendJson(res, 400, { error: `Invalid address: ${invalid}` })
-		}
-
-		const op = this.operator!
-		// An empty list means "no allowlist" (accept everyone) — a present-but-empty
-		// allowlist would reject every order.
-		const bySource = op.config.allowlist?.bySource
-		const allowlist: AllowlistConfig | undefined =
-			users.length > 0 || (bySource && Object.keys(bySource).length > 0)
-				? { ...(users.length > 0 ? { users } : {}), ...(bySource ? { bySource } : {}) }
-				: undefined
-		op.applyAllowlist(allowlist)
-		op.config.allowlist = allowlist
-		const persisted = this.persistConfig()
-		this.logger.warn({ userCount: users.length }, "Allowlist updated from the UI")
-		return sendJson(res, 200, { users, persisted })
 	}
 }
 

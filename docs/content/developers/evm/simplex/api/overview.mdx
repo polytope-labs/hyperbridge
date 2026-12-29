@@ -63,12 +63,11 @@ In operator mode, the setup routes answer `410`. The exceptions are the four [va
 | `409` | The filler is not running, or a feature the route needs is not configured. |
 | `410` | A setup route was called after setup finished. |
 | `500` | The action failed on the solver, for example a vault transaction that reverted. |
-| `502` | The orderbook, or a push notification service, could not be reached. |
-| `503` | Notifications are temporarily unavailable. |
+| `502` | The orderbook could not be reached. |
 
 ## Streams
 
-Three routes stream [Server-Sent Events](https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events) instead of returning JSON once: [`/api/events`](/developers/evm/simplex/api/activity#get-apievents), [`/api/logs/stream`](/developers/evm/simplex/api/logs#get-apilogsstream) and [`/api/notifications/stream`](/developers/evm/simplex/api/notifications#get-apinotificationsstream). Each event is a `data:` line holding one JSON object.
+Two routes stream [Server-Sent Events](https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events) instead of returning JSON once: [`/api/events`](/developers/evm/simplex/api/activity#get-apievents) and [`/api/logs/stream`](/developers/evm/simplex/api/logs#get-apilogsstream). Each event is a `data:` line holding one JSON object.
 
 Read one with `curl -N`, which prints events as they arrive:
 
@@ -76,7 +75,7 @@ Read one with `curl -N`, which prints events as they arrive:
 curl -sN $SIMPLEX/api/events
 ```
 
-`/api/events` and `/api/notifications/stream` send a `:keepalive` comment every 25 seconds, so a quiet stream is not mistaken for a dead one.
+`/api/events` sends a `:keepalive` comment every 25 seconds, so a quiet stream is not mistaken for a dead one.
 
 ## Routes
 
@@ -130,7 +129,6 @@ curl -sN $SIMPLEX/api/events
 | `GET` | [`/api/config`](/developers/evm/simplex/api/configuration#get-apiconfig) | The running config with secrets masked |
 | `GET` | [`/api/chains`](/developers/evm/simplex/api/configuration#get-apichains) | The configured chains, and the chains that can be added |
 | `PUT` | [`/api/chains`](/developers/evm/simplex/api/configuration#put-apichains) | Replace the chain set, from the next restart |
-| `PUT` | [`/api/allowlist`](/developers/evm/simplex/api/configuration#put-apiallowlist) | Replace the order allowlist |
 
 ### [Logs](/developers/evm/simplex/api/logs)
 
@@ -139,18 +137,6 @@ curl -sN $SIMPLEX/api/events
 | `GET` | [`/api/logs`](/developers/evm/simplex/api/logs#get-apilogs) | Log records since launch, filtered |
 | `GET` | [`/api/logs/stream`](/developers/evm/simplex/api/logs#get-apilogsstream) | A stream of log records as they are written |
 | `PUT` | [`/api/log-level`](/developers/evm/simplex/api/logs#put-apilog-level) | Change the log level |
-
-### [Notifications](/developers/evm/simplex/api/notifications)
-
-| Method | Route | What it does |
-|---|---|---|
-| `GET` | [`/api/notifications`](/developers/evm/simplex/api/notifications#get-apinotifications) | Alert settings, and the key browsers subscribe with |
-| `PUT` | [`/api/notifications`](/developers/evm/simplex/api/notifications#put-apinotifications) | Change alert settings |
-| `POST` | [`/api/notifications/subscription`](/developers/evm/simplex/api/notifications#post-apinotificationssubscription) | Subscribe a browser to push alerts |
-| `DELETE` | [`/api/notifications/subscription`](/developers/evm/simplex/api/notifications#delete-apinotificationssubscription) | Unsubscribe a browser |
-| `POST` | [`/api/notifications/test`](/developers/evm/simplex/api/notifications#post-apinotificationstest) | Send a test alert |
-| `GET` | [`/api/notifications/stream`](/developers/evm/simplex/api/notifications#get-apinotificationsstream) | A stream of alerts, for Simplex Desktop |
-| `POST` | [`/api/notifications/receipt`](/developers/evm/simplex/api/notifications#post-apinotificationsreceipt) | Confirm a test alert was shown, for Simplex Desktop |
 
 ### [Remote access](/developers/evm/simplex/api/remote-access)
 

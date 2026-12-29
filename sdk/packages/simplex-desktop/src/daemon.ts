@@ -75,6 +75,8 @@ export function daemonArgs(launch: DaemonLaunch): string[] {
 		"json",
 		"--data-dir",
 		launch.dataDir,
+		// A phone pairs from the desktop app without a setting to turn on first.
+		"--remote-access-default-on",
 		...(launch.configKey ? ["--config-key-stdin"] : []),
 	]
 }

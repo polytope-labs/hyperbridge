@@ -8,7 +8,6 @@
         "wallet",
         "configuration",
         "logs",
-        "notifications",
         "remote-access",
         "setup"
     ],

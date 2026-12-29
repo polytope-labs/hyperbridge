@@ -18,7 +18,7 @@ consider enabled groups. The dashboard drawer shows one summary line ("2 vaults 
 Arbitrum", from the saved config) with Sweep now / Redeem all beside it, the editor, then Save; the
 duplicate inner heading is gone and the restart caveat appears only when the filler booted without a
 vault venue. Send funds and Vault treasury live on the Wallet page (`ui/src/operator/WalletTools.tsx`,
-rendered above the ledger by `Wallet.tsx`); Operations keeps the allowlist and chain editors. The
+rendered above the ledger by `Wallet.tsx`); Operations keeps the chain editor and remote access. The
 vault editor's "Enable chain" link closes its sheet and calls `onOpenChains`, which `Operator` turns
 into `setTab("operations")` plus an `initialPanel="chains"` prop that `Operations` opens once and
 acknowledges through `onInitialPanelShown`. Selecting a curated vault directly or

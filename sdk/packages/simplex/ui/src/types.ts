@@ -13,10 +13,7 @@ export type {
 	LimitOrderFill,
 	LimitOrderSide,
 	LimitOrderStatus,
-	NotificationSettings,
-	OperatorNotification,
 	StoredBid,
-	StoredPushSubscription,
 } from "@/data/types"
 export type { CreateLimitOrderRequest } from "@/orderbook/limit-orders"
 export type { OrderbookSnapshot, OrderbookLevel, OrderbookLevelOrder } from "@/orderbook/types"
@@ -54,11 +51,9 @@ export type {
 	StatusOperator,
 	TunnelConnectionDto,
 	TunnelDeviceDto,
-	TunnelNewDeviceDto,
 	TunnelPairingCodeDto,
 	TunnelStatusDto,
 	VaultSweepDto,
 	WalletTxDto,
 } from "@/services/server/dto"
-export type { NotificationStatus } from "@/services/server/NotificationService"
 export type { ChainFunding } from "@/services/chain-funding"

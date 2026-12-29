@@ -58,13 +58,11 @@ export interface KnownRelay {
 
 const DEVICE_COMMENT_PREFIX = "simplex-device:"
 
-/** A device's label as it is stored: trimmed, and refused when empty or over 64 characters. */
-export function deviceLabel(label: string): string {
-	const clean = label.trim()
-	if (!clean) throw new Error("Device label is required")
-	if (clean.length > 64) throw new Error("Device label must be 64 characters or fewer")
-	return clean
-}
+/** The longest label a device is listed under. */
+export const DEVICE_LABEL_MAX = 64
+
+/** What a device is listed as when it has no name of its own. */
+export const UNNAMED_DEVICE = "unnamed device"
 
 /** OpenSSH-style `SHA256:` fingerprint (unpadded base64) of a public key blob. */
 export function fingerprintOf(publicKeyBlob: Buffer): string {
@@ -131,29 +129,21 @@ export class TunnelKeyStore {
 	}
 
 	/**
-	 * Authorizes a device. With `publicKey` (the phone generated its own pair and
-	 * pasted the `.pub` line) nothing secret is ever seen here. Without it a key
-	 * pair is minted and the private half returned once, never stored.
+	 * Authorizes a device's public key under `label`. Only ever a public key: a
+	 * device makes its own pair, so its private half is never here to leak.
 	 */
-	addDevice(label: string, publicKey?: string): { device: DeviceRecord; privateKey?: string } {
-		const cleanLabel = deviceLabel(label)
-		const addedAt = Date.now()
-		const comment = `${DEVICE_COMMENT_PREFIX}${encodeURIComponent(cleanLabel)}:${addedAt}`
-		let publicLine: string
-		let privateKey: string | undefined
-		if (publicKey !== undefined) {
-			publicLine = normalizePublicKey(publicKey)
-		} else {
-			const pair = generateKeyPair(comment)
-			publicLine = pair.public.trim().split(/\s+/).slice(0, 2).join(" ")
-			privateKey = pair.private
+	addDevice(label: string, publicKey: string): DeviceRecord {
+		const cleanLabel = label.trim()
+		if (!cleanLabel) throw new Error("Device label is required")
+		if (cleanLabel.length > DEVICE_LABEL_MAX) {
+			throw new Error(`Device label must be ${DEVICE_LABEL_MAX} characters or fewer`)
 		}
+		const publicLine = normalizePublicKey(publicKey)
 		const fingerprint = fingerprintOfKeyText(publicLine)
 		if (this.isAuthorized(fingerprint)) throw new Error(`That key is already paired (${fingerprint})`)
-		const lines = this.devices().map(deviceLine)
-		lines.push(`${publicLine} ${comment}`)
-		this.writePrivate("authorized_keys", `${lines.join("\n")}\n`)
-		return { device: { fingerprint, label: cleanLabel, publicKey: publicLine, addedAt }, privateKey }
+		const device = { fingerprint, label: cleanLabel, publicKey: publicLine, addedAt: Date.now() }
+		this.writePrivate("authorized_keys", `${[...this.devices(), device].map(deviceLine).join("\n")}\n`)
+		return device
 	}
 
 	removeDevice(fingerprint: string): boolean {
@@ -242,7 +232,7 @@ function parseDeviceComment(comment: string): { label: string; addedAt: number }
 		}
 	}
 	// A line added by hand: the comment is the label, as OpenSSH treats it.
-	return { label: comment || "unnamed device", addedAt: 0 }
+	return { label: comment || UNNAMED_DEVICE, addedAt: 0 }
 }
 
 /**

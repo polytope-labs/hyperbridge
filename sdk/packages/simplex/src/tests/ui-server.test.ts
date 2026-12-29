@@ -174,7 +174,6 @@ function baseOperator(overrides: Partial<OperatorContext> = {}): TestOperator {
 		bids: data.bids,
 		setPaused: (paused: boolean) => data.state.set({ paused }),
 		setLogLevel: (level: LogLevel) => loggers.setLevel(level),
-		applyAllowlist: vi.fn(),
 		applyRebalancing: vi.fn(),
 		version: "0.0.0-test",
 		startedAt: Date.now(),
@@ -192,11 +191,7 @@ describe("UiServer (operator mode)", () => {
 		server = undefined
 	})
 
-	async function startServer(
-		overrides: Partial<OperatorContext> = {},
-		deps?: SetupDeps,
-		notificationAckTimeoutMs?: number,
-	) {
+	async function startServer(overrides: Partial<OperatorContext> = {}, deps?: SetupDeps) {
 		const filler = fakePauseControl()
 		const operator = baseOperator({
 			filler,
@@ -208,7 +203,7 @@ describe("UiServer (operator mode)", () => {
 			}),
 			...overrides,
 		})
-		server = new UiServer({ mode: "operator", operator, deps, notificationAckTimeoutMs })
+		server = new UiServer({ mode: "operator", operator, deps })
 		const port = await server.start(0)
 		return {
 			base: `http://127.0.0.1:${port}`,
@@ -351,151 +346,6 @@ describe("UiServer (operator mode)", () => {
 			chains: [{ chainId: 8453, usdc: 1500, assets: [] }],
 			issues: [],
 		})
-	})
-
-	it("persists notification rules and streams a test alert to native desktop clients", async () => {
-		const { base, operator } = await startServer()
-		const initial = await (await fetch(`${base}/api/notifications`)).json()
-		expect(initial).toMatchObject({
-			settings: { lowLiquidityThresholdUsd: null, swaps: false },
-			subscriptionCount: 0,
-		})
-		expect(initial.vapidPublicKey).toEqual(expect.any(String))
-
-		const update = await put(base, "/api/notifications", { lowLiquidityThresholdUsd: 1_000, swaps: true })
-		expect(update.status).toBe(200)
-		expect((await update.json()).settings).toEqual({ lowLiquidityThresholdUsd: 1_000, swaps: true })
-		expect((await operator.state!.get()).notifications?.settings).toEqual({
-			lowLiquidityThresholdUsd: 1_000,
-			swaps: true,
-		})
-
-		const bad = await put(base, "/api/notifications", { lowLiquidityThresholdUsd: 0, swaps: true })
-		expect(bad.status).toBe(400)
-
-		const subscription = {
-			endpoint: "https://push.example/subscription-1",
-			keys: { p256dh: "public-key", auth: "auth-secret" },
-		}
-		const subscribed = await fetch(`${base}/api/notifications/subscription`, {
-			method: "POST",
-			headers: { ...CSRF, "Content-Type": "application/json" },
-			body: JSON.stringify(subscription),
-		})
-		expect((await subscribed.json()).subscriptionCount).toBe(1)
-		const unsubscribed = await fetch(`${base}/api/notifications/subscription`, {
-			method: "DELETE",
-			headers: { ...CSRF, "Content-Type": "application/json" },
-			body: JSON.stringify({ endpoint: subscription.endpoint }),
-		})
-		expect((await unsubscribed.json()).subscriptionCount).toBe(0)
-		const staleBrowser = await fetch(`${base}/api/notifications/test`, {
-			method: "POST",
-			headers: { ...CSRF, "Content-Type": "application/json" },
-			body: JSON.stringify({ endpoint: subscription.endpoint }),
-		})
-		expect(staleBrowser.status).toBe(409)
-		expect(await staleBrowser.json()).toMatchObject({ error: "This browser is no longer subscribed" })
-		const nowhere = await fetch(`${base}/api/notifications/test`, {
-			method: "POST",
-			headers: { ...CSRF, "Content-Type": "application/json" },
-			body: JSON.stringify({ native: true }),
-		})
-		expect(nowhere.status).toBe(409)
-
-		const controller = new AbortController()
-		const stream = await fetch(`${base}/api/notifications/stream`, { signal: controller.signal })
-		const reader = stream.body!.getReader()
-		await reader.read() // :ok
-		const testResponse = fetch(`${base}/api/notifications/test`, {
-			method: "POST",
-			headers: { ...CSRF, "Content-Type": "application/json" },
-			body: JSON.stringify({ native: true }),
-		})
-		const frame = new TextDecoder().decode((await reader.read()).value)
-		const notification = JSON.parse(frame.slice("data: ".length))
-		expect(notification).toMatchObject({
-			title: "Simplex notifications are working",
-			receiptId: expect.any(String),
-		})
-		const receipt = await fetch(`${base}/api/notifications/receipt`, {
-			method: "POST",
-			headers: { ...CSRF, "Content-Type": "application/json" },
-			body: JSON.stringify({ receiptId: notification.receiptId }),
-		})
-		expect(receipt.status).toBe(204)
-		const test = await testResponse
-		expect(test.status).toBe(200)
-		expect(await test.json()).toMatchObject({ sent: true, nativeReceived: 1 })
-		controller.abort()
-	})
-
-	it("does not claim native test delivery until Electron confirms the notification", async () => {
-		const { base } = await startServer({}, undefined, 25)
-		const controller = new AbortController()
-		const stream = await fetch(`${base}/api/notifications/stream`, { signal: controller.signal })
-		const reader = stream.body!.getReader()
-		await reader.read() // :ok
-
-		const test = await fetch(`${base}/api/notifications/test`, {
-			method: "POST",
-			headers: { ...CSRF, "Content-Type": "application/json" },
-			body: JSON.stringify({ native: true }),
-		})
-
-		expect(test.status).toBe(409)
-		expect(await test.json()).toMatchObject({
-			error: "The desktop app did not confirm displaying the notification",
-			nativeReceived: 0,
-		})
-		controller.abort()
-	})
-
-	it("streams a low-liquidity alert from a balance snapshot event", async () => {
-		const balances = testBalanceSource(stableBalanceSnapshot(500))
-		const { base } = await startServer({ balances })
-		const settings = await put(base, "/api/notifications", {
-			lowLiquidityThresholdUsd: 100,
-			swaps: false,
-		})
-		expect(settings.status).toBe(200)
-
-		const controller = new AbortController()
-		const stream = await fetch(`${base}/api/notifications/stream`, { signal: controller.signal })
-		const reader = stream.body!.getReader()
-		await reader.read() // :ok
-
-		balances.setSnapshot(stableBalanceSnapshot(50))
-		const frame = new TextDecoder().decode((await reader.read()).value)
-		expect(JSON.parse(frame.slice("data: ".length))).toMatchObject({
-			title: "Simplex liquidity is low",
-			tag: "simplex-low-liquidity",
-		})
-		controller.abort()
-	})
-
-	it("reports notification initialization failures and recovers on a later request", async () => {
-		const persisted = new MemoryDataStore().state
-		let unavailable = true
-		const state = {
-			get: async () => {
-				if (unavailable) throw new Error("state store unavailable")
-				return persisted.get()
-			},
-			set: (value: Awaited<ReturnType<typeof persisted.get>>) => persisted.set(value),
-		}
-		const { base } = await startServer({ state })
-
-		const failed = await fetch(`${base}/api/notifications`)
-		expect(failed.status).toBe(503)
-		expect(await failed.json()).toMatchObject({
-			error: "Notifications are temporarily unavailable: state store unavailable",
-		})
-
-		unavailable = false
-		const recovered = await fetch(`${base}/api/notifications`)
-		expect(recovered.status).toBe(200)
-		expect(await recovered.json()).toMatchObject({ subscriptionCount: 0 })
 	})
 
 	it("rejects mutating requests without the X-Simplex-UI header", async () => {
@@ -677,32 +527,6 @@ describe("UiServer (operator mode)", () => {
 			method: "PUT",
 			headers: CSRF,
 			body: JSON.stringify({ level: "loud" }),
-		})
-		expect(bad.status).toBe(400)
-	})
-
-	it("updates the allowlist at runtime and persists it", async () => {
-		const { base, operator } = await startServer()
-		const user = "0x1111111111111111111111111111111111111111"
-
-		const res = await fetch(`${base}/api/allowlist`, {
-			method: "PUT",
-			headers: CSRF,
-			body: JSON.stringify({ users: [user] }),
-		})
-		expect(await res.json()).toEqual({ users: [user], persisted: true })
-		expect(operator.applyAllowlist).toHaveBeenCalledWith({ users: [user] })
-		const written = parse(readFileSync(operator.configPath!, "utf-8")) as FillerConfigFile
-		expect(written.allowlist?.users).toEqual([user])
-
-		// empty list removes the allowlist entirely (accept everyone)
-		await fetch(`${base}/api/allowlist`, { method: "PUT", headers: CSRF, body: JSON.stringify({ users: [] }) })
-		expect(operator.applyAllowlist).toHaveBeenLastCalledWith(undefined)
-
-		const bad = await fetch(`${base}/api/allowlist`, {
-			method: "PUT",
-			headers: CSRF,
-			body: JSON.stringify({ users: ["nope"] }),
 		})
 		expect(bad.status).toBe(400)
 	})

@@ -5,8 +5,9 @@ relay on 2026-09-07.
 
 1. `bin/simplex.ts` `startFiller` builds `TunnelService` after the filler boots (data dir, the
    `[simplex.tunnel]` block, and a lazy `uiTarget` that resolves the UI's bound port) and calls
-   `start()`; it is a no-op unless `enabled`. The setup wizard path never reaches this until
-   save-and-start, so init mode is never tunneled.
+   `start()`; it is a no-op unless `enabled`. `enabled` is the config's value, or `enabledByDefault`
+   when the config leaves it out: the desktop app sets that with `--remote-access-default-on`. The
+   setup wizard path never reaches this until save-and-start, so init mode is never tunneled.
 2. `TunnelService.connect` parses the relay address (default port 443), opens an `ssh2` client with
    the operator key from `tunnel/operator_key` (created on first use), keepalives every 15s, and a
    `hostVerifier` that compares the relay key's SHA256 fingerprint with `relayHostKey` or the
@@ -21,9 +22,11 @@ relay on 2026-09-07.
    looks the fingerprint up in `authorized_keys` on every attempt (so revocation is immediate),
    verifies the signature, and after three failures ends the connection; a source with ten
    failures in ten minutes is refused at `inject`. A key that is not in `authorized_keys` is
-   considered only when its user name is `pair:<token>` and `PairingCodes.accepts` the token; once
-   its signature verifies, `redeem` spends the code, `TunnelKeyStore.addDevice` authorizes the key
-   under the code's label, and the same login continues. After `ready`, `session`, `openssh.streamlocal`
+   considered only when its user name is `pair:<token>` or `pair:<token>:<name>` and
+   `PairingCodes.accepts` the token; once its signature verifies, `redeem` spends the code,
+   `TunnelKeyStore.addDevice` authorizes the key under the name the device gave (`pairingLoginOf`:
+   percent-decoded, one line, at most 64 characters, `unnamed device` when there is none), and the
+   same login continues. After `ready`, `session`, `openssh.streamlocal`
    and global requests are rejected; a `tcpip` request is accepted only when its destination is
    the UI port on the UI host (or any loopback name when the UI is on loopback), then piped to a
    `net.connect` to the UI server.
@@ -34,14 +37,15 @@ relay on 2026-09-07.
 8. `UiServer`: `GET /api/tunnel` returns `status()`; `PUT /api/tunnel` validates, rewrites
    `config.simplex.tunnel`, persists the file, then `configure()`s the live service;
    `status()` carries a `connection` block (host, port, username, host-key fingerprint, local
-   forward) built by `TunnelService.connection()`, which pairing returns too, so the dashboard renders
-   the SSH fields whether or not a device was just paired.
-   `POST /api/tunnel/devices` with `publicKey` normalises and authorizes the phone's own key
-   (`normalizePublicKey` → `TunnelKeyStore.addDevice`) and returns no private key; without it,
-   `addDevice` mints a pair and returns the private key once; `POST /api/tunnel/devices/revoke`
+   forward) built by `TunnelService.connection()`, which the dashboard renders under its "SSH
+   client" tab.
+   `POST /api/tunnel/devices` takes a `label` and the device's own `publicKey`, which it normalises
+   and authorizes (`normalizePublicKey` → `TunnelKeyStore.addDevice`). A device's key pair is never
+   made here, so no route returns a private key. `POST /api/tunnel/devices/revoke`
    deletes the line. `POST /api/tunnel/pairing` calls `TunnelService.offerPairing`, which issues a
    one-time code (`PairingCodes`: in memory, five minutes, one outstanding) and returns the QR text
    from `encodePairingCode`; `DELETE` withdraws it, as does the tunnel dropping; `status().pairing`
-   carries its label and expiry, never the token. `RemoteAccess.tsx` polls the
-   status every 3s while the sheet is open, and every second while a pairing code is on screen, and
-   renders the private key or the pairing code as a QR code with `qrcode`.
+   carries its expiry, never the token. `RemoteAccess.tsx` polls the
+   status every 3s while the sheet is open, and every second while a pairing code is out. Its
+   "Pair device" tab asks for a code when it opens, renders it as a QR code with `qrcode`, and
+   withdraws it when the tab goes.

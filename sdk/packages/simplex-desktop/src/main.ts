@@ -17,7 +17,6 @@ import {
 	Tray,
 } from "electron"
 import electronUpdater from "electron-updater"
-import type { OperatorNotification } from "@hyperbridge/simplex"
 import { ensureDaemon, probeHealth, type DaemonLaunch } from "./daemon"
 import { installSessionSecurity, installWebContentsSecurity, rendererWebPreferences } from "./desktop-security"
 import {
@@ -32,7 +31,6 @@ import {
 import { markSessionEnded, markSessionStarted, previousUncleanSession } from "./session-marker"
 import { assertResources, resourcePaths, socketPathFor, userDataOverrideFromArgv } from "./desktop-paths"
 import { latestLogPath, loginItemExecutable, LoginItemController } from "./login-item"
-import { DesktopNotificationClient, desktopNotificationUrl } from "./notification-client"
 import {
 	assertProfileCanBeReset,
 	claimProfile,
@@ -97,7 +95,6 @@ let intentionalStop = false
 /** Set once a reset is confirmed: nothing may start the solver again before the app relaunches. */
 let resetting = false
 let updateCoordinator: UpdateCoordinator | undefined
-let notificationClient: DesktopNotificationClient | undefined
 let vault: DesktopVault | undefined
 let updateStatus: UpdateStatus = { state: "disabled", channel: "stable" }
 
@@ -229,21 +226,6 @@ function notifySolverFailure(status: SolverStatus): void {
 		notification.show()
 	} catch (error) {
 		console.error(`Simplex could not display its solver notification: ${errorMessage(error)}`)
-	}
-}
-
-function notifyOperator(notification: OperatorNotification, onShown?: () => void): void {
-	if (!Notification.isSupported()) return
-	try {
-		const nativeNotification = new Notification({ title: notification.title, body: notification.body })
-		nativeNotification.on("click", () => void safeShowWindow(notification.url))
-		nativeNotification.once("show", () => onShown?.())
-		nativeNotification.once("failed", (_event, error) => {
-			console.error(`Simplex could not display its operator notification: ${error}`)
-		})
-		nativeNotification.show()
-	} catch (error) {
-		console.error(`Simplex could not display its operator notification: ${errorMessage(error)}`)
 	}
 }
 
@@ -568,18 +550,13 @@ async function resetConfiguration(): Promise<void> {
 	quitApp()
 }
 
-async function createWindow(notificationPath?: string): Promise<void> {
+async function createWindow(): Promise<void> {
 	if (mainWindow && !mainWindow.isDestroyed()) {
 		const window = mainWindow
 		if (window.isMinimized()) window.restore()
 		window.show()
 		window.focus()
 		await rendererRecovery?.show()
-		if (notificationPath && !window.isDestroyed() && !quitting && !installingUpdate) {
-			void window
-				.loadURL(desktopNotificationUrl(notificationPath))
-				.catch((error) => console.error(`Simplex could not open the notification page: ${errorMessage(error)}`))
-		}
 		return
 	}
 	if (!supervisor) return
@@ -657,19 +634,17 @@ async function createWindow(notificationPath?: string): Promise<void> {
 	})
 	window.once("ready-to-show", () => window.show())
 	refreshNativeUi()
-	await recovery.loadInitial(() =>
-		window.loadURL(notificationPath ? desktopNotificationUrl(notificationPath) : "simplex://local/"),
-	)
+	await recovery.loadInitial(() => window.loadURL("simplex://local/"))
 }
 
-async function showWindow(notificationPath?: string): Promise<void> {
+async function showWindow(): Promise<void> {
 	if (process.platform === "darwin") await app.dock?.show()
-	await createWindow(notificationPath)
+	await createWindow()
 }
 
-async function safeShowWindow(notificationPath?: string): Promise<void> {
+async function safeShowWindow(): Promise<void> {
 	try {
-		await showWindow(notificationPath)
+		await showWindow()
 	} catch (error) {
 		reportActionError("Simplex could not open its window", error)
 	}
@@ -770,7 +745,6 @@ async function prepareDesktop(): Promise<void> {
 			}
 		},
 		onUnlocked: () => {
-			notificationClient?.start()
 			updateCoordinator?.start()
 			refreshNativeUi()
 		},
@@ -810,14 +784,6 @@ async function prepareDesktop(): Promise<void> {
 	})
 	app.setAboutPanelOptions({ applicationName: "Simplex", applicationVersion: app.getVersion() })
 	createTray()
-	notificationClient = new DesktopNotificationClient({
-		socketPath,
-		onNotification: (notification) => {
-			notifyOperator(notification, () => {
-				if (notification.receiptId) notificationClient?.acknowledge(notification.receiptId)
-			})
-		},
-	})
 	supervisor.start()
 	const updateAuthenticity = updateAuthenticityForInstallation({
 		packaged: app.isPackaged,
@@ -935,7 +901,6 @@ if (!app.requestSingleInstanceLock()) {
 		if (!installingUpdate) {
 			daemonLaunch?.configKey?.fill(0)
 			supervisor?.stop()
-			notificationClient?.stop()
 			updateCoordinator?.dispose()
 		}
 		if (powerSaveBlockerId !== undefined && powerSaveBlocker.isStarted(powerSaveBlockerId)) {

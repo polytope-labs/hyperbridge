@@ -297,7 +297,6 @@ export interface ConfigDto {
 	toml: string
 	logLevel: string
 	vaultConfigured: boolean
-	allowlistUsers: string[]
 	vaults: VaultToml[]
 	sendTokens: Record<string, SendTokenOption[]>
 	/**
@@ -326,6 +325,11 @@ export interface TunnelDeviceDto {
 /** GET /api/tunnel */
 export interface TunnelStatusDto {
 	enabled: boolean
+	/**
+	 * True under the desktop app, where remote access is on unless the config
+	 * turns it off. The dashboard then offers no switch while it is on.
+	 */
+	enabledByDefault?: boolean
 	state: TunnelState
 	/** `host:port` of the relay in use. */
 	relay: string
@@ -349,11 +353,11 @@ export interface TunnelStatusDto {
 	 */
 	connection: TunnelConnectionDto
 	/**
-	 * The pairing code waiting to be scanned, when there is one: who it pairs and
-	 * when it lapses, never the code. It goes when the code is used, cancelled,
-	 * replaced or expired, or when the tunnel drops.
+	 * The pairing code waiting to be scanned, when there is one: when it lapses,
+	 * never the code. It goes when the code is used, cancelled, replaced or
+	 * expired, or when the tunnel drops.
 	 */
-	pairing?: { label: string; expiresAt: number }
+	pairing?: { expiresAt: number }
 	/** True when this status was read through the tunnel, where remote access cannot be changed. */
 	readOnly?: boolean
 }
@@ -370,15 +374,9 @@ export interface TunnelConnectionDto {
 	localForward: string
 }
 
-/**
- * POST /api/tunnel/devices. When the request carried the phone's own public
- * key there is no private key here; when simplex generated the pair, the
- * private key is returned once and never stored.
- */
+/** POST /api/tunnel/devices: the device whose public key was just paired. */
 export interface TunnelNewDeviceDto {
 	device: TunnelDeviceDto
-	/** OpenSSH-format private key for the phone; absent for a pasted public key. */
-	privateKey?: string
 	publicKey: string
 	connection: TunnelConnectionDto
 }
@@ -389,8 +387,6 @@ export interface TunnelNewDeviceDto {
  * key is typed or shown anywhere.
  */
 export interface TunnelPairingCodeDto {
-	/** The label the device is paired under. */
-	label: string
 	/** Unix milliseconds after which the code pairs nothing. */
 	expiresAt: number
 	/**

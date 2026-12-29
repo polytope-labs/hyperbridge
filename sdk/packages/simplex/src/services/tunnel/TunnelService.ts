@@ -10,7 +10,7 @@ import type {
 	TunnelStatusDto,
 } from "../server/dto"
 import { EmbeddedSshServer } from "./EmbeddedSshServer"
-import { deviceLabel, fingerprintOf, TunnelKeyStore, type StoredKey } from "./keys"
+import { fingerprintOf, TunnelKeyStore, type StoredKey } from "./keys"
 import { encodePairingCode, PairingCodes } from "./pairing"
 
 // ssh2 is CommonJS: named imports resolve under vitest's transform but not in
@@ -70,7 +70,10 @@ const TUNNEL_USERNAME = "simplex"
 
 /** `[simplex.tunnel]` in the config file. */
 export interface TunnelConfig {
-	/** Off by default: enabling it makes the embedded SSH server reachable from the internet. */
+	/**
+	 * Makes the embedded SSH server reachable from the internet. Left out, it is
+	 * off under the CLI and on under the desktop app.
+	 */
 	enabled?: boolean
 	/** `host[:port]`; port defaults to 443. */
 	relay?: string
@@ -83,14 +86,14 @@ export interface TunnelControls {
 	status(): TunnelStatusDto
 	/** Applies a new enabled flag and/or relay address; reconnects as needed. */
 	configure(update: { enabled?: boolean; relay?: string }): Promise<void>
-	/** Pairs a device: with `publicKey` the phone keeps its own private key; without, one is minted and returned once. */
-	addDevice(label: string, publicKey?: string): TunnelNewDeviceDto
+	/** Pairs the public key a device made for itself. Simplex never makes or holds a device's private key. */
+	addDevice(label: string, publicKey: string): TunnelNewDeviceDto
 	removeDevice(fingerprint: string): boolean
 	/**
-	 * Issues the code a device scans to pair its own key under `label`, replacing
-	 * any code issued before. Throws until the tunnel is connected.
+	 * Issues the code a device scans to pair its own key, replacing any code
+	 * issued before. Throws until the tunnel is connected.
 	 */
-	offerPairing(label: string): TunnelPairingCodeDto
+	offerPairing(): TunnelPairingCodeDto
 	/** Withdraws the outstanding pairing code, if there is one. */
 	cancelPairing(): void
 }
@@ -99,6 +102,12 @@ export interface TunnelServiceOptions {
 	/** The CLI data directory; keys live under `<dataDir>/tunnel/`. */
 	dataDir: string
 	config?: TunnelConfig
+	/**
+	 * What `enabled` means when the config leaves it out. The desktop app sets
+	 * this, so a phone can be paired without a setting to find first; an
+	 * `enabled = false` already in the config still keeps remote access off.
+	 */
+	enabledByDefault?: boolean
 	/** Where the UI server is bound; the only place device sessions may reach. */
 	uiTarget: () => { host: string; port: number }
 	/**
@@ -177,7 +186,7 @@ export class TunnelService implements TunnelControls {
 			isAuthorized: (fingerprint) => this.keys.isAuthorized(fingerprint),
 			pairing: {
 				accepts: (token) => this.pairingCodes.accepts(token),
-				redeem: (token, publicKey) => this.redeemPairingCode(token, publicKey),
+				redeem: (token, publicKey, name) => this.redeemPairingCode(token, publicKey, name),
 			},
 			target: opts.uiTarget,
 			deliver: (socket, origin) => (opts.deliver ? opts.deliver(socket, origin) : false),
@@ -189,7 +198,7 @@ export class TunnelService implements TunnelControls {
 	}
 
 	get enabled(): boolean {
-		return this.config.enabled === true
+		return this.config.enabled ?? this.opts.enabledByDefault === true
 	}
 
 	/** Connects when enabled; a no-op otherwise. Safe to call once at boot. */
@@ -213,16 +222,20 @@ export class TunnelService implements TunnelControls {
 	status(): TunnelStatusDto {
 		return {
 			enabled: this.enabled,
+			...(this.opts.enabledByDefault ? { enabledByDefault: true } : {}),
 			state: this.state,
 			relay: this.relay,
 			relayFingerprint:
-				this.relayFingerprint ?? expectedRelayFingerprint(this.config, this.relay, this.knownRelayFor(this.relay)),
+				this.relayFingerprint ??
+				expectedRelayFingerprint(this.config, this.relay, this.knownRelayFor(this.relay)),
 			port: this.port,
 			connectedAt: this.connectedAt,
 			lastError: this.lastError,
 			hostFingerprint: this.hostKey.fingerprint,
 			operatorFingerprint: this.operatorKey.fingerprint,
-			devices: this.keys.devices().map((device) => toDeviceDto(device, this.server.isDeviceConnected(device.fingerprint))),
+			devices: this.keys
+				.devices()
+				.map((device) => toDeviceDto(device, this.server.isDeviceConnected(device.fingerprint))),
 			activeConnections: this.server.connections,
 			connection: this.connection(),
 			pairing: this.pairingCodes.outstanding(),
@@ -285,22 +298,16 @@ export class TunnelService implements TunnelControls {
 		}
 	}
 
-	addDevice(label: string, publicKey?: string): TunnelNewDeviceDto {
-		const { device, privateKey } = this.keys.addDevice(label, publicKey)
+	addDevice(label: string, publicKey: string): TunnelNewDeviceDto {
+		const device = this.keys.addDevice(label, publicKey)
 		this.logger.info(
-			{ label: device.label, fingerprint: device.fingerprint, generated: privateKey !== undefined },
+			{ label: device.label, fingerprint: device.fingerprint },
 			"Paired a new device for remote access",
 		)
-		return {
-			device: toDeviceDto(device, false),
-			privateKey,
-			publicKey: device.publicKey,
-			connection: this.connection(),
-		}
+		return { device: toDeviceDto(device, false), publicKey: device.publicKey, connection: this.connection() }
 	}
 
-	offerPairing(label: string): TunnelPairingCodeDto {
-		const clean = deviceLabel(label)
+	offerPairing(): TunnelPairingCodeDto {
 		const { host, port, hostFingerprint } = this.connection()
 		// The code names the port the relay leased, so until there is one there is
 		// nothing for a device to scan.
@@ -308,10 +315,9 @@ export class TunnelService implements TunnelControls {
 			throw new Error("Remote access is not connected yet, so there is nothing for a device to reach")
 		}
 		const ui = this.opts.uiTarget()
-		const { token, expiresAt } = this.pairingCodes.issue(clean)
-		this.logger.info({ label: clean, expiresAt }, "Issued a remote-access pairing code")
+		const { token, expiresAt } = this.pairingCodes.issue()
+		this.logger.info({ expiresAt }, "Issued a remote-access pairing code")
 		return {
-			label: clean,
 			expiresAt,
 			code: encodePairingCode({ host, port, hostFingerprint, apiHost: ui.host, apiPort: ui.port }, token),
 		}
@@ -323,21 +329,20 @@ export class TunnelService implements TunnelControls {
 
 	/**
 	 * Spends the pairing code on a key that has just proved itself to the SSH
-	 * server, and authorizes it under the label the code was issued for. Never
+	 * server, and authorizes it under the name the device gave for itself. Never
 	 * throws: it runs inside a login, where an exception would be the filler's.
 	 */
-	private redeemPairingCode(token: string, publicKey: string): boolean {
-		const label = this.pairingCodes.redeem(token)
-		if (label === undefined) return false
+	private redeemPairingCode(token: string, publicKey: string, name: string): boolean {
+		if (!this.pairingCodes.redeem(token)) return false
 		try {
-			const { device } = this.keys.addDevice(label, publicKey)
+			const device = this.keys.addDevice(name, publicKey)
 			this.logger.info(
-				{ label: device.label, fingerprint: device.fingerprint, generated: false, pairingCode: true },
+				{ label: device.label, fingerprint: device.fingerprint, pairingCode: true },
 				"Paired a new device for remote access",
 			)
 			return true
 		} catch (err) {
-			this.logger.warn({ label, err }, "A pairing code was redeemed, but its key could not be stored")
+			this.logger.warn({ label: name, err }, "A pairing code was redeemed, but its key could not be stored")
 			return false
 		}
 	}

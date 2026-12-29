@@ -166,8 +166,9 @@ export interface FillerTomlConfig {
 		minPartialFillUsd?: number
 		/**
 		 * Remote access: an outbound SSH tunnel to a rendezvous relay so a phone's
-		 * SSH client can reach the local web UI. Off unless `enabled = true`; the
-		 * relay defaults to the hosted one. Devices are paired from the UI.
+		 * SSH client can reach the local web UI. Under the CLI it is off unless
+		 * `enabled = true`; under the desktop app it is on unless `enabled = false`.
+		 * The relay defaults to the hosted one. Devices are paired from the UI.
 		 */
 		tunnel?: TunnelConfig
 	}

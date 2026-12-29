@@ -1,10 +1,10 @@
 import QRCode from "qrcode"
-import { useCallback, useEffect, useState } from "react"
+import { type ReactNode, useCallback, useEffect, useRef, useState } from "react"
 import { api } from "../api"
 import { CopyHash } from "../components/CopyHash"
 import { PillTabs } from "../components/PillTabs"
 import { useAction, usePolling } from "../lib/hooks"
-import type { TunnelConnectionDto, TunnelNewDeviceDto, TunnelPairingCodeDto, TunnelStatusDto } from "../types"
+import type { TunnelConnectionDto, TunnelPairingCodeDto, TunnelStatusDto } from "../types"
 
 const STATE_LABEL: Record<TunnelStatusDto["state"], string> = {
 	disabled: "Off",
@@ -24,13 +24,10 @@ const STATE_BADGE: Record<TunnelStatusDto["state"], string> = {
 	error: "err",
 }
 
-type PairMode = "paste" | "scan" | "generate"
+type PairMode = "device" | "ssh"
 
-/** A pairing code on screen, and the devices that were already paired when it was issued. */
-interface PairingOffer {
-	code: TunnelPairingCodeDto
-	before: ReadonlySet<string>
-}
+/** Runs one of the panel's requests: its failure shows at the foot of the panel, and a second click waits for the first. */
+type Act = (fn: () => Promise<unknown>, done?: string, key?: string) => Promise<void>
 
 /** The fields an operator types into their SSH app, ready to copy one at a time. */
 function ConnectionFields(props: { connection: TunnelConnectionDto; enabled: boolean }) {
@@ -57,12 +54,8 @@ function ConnectionFields(props: { connection: TunnelConnectionDto; enabled: boo
 			</div>
 			<div>
 				<dt>Username</dt>
-				<dd className="mono">{connection.username}</dd>
-			</div>
-			<div>
-				<dt>Host key fingerprint</dt>
 				<dd>
-					<CopyHash value={connection.hostFingerprint} chars={22} copyLabel="Copy host key fingerprint" />
+					<CopyHash value={connection.username} chars={32} copyLabel="Copy username" />
 				</dd>
 			</div>
 			<div>
@@ -71,48 +64,49 @@ function ConnectionFields(props: { connection: TunnelConnectionDto; enabled: boo
 					<CopyHash value={connection.localForward} chars={32} copyLabel="Copy local forward" />
 				</dd>
 			</div>
+			<div className="tunnel-fact-wide">
+				<dt>Host key fingerprint</dt>
+				<dd>
+					<CopyHash value={connection.hostFingerprint} chars={64} copyLabel="Copy host key fingerprint" />
+				</dd>
+			</div>
 		</dl>
 	)
 }
 
+/** The day a device was paired, as "29 Dec 2026". */
+function pairedOn(addedAt: number): string {
+	return new Date(addedAt).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" })
+}
+
+/** Enough of a key's fingerprint to tell two devices apart; the row's tooltip carries all of it. */
+function shortFingerprint(fingerprint: string): string {
+	const hash = fingerprint.replace(/^SHA256:/, "")
+	return hash.length > 14 ? `${hash.slice(0, 6)}…${hash.slice(-6)}` : hash
+}
+
 const PAIR_MODES: ReadonlyArray<{ value: PairMode; label: string }> = [
-	{ value: "paste", label: "Paste a public key" },
-	{ value: "scan", label: "Scan a code" },
-	{ value: "generate", label: "Generate a key pair" },
+	{ value: "device", label: "Pair device" },
+	{ value: "ssh", label: "SSH client" },
 ]
 
-const PAIR_HINT: Record<PairMode, string> = {
-	paste: "Create a key in the device's SSH app and paste its public key here. The private key never leaves the device.",
-	scan: "For an app that pairs by scanning. The app makes its own key and pairs it with a code shown here for five minutes, so no key is typed or copied.",
-	generate: "Simplex generates the key pair and shows the private key once, for apps that cannot create their own.",
-}
-
-const PAIR_ACTION: Record<PairMode, string> = {
-	paste: "Pair device",
-	scan: "Show pairing code",
-	generate: "Generate and pair",
-}
-
 /**
- * Remote access panel: turns the relay tunnel on or off, pairs devices, and
- * shows what a device needs to connect. A paired device key opens the whole
- * UI, so a generated private key is shown exactly once and never stored.
+ * Remote access panel: turns the relay tunnel on or off, lists the paired
+ * devices, and pairs another. A paired device key opens the whole UI, and a
+ * device only ever hands over its public key: its private half is made on the
+ * device and stays there.
  */
 export function RemoteAccess() {
 	const [status, setStatus] = useState<TunnelStatusDto>()
 	const [unavailable, setUnavailable] = useState(false)
-	const [label, setLabel] = useState("")
-	const [publicKey, setPublicKey] = useState("")
-	// Paste is the default: the device's app makes the key and the private half
-	// never leaves it. Generating here is the fallback for apps that cannot.
-	const [mode, setMode] = useState<PairMode>("paste")
+	// Scanning is the default: the app makes its own key and names itself, so
+	// there is nothing to type.
+	const [mode, setMode] = useState<PairMode>("device")
 	// What the switch shows while a toggle is in flight. The dashboard shares an
 	// event loop with the filler, so a status write takes a few hundred
 	// milliseconds under load; waiting for it before moving the switch reads as
 	// a broken control, and a poll landing mid-flight would flip it back.
 	const [pendingEnabled, setPendingEnabled] = useState<boolean>()
-	const [fresh, setFresh] = useState<TunnelNewDeviceDto>()
-	const [offer, setOffer] = useState<PairingOffer>()
 	const { run: act, message, error, isPending } = useAction()
 
 	const load = useCallback(async () => {
@@ -128,7 +122,7 @@ export function RemoteAccess() {
 	const settling = status?.state === "connecting" || status?.state === "reconnecting"
 	usePolling(
 		useCallback(() => act(load, undefined, "poll"), [act, load]),
-		settling || offer ? 1000 : 3000,
+		settling || status?.pairing ? 1000 : 3000,
 	)
 
 	if (unavailable) {
@@ -140,135 +134,105 @@ export function RemoteAccess() {
 	// cannot pair another key, revoke one, or point the tunnel at another relay.
 	// Otherwise revoking a lost device would not actually take anything away.
 	const readOnly = status.readOnly === true
-	const connectedDevices = status.devices.filter((device) => device.connected).length
 	// The optimistic switch position, and a badge that agrees with it.
 	const enabled = pendingEnabled ?? status.enabled
 	const state = pendingEnabled === undefined ? status.state : pendingEnabled ? "connecting" : "disabled"
-	// A code names the port the relay leased, so there is none to show before then.
-	const canScan = status.state === "connected"
-	const canPair =
-		Boolean(label.trim()) && (mode === "generate" || (mode === "scan" ? canScan : Boolean(publicKey.trim())))
-
-	const pair = () =>
-		act(
-			async () => {
-				if (mode === "scan") {
-					const before = new Set(status.devices.map((device) => device.fingerprint))
-					const code = await api.post<TunnelPairingCodeDto>("/api/tunnel/pairing", { label: label.trim() })
-					// The status has to say the code is out before the card reads it,
-					// or the card would take the stale one to mean it had lapsed.
-					await load()
-					setOffer({ code, before })
-				} else {
-					const body =
-						mode === "paste"
-							? { label: label.trim(), publicKey: publicKey.trim() }
-							: { label: label.trim() }
-					setFresh(await api.post<TunnelNewDeviceDto>("/api/tunnel/devices", body))
-				}
-				setLabel("")
-				setPublicKey("")
-			},
-			undefined,
-			"pair",
-		)
-
+	// Under the desktop app remote access is simply on, so there is no switch to
+	// offer and the pairing card says how the relay is doing. One that the config
+	// turned off keeps its switch: it is the way back on.
+	const switchless = status.enabledByDefault === true && enabled
 	return (
 		<div className="tunnel-panel">
-			<section className="card tunnel-card">
-				<div className="card-heading">
-					<div>
-						<span className="eyebrow">Tunnel</span>
-						<h2>Relay connection</h2>
-					</div>
-					<span className={`badge ${STATE_BADGE[state]}`}>{STATE_LABEL[state]}</span>
-				</div>
-				<p className="hint">
-					{readOnly
-						? "You are viewing this through the tunnel. Remote access is managed from the machine running Simplex."
-						: "The relay only carries encrypted bytes; your device's session ends here, in Simplex."}
-				</p>
-
-				<label className="chain-enable-toggle tunnel-toggle">
-					<input
-						type="checkbox"
-						checked={enabled}
-						disabled={readOnly || isPending("toggle")}
-						onChange={(e) => {
-							const next = e.target.checked
-							setPendingEnabled(next)
-							void act(
-								async () => {
-									try {
-										const result = await api.put<TunnelStatusDto & { persisted?: boolean }>(
-											"/api/tunnel",
-											{ enabled: next },
+			{switchless && !readOnly && !status.lastError ? null : (
+				<section className="card tunnel-card">
+					{switchless ? null : (
+						<div className="tunnel-relay">
+							<label className="chain-enable-toggle">
+								<input
+									type="checkbox"
+									aria-label="Remote access"
+									checked={enabled}
+									disabled={readOnly || isPending("toggle")}
+									onChange={(e) => {
+										const next = e.target.checked
+										setPendingEnabled(next)
+										void act(
+											async () => {
+												try {
+													const result = await api.put<
+														TunnelStatusDto & { persisted?: boolean }
+													>("/api/tunnel", { enabled: next })
+													setStatus(result)
+													// The running tunnel changed either way, but an unwritten
+													// config comes back as it was on the next start — and
+													// turning remote access off is when that matters most.
+													if (result.persisted === false) {
+														throw new Error(
+															`Remote access is ${next ? "on" : "off"} for this run only: the config file could not be written, so it reverts on restart.`,
+														)
+													}
+												} finally {
+													// Whatever the server said, or did not say, the switch
+													// goes back to following it.
+													setPendingEnabled(undefined)
+												}
+											},
+											next ? "Remote access enabled" : "Remote access disabled",
+											"toggle",
 										)
-										setStatus(result)
-										// The running tunnel changed either way, but an unwritten
-										// config comes back as it was on the next start — and
-										// turning remote access off is when that matters most.
-										if (result.persisted === false) {
-											throw new Error(
-												`Remote access is ${next ? "on" : "off"} for this run only: the config file could not be written, so it reverts on restart.`,
-											)
-										}
-									} finally {
-										// Whatever the server said, or did not say, the switch
-										// goes back to following it.
-										setPendingEnabled(undefined)
-									}
-								},
-								next ? "Remote access enabled" : "Remote access disabled",
-								"toggle",
-							)
-						}}
-					/>
-					<span className="chain-enable-switch" aria-hidden="true" />
-					<span>{enabled ? "Remote access is on" : "Remote access is off"}</span>
-				</label>
-
-				<ConnectionFields connection={status.connection} enabled={enabled} />
-				{status.lastError ? (
-					<div className="operator-alert tunnel-alert">
-						<div>
-							<strong>Tunnel problem</strong>
-							<p>{status.lastError}</p>
+									}}
+								/>
+								<span className="chain-enable-switch" aria-hidden="true" />
+								<span>{enabled ? "On" : "Off"}</span>
+							</label>
+							{/* Off is what the switch already says. */}
+							{state === "disabled" ? null : (
+								<span className={`badge ${STATE_BADGE[state]}`}>{STATE_LABEL[state]}</span>
+							)}
 						</div>
-					</div>
-				) : null}
-			</section>
+					)}
+					{readOnly ? <p className="hint">Managed from the machine running Simplex.</p> : null}
+
+					{status.lastError ? (
+						<div className="operator-alert tunnel-alert">
+							<div>
+								<strong>Tunnel problem</strong>
+								<p>{status.lastError}</p>
+							</div>
+						</div>
+					) : null}
+				</section>
+			)}
 
 			<section className="card tunnel-card">
-				<div className="card-heading">
-					<div>
-						<span className="eyebrow">Devices</span>
-						<h2>Paired devices</h2>
-					</div>
-					<small className="tunnel-count">
-						{status.devices.length} paired
-						{connectedDevices ? ` · ${connectedDevices} connected` : ""}
-					</small>
-				</div>
+				<h2>
+					Paired devices
+					{status.devices.length > 0 ? <span className="tunnel-count">{status.devices.length}</span> : null}
+				</h2>
 				{status.devices.length === 0 ? (
 					<p className="operator-empty">{readOnly ? "No devices yet." : "No devices yet. Pair one below."}</p>
 				) : (
 					<ul className="tunnel-device-list">
 						{status.devices.map((device) => (
 							<li key={device.fingerprint} className="tunnel-device">
-								<div>
-									<strong>
-										{device.label}
-										{device.connected ? <span className="badge ok">Connected</span> : null}
-									</strong>
-									<small className="mono">{device.fingerprint}</small>
-									{device.addedAt ? (
-										<small>Paired {new Date(device.addedAt).toLocaleDateString()}</small>
-									) : null}
+								<span className="tunnel-device-mark" aria-hidden="true">
+									{device.label.trim().charAt(0).toUpperCase() || "?"}
+								</span>
+								<div className="tunnel-device-text">
+									<strong>{device.label}</strong>
+									<small>
+										{device.connected ? (
+											<span className="tunnel-device-live">Connected</span>
+										) : null}
+										{device.addedAt ? <span>Paired {pairedOn(device.addedAt)}</span> : null}
+										<span className="mono" title={device.fingerprint}>
+											{shortFingerprint(device.fingerprint)}
+										</span>
+									</small>
 								</div>
 								<button
 									type="button"
-									className="secondary"
+									className="tunnel-revoke"
 									aria-label={`Revoke ${device.label}`}
 									disabled={readOnly}
 									onClick={() => {
@@ -294,68 +258,21 @@ export function RemoteAccess() {
 				)}
 			</section>
 
-			{readOnly ? null : fresh ? (
-				<NewDevice
-					device={fresh}
-					onDone={() => {
-						setFresh(undefined)
-						void load()
-					}}
-				/>
-			) : offer ? (
-				<PairingCode
-					offer={offer}
-					status={status}
-					onClose={(withdraw) => {
-						setOffer(undefined)
-						if (withdraw) void act(() => api.del("/api/tunnel/pairing"), undefined, "pair")
-					}}
-				/>
-			) : (
+			{readOnly ? null : (
 				<section className="card tunnel-card">
-					<div className="card-heading">
-						<div>
-							<span className="eyebrow">Pairing</span>
-							<h2>Pair a device</h2>
-						</div>
-					</div>
+					<h2>Pair a device</h2>
 					<PillTabs options={PAIR_MODES} value={mode} onChange={setMode} ariaLabel="Pairing method" />
-					<p className="hint">{PAIR_HINT[mode]}</p>
-					<label className="field">
-						<span className="field-label">Device name</span>
-						<input
-							type="text"
-							placeholder="e.g. Seun's iPhone"
-							value={label}
-							maxLength={64}
-							onChange={(e) => setLabel(e.target.value)}
+					{mode === "device" ? (
+						<PairingCode status={status} reload={load} act={act} pending={isPending("pair")} />
+					) : (
+						<SshClient
+							connection={status.connection}
+							enabled={enabled}
+							reload={load}
+							act={act}
+							pending={isPending("pair")}
 						/>
-					</label>
-					{mode === "paste" ? (
-						<label className="field">
-							<span className="field-label">Public key</span>
-							<textarea
-								className="mono tunnel-key-input"
-								rows={3}
-								placeholder="ssh-ed25519 AAAA… (the .pub line from the device's SSH app)"
-								value={publicKey}
-								onChange={(e) => setPublicKey(e.target.value)}
-							/>
-						</label>
-					) : null}
-					<div className="tunnel-actions">
-						<button
-							type="button"
-							className="primary"
-							disabled={!canPair || isPending("pair")}
-							onClick={() => void pair()}
-						>
-							{PAIR_ACTION[mode]}
-						</button>
-					</div>
-					{mode === "scan" && !canScan ? (
-						<p className="hint">Turn remote access on and wait for it to connect before pairing by code.</p>
-					) : null}
+					)}
 				</section>
 			)}
 
@@ -366,17 +283,54 @@ export function RemoteAccess() {
 }
 
 /**
- * A pairing code as a QR, for as long as it can be scanned. The device makes
- * its own key and pairs it by presenting the code, so what happened is read
- * off the status: a device that was not there before, or a code that is gone.
+ * The pairing code as a QR, on screen for as long as this tab is. The app makes
+ * its own key, says what it is called and pairs by presenting the code, so
+ * there is nothing to fill in, and a device that pairs joins the list above.
+ * A code is asked for once, when the tab opens: one that was used or has
+ * lapsed is replaced only on request, and leaving the tab withdraws it.
  */
-function PairingCode(props: { offer: PairingOffer; status: TunnelStatusDto; onClose: (withdraw: boolean) => void }) {
-	const { code, before } = props.offer
+function PairingCode(props: { status: TunnelStatusDto; reload: () => Promise<void>; act: Act; pending: boolean }) {
+	const { status, reload, act } = props
+	const [code, setCode] = useState<TunnelPairingCodeDto>()
+	const [asked, setAsked] = useState(false)
 	const [qr, setQr] = useState<string>()
 	const [now, setNow] = useState(() => Date.now())
+	// Whether this tab has a code out to withdraw when it goes.
+	const issued = useRef(false)
+	// A code names the port the relay leased, so there is none to show before then.
+	const connected = status.state === "connected"
+
+	const show = useCallback(
+		() =>
+			act(
+				async () => {
+					const next = await api.post<TunnelPairingCodeDto>("/api/tunnel/pairing")
+					issued.current = true
+					// The status has to say the code is out before it is read against
+					// it, or the stale one would be taken to mean the code had lapsed.
+					await reload()
+					setCode(next)
+				},
+				undefined,
+				"pair",
+			),
+		[act, reload],
+	)
 	useEffect(() => {
+		if (!connected || asked) return
+		setAsked(true)
+		void show()
+	}, [connected, asked, show])
+	useEffect(
+		() => () => {
+			if (issued.current) void api.del("/api/tunnel/pairing").catch(() => undefined)
+		},
+		[],
+	)
+	useEffect(() => {
+		if (!code) return
 		let cancelled = false
-		QRCode.toDataURL(code.code, { errorCorrectionLevel: "M", margin: 1, width: 260 })
+		QRCode.toDataURL(code.code, { errorCorrectionLevel: "M", margin: 0, width: 480 })
 			.then((url) => {
 				if (!cancelled) setQr(url)
 			})
@@ -384,97 +338,100 @@ function PairingCode(props: { offer: PairingOffer; status: TunnelStatusDto; onCl
 		return () => {
 			cancelled = true
 		}
-	}, [code.code])
+	}, [code])
 	useEffect(() => {
 		const timer = setInterval(() => setNow(Date.now()), 1000)
 		return () => clearInterval(timer)
 	}, [])
 
-	const paired = props.status.devices.find((device) => !before.has(device.fingerprint) && device.label === code.label)
-	// Gone from the status without a new device: expired, replaced by a newer
-	// code, or withdrawn because the tunnel dropped.
-	const live = !paired && props.status.pairing?.expiresAt === code.expiresAt && now < code.expiresAt
-	const left = Math.max(0, Math.ceil((code.expiresAt - now) / 1000))
-
-	return (
-		<section className="card tunnel-card" role="note">
-			<div className="card-heading">
-				<div>
-					<span className="eyebrow">{paired ? "Paired" : "Pairing"}</span>
-					<h2>{code.label}</h2>
-				</div>
-				{paired ? (
-					<span className="badge ok">Ready</span>
-				) : live ? (
-					<span className="badge warn">
-						Expires in {Math.floor(left / 60)}:{String(left % 60).padStart(2, "0")}
-					</span>
-				) : (
-					<span className="badge">No longer valid</span>
-				)}
-			</div>
-
-			{paired ? (
+	if (!connected) {
+		return (
+			<PairPanel title="Waiting for the relay">
 				<p className="hint">
-					The device keeps its private key. Anyone holding it can open this dashboard, including Send and the
-					treasury tools, so revoke it here if the device is lost.
+					{status.enabled ? "" : "Turn remote access on. "}The pairing code shows here once it connects.
 				</p>
-			) : live ? (
-				<>
-					<div className="operator-alert tunnel-alert">
-						<div>
-							<strong>This code pairs the first device that scans it.</strong>
-							<p>
-								That device can then open this dashboard, including Send and the treasury tools. Show
-								it only to the device you are pairing.
-							</p>
-						</div>
-					</div>
-					<div className="tunnel-secret">
-						{qr ? <img src={qr} alt="Pairing code as a QR code" width={260} height={260} /> : null}
-						<div className="tunnel-secret-text">
-							<p className="hint">
-								Scan it with the app. It works once, and this panel shows the device as soon as it
-								pairs.
-							</p>
-							<CopyHash value={code.code} copyLabel="Copy pairing code">
-								Copy code
-							</CopyHash>
-						</div>
-					</div>
-				</>
-			) : (
-				<p className="hint">This code can no longer be used, and no device was paired with it.</p>
-			)}
-
-			<div className="tunnel-actions">
-				<button type="button" className={live ? "secondary" : "primary"} onClick={() => props.onClose(live)}>
-					{live ? "Cancel" : "Done"}
-				</button>
+			</PairPanel>
+		)
+	}
+	// Gone from the status: used, lapsed, replaced by a newer code, or withdrawn
+	// because the tunnel dropped.
+	if (!code || status.pairing?.expiresAt !== code.expiresAt || now >= code.expiresAt) {
+		return props.pending ? (
+			<PairPanel title="Scan to pair">
+				<p className="hint">Getting a code…</p>
+			</PairPanel>
+		) : (
+			<PairPanel title="No code showing">
+				<p className="hint">A code pairs one device and lasts five minutes.</p>
+				<div className="tunnel-pair-foot">
+					<button type="button" className="primary" onClick={() => void show()}>
+						Show a new code
+					</button>
+				</div>
+			</PairPanel>
+		)
+	}
+	const left = Math.ceil((code.expiresAt - now) / 1000)
+	return (
+		<PairPanel title="Scan to pair" qr={qr}>
+			<p className="hint">
+				Scan this with the app. The first device to scan it is paired and can use this whole dashboard.
+			</p>
+			<div className="tunnel-pair-foot">
+				<span className="tunnel-pair-expiry">
+					Expires in {Math.floor(left / 60)}:{String(left % 60).padStart(2, "0")}
+				</span>
+				<CopyButton value={code.code}>Copy code</CopyButton>
 			</div>
-		</section>
+		</PairPanel>
 	)
 }
 
-/** Everything the device needs, shown once. */
-function NewDevice(props: { device: TunnelNewDeviceDto; onDone: () => void }) {
-	const { device } = props
-	const [qr, setQr] = useState<string>()
-	const [saved, setSaved] = useState(false)
-	useEffect(() => {
-		if (!device.privateKey) return
-		let cancelled = false
-		QRCode.toDataURL(device.privateKey, { errorCorrectionLevel: "M", margin: 1, width: 220 })
-			.then((url) => {
-				if (!cancelled) setQr(url)
-			})
-			.catch(() => setQr(undefined))
-		return () => {
-			cancelled = true
-		}
-	}, [device.privateKey])
+/** The code tab's one layout: the QR, or the space it takes, beside what to do with it. */
+function PairPanel(props: { title: string; qr?: string; children: ReactNode }) {
+	return (
+		<div className="tunnel-pair">
+			<div className="tunnel-pair-code">
+				{props.qr ? <img src={props.qr} alt="Pairing code as a QR code" width={240} height={240} /> : null}
+			</div>
+			<div className="tunnel-pair-text">
+				<h3>{props.title}</h3>
+				{props.children}
+			</div>
+		</div>
+	)
+}
 
-	const { connection } = device
+/** A button that copies `value` and says so for a moment. */
+function CopyButton(props: { value: string; children: string }) {
+	const [copied, setCopied] = useState(false)
+	const copy = () => {
+		void navigator.clipboard
+			.writeText(props.value)
+			.then(() => {
+				setCopied(true)
+				window.setTimeout(() => setCopied(false), 1200)
+			})
+			.catch(() => setCopied(false))
+	}
+	return (
+		<button type="button" className="secondary" onClick={copy}>
+			{copied ? "Copied" : props.children}
+		</button>
+	)
+}
+
+/** Pairing for a separate SSH client: its public key goes in here, and what it connects with is listed below. */
+function SshClient(props: {
+	connection: TunnelConnectionDto
+	enabled: boolean
+	reload: () => Promise<void>
+	act: Act
+	pending: boolean
+}) {
+	const { connection } = props
+	const [label, setLabel] = useState("")
+	const [publicKey, setPublicKey] = useState("")
 	const command = [
 		"ssh",
 		"-i",
@@ -488,66 +445,70 @@ function NewDevice(props: { device: TunnelNewDeviceDto; onDone: () => void }) {
 	].join(" ")
 	const localPort = connection.localForward.split(":")[0]
 
+	const pair = () =>
+		props.act(
+			async () => {
+				await api.post("/api/tunnel/devices", { label: label.trim(), publicKey: publicKey.trim() })
+				setLabel("")
+				setPublicKey("")
+				await props.reload()
+			},
+			"Device paired",
+			"pair",
+		)
+
 	return (
-		<section className="card tunnel-card" role="note">
-			<div className="card-heading">
-				<div>
-					<span className="eyebrow">Paired</span>
-					<h2>{device.device.label}</h2>
-				</div>
-				<span className="badge ok">Ready</span>
-			</div>
-
-			{device.privateKey ? (
-				<>
-					<div className="operator-alert tunnel-alert">
-						<div>
-							<strong>This private key is shown once and not stored.</strong>
-							<p>
-								Anyone holding it can open this dashboard, including Send and the treasury tools. Keep
-								it on the device and avoid key stores that sync to a cloud.
-							</p>
-						</div>
-					</div>
-					<div className="tunnel-secret">
-						{qr ? <img src={qr} alt="Private key as a QR code" width={220} height={220} /> : null}
-						<div className="tunnel-secret-text">
-							<textarea readOnly rows={7} className="mono tunnel-key-input" value={device.privateKey} />
-							<CopyHash value={device.privateKey} copyLabel="Copy private key">
-								Copy private key
-							</CopyHash>
-						</div>
-					</div>
-				</>
-			) : (
+		<ol className="tunnel-steps">
+			<li>
+				<h3>Add the client's public key</h3>
 				<p className="hint">
-					The device keeps its private key. Anyone holding it can open this dashboard, including Send and the
-					treasury tools, so revoke it here if the device is lost.
+					Create a key in your SSH client and paste its public half. The private key stays on the device.
 				</p>
-			)}
-
-			<p className="hint">
-				In the SSH app: add the key, save a connection using the host, port, username and host key above, add
-				the local port forward, connect, then open <code>http://localhost:{localPort}</code> in the device's
-				browser. Equivalent command:
-			</p>
-			<pre className="tunnel-command mono">{command}</pre>
-			<div className="tunnel-actions">
-				{device.privateKey ? (
-					<label className="tunnel-ack">
-						<input type="checkbox" checked={saved} onChange={(e) => setSaved(e.target.checked)} />
-						<span>I have saved the key on the device</span>
-					</label>
-				) : null}
-				<button
-					type="button"
-					className="primary"
-					disabled={Boolean(device.privateKey) && !saved}
-					onClick={props.onDone}
-				>
-					Done
-				</button>
-			</div>
-		</section>
+				<label className="field">
+					<span className="field-label">Device name</span>
+					<input
+						type="text"
+						placeholder="e.g. Work laptop"
+						value={label}
+						maxLength={64}
+						onChange={(e) => setLabel(e.target.value)}
+					/>
+				</label>
+				<label className="field">
+					<span className="field-label">Public key</span>
+					<textarea
+						className="mono tunnel-key-input"
+						rows={3}
+						placeholder="ssh-ed25519 AAAA…"
+						value={publicKey}
+						onChange={(e) => setPublicKey(e.target.value)}
+					/>
+				</label>
+				<div className="tunnel-actions">
+					<button
+						type="button"
+						className="primary"
+						disabled={!label.trim() || !publicKey.trim() || props.pending}
+						onClick={() => void pair()}
+					>
+						Pair device
+					</button>
+				</div>
+			</li>
+			<li>
+				<h3>Connect</h3>
+				<p className="hint">
+					Save a connection with these details, connect, then open <code>http://localhost:{localPort}</code>{" "}
+					on the device.
+				</p>
+				<div className="tunnel-connection">
+					<ConnectionFields connection={connection} enabled={props.enabled} />
+					<div className="tunnel-command">
+						<span className="tunnel-command-label">Or as a command</span>
+						<CopyHash value={command} chars={command.length} copyLabel="Copy command" />
+					</div>
+				</div>
+			</li>
+		</ol>
 	)
 }

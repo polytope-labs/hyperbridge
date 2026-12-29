@@ -1,21 +1,50 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto"
+import { DEVICE_LABEL_MAX, UNNAMED_DEVICE } from "./keys"
 
 /** How long a pairing code can be redeemed. Long enough to open an app and point it at the screen. */
 export const PAIRING_CODE_TTL_MS = 5 * 60_000
 
 /**
- * The SSH username a device redeems a pairing code under: `pair:<token>`.
+ * The SSH username a device redeems a pairing code under: `pair:<token>`, or
+ * `pair:<token>:<name>` when it says what it is called, the name
+ * percent-encoded.
  *
  * The username is part of what a public-key login signs, together with the
- * session it is signed for, so the token is bound to the key that presents it
- * and to that one connection. It travels after key exchange, encrypted to a
- * host key the device has already checked against the code.
+ * session it is signed for, so the token and the name are bound to the key
+ * that presents them and to that one connection. It travels after key
+ * exchange, encrypted to a host key the device has already checked against the
+ * code.
  */
 const PAIRING_USERNAME_PREFIX = "pair:"
 
-/** The token a login is presenting as its username, if it is presenting one. */
-export function pairingTokenOf(username: string): string | undefined {
-	return username.startsWith(PAIRING_USERNAME_PREFIX) ? username.slice(PAIRING_USERNAME_PREFIX.length) : undefined
+/** The pairing code a login is presenting as its username, if it is presenting one, and the device's name. */
+export function pairingLoginOf(username: string): { token: string; name: string } | undefined {
+	if (!username.startsWith(PAIRING_USERNAME_PREFIX)) return undefined
+	const rest = username.slice(PAIRING_USERNAME_PREFIX.length)
+	const split = rest.indexOf(":")
+	if (split < 0) return { token: rest, name: UNNAMED_DEVICE }
+	return { token: rest.slice(0, split), name: deviceNameFrom(rest.slice(split + 1)) }
+}
+
+/**
+ * The name a device gave for itself, as it is listed: whatever it sent is
+ * shown in the dashboard and written to the log, so control characters go and
+ * it is cut to the length a label typed in the dashboard may be. A name that
+ * cannot be read is no name, never a refusal: the code decides who pairs.
+ */
+function deviceNameFrom(encoded: string): string {
+	let decoded: string
+	try {
+		decoded = decodeURIComponent(encoded)
+	} catch {
+		return UNNAMED_DEVICE
+	}
+	let name = ""
+	for (const char of decoded.replace(/\p{Cc}/gu, " ").trim()) {
+		if (name.length + char.length > DEVICE_LABEL_MAX) break
+		name += char
+	}
+	return name.trim() || UNNAMED_DEVICE
 }
 
 /** Where a device reaches this solver and how it recognises it. */
@@ -53,23 +82,23 @@ function digest(token: string): Buffer {
  * withdraws the code.
  */
 export class PairingCodes {
-	private pending?: { digest: Buffer; label: string; expiresAt: number }
+	private pending?: { digest: Buffer; expiresAt: number }
 
 	constructor(private readonly now: () => number = Date.now) {}
 
-	/** Issues a code for a device to be paired under `label`, replacing any issued before it. */
-	issue(label: string): { token: string; expiresAt: number } {
+	/** Issues a code, replacing any issued before it. */
+	issue(): { token: string; expiresAt: number } {
 		// 256 bits: guessing is not a way in, whatever the login rate limit is.
 		const token = randomBytes(32).toString("base64url")
 		const expiresAt = this.now() + PAIRING_CODE_TTL_MS
-		this.pending = { digest: digest(token), label, expiresAt }
+		this.pending = { digest: digest(token), expiresAt }
 		return { token, expiresAt }
 	}
 
-	/** Who the outstanding code pairs and when it lapses, without the code itself. */
-	outstanding(): { label: string; expiresAt: number } | undefined {
+	/** When the outstanding code lapses, without the code itself. */
+	outstanding(): { expiresAt: number } | undefined {
 		const live = this.live()
-		return live && { label: live.label, expiresAt: live.expiresAt }
+		return live && { expiresAt: live.expiresAt }
 	}
 
 	/** Whether `token` is the outstanding code. Does not spend it. */
@@ -78,16 +107,15 @@ export class PairingCodes {
 		return live !== undefined && timingSafeEqual(digest(token), live.digest)
 	}
 
-	/** Spends the outstanding code. Returns the label it was issued for, or undefined when `token` is not it. */
-	redeem(token: string): string | undefined {
-		if (!this.accepts(token)) return undefined
-		const label = this.pending?.label
+	/** Spends the outstanding code. False when `token` is not it. */
+	redeem(token: string): boolean {
+		if (!this.accepts(token)) return false
 		this.pending = undefined
-		return label
+		return true
 	}
 
 	/** The code as issued, dropped once it has lapsed. */
-	private live(): { digest: Buffer; label: string; expiresAt: number } | undefined {
+	private live(): { digest: Buffer; expiresAt: number } | undefined {
 		if (this.pending && this.now() >= this.pending.expiresAt) this.pending = undefined
 		return this.pending
 	}

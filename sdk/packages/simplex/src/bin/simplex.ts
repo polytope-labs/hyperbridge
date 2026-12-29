@@ -225,7 +225,6 @@ async function operatorContextFrom(
 		rebalancing: runtime.rebalancingService
 			? { checkTriggers: () => runtime.rebalancingService!.checkRebalanceTriggers() }
 			: undefined,
-		applyAllowlist: (allowlist) => runtime.configService.setAllowlist(allowlist),
 		applyRebalancing: (rebalancing) => runtime.configService.setRebalancing(rebalancing),
 		vaultPreflight: (vaults) => runtime.vaultPreflight(vaults),
 		rpcUrlFor: (chain) => {
@@ -367,6 +366,7 @@ addRunOptions(program.command("run", { isDefault: true }))
 					return new TunnelService({
 						dataDir: resolveDataDir(options.dataDir),
 						config: config.simplex.tunnel,
+						enabledByDefault: options.remoteAccessDefaultOn,
 						uiTarget: () => ({ host: uiHost, port: uiBoundPort }),
 						// Late-bound: the UI server is built after this, and no channel
 						// can arrive before the tunnel is started, which is later still.

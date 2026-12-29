@@ -4,7 +4,7 @@ import ssh2, { type Connection, type Server as SshServerType } from "ssh2"
 import { getLogger } from "../Logger"
 import { isLoopbackHost, markProvenance } from "../server/http-util"
 import { fingerprintOf } from "./keys"
-import { pairingTokenOf } from "./pairing"
+import { pairingLoginOf } from "./pairing"
 
 // ssh2 is CommonJS: named imports resolve under vitest's transform but not in
 // the ESM binary, where Node cannot see them statically.
@@ -24,10 +24,11 @@ export interface EmbeddedSshServerOptions {
 		accepts: (token: string) => boolean
 		/**
 		 * Spends the code on a key that has just proved itself with a signature,
-		 * and authorizes that key. `publicKey` is its `<type> <base64>` line.
-		 * False when the code is no longer outstanding.
+		 * and authorizes that key under `name`, what the device calls itself.
+		 * `publicKey` is its `<type> <base64>` line. False when the code is no
+		 * longer outstanding.
 		 */
-		redeem: (token: string, publicKey: string) => boolean
+		redeem: (token: string, publicKey: string, name: string) => boolean
 	}
 	/** Where `direct-tcpip` channels may go: the UI server, and nothing else. Resolved per channel so a late bind still works. */
 	target: () => { host: string; port: number }
@@ -345,9 +346,9 @@ export class EmbeddedSshServer {
 			// whatever username it sends, as it always has. The token itself is
 			// never logged.
 			const authorized = this.opts.isAuthorized(fingerprint)
-			const pairingToken = authorized ? undefined : pairingTokenOf(ctx.username)
-			if (!authorized && (pairingToken === undefined || !this.opts.pairing?.accepts(pairingToken))) {
-				const withCode = pairingToken === undefined ? "" : ", with a pairing code that is not outstanding"
+			const pairingLogin = authorized ? undefined : pairingLoginOf(ctx.username)
+			if (!authorized && (pairingLogin === undefined || !this.opts.pairing?.accepts(pairingLogin.token))) {
+				const withCode = pairingLogin === undefined ? "" : ", with a pairing code that is not outstanding"
 				return fail(`unknown device key ${fingerprint}${withCode}`)
 			}
 			// A probe carries neither half: the client is asking whether this key
@@ -369,12 +370,12 @@ export class EmbeddedSshServer {
 			// Require a strict boolean `true`.
 			if (key.verify(ctx.blob, ctx.signature, ctx.hashAlgo) !== true) return fail("bad signature")
 			// Only now is the code spent: the signature covers the username, so it
-			// proves this key's holder is the one presenting the token, on this
-			// connection. Spending it authorizes the key, which is what the
-			// per-channel check below reads from here on.
-			if (pairingToken !== undefined) {
+			// proves this key's holder is the one presenting the token and the
+			// name, on this connection. Spending it authorizes the key, which is
+			// what the per-channel check below reads from here on.
+			if (pairingLogin !== undefined) {
 				const publicKey = `${key.type} ${ctx.key.data.toString("base64")}`
-				if (!this.opts.pairing?.redeem(pairingToken, publicKey)) {
+				if (!this.opts.pairing?.redeem(pairingLogin.token, publicKey, pairingLogin.name)) {
 					return fail(`pairing code was spent before ${fingerprint} could redeem it`)
 				}
 			}

@@ -81,6 +81,7 @@ describe("daemon lifecycle", () => {
 			"json",
 			"--data-dir",
 			"/data/simplex",
+			"--remote-access-default-on",
 		])
 	})
 

@@ -2,7 +2,7 @@ import { describe, it, expect, afterEach, beforeAll, vi } from "vitest"
 import { createServer as createHttpServer, type Server as HttpServer } from "node:http"
 import { createServer as createTcpServer, type Server as TcpServer } from "node:net"
 import { randomBytes } from "node:crypto"
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs"
 import { Duplex, PassThrough } from "node:stream"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -29,7 +29,7 @@ import {
 	generateKeyPair,
 	normalizePublicKey,
 } from "@/services/tunnel/keys"
-import { PAIRING_CODE_TTL_MS, PairingCodes } from "@/services/tunnel/pairing"
+import { PAIRING_CODE_TTL_MS, PairingCodes, pairingLoginOf } from "@/services/tunnel/pairing"
 
 const { Client: SshClient, Server: SshServer, utils } = ssh2
 
@@ -133,11 +133,17 @@ async function waitFor(check: () => boolean, ms = 8000): Promise<void> {
 }
 
 /** A phone: an ssh2 client holding a device key. */
+/** Pairs a device the only way there is: it makes its own key and hands over the public half. */
+function pairOwnKey(service: TunnelService, label: string) {
+	const own = generateKeyPair()
+	return { ...service.addDevice(label, own.public), privateKey: own.private }
+}
+
 function phoneConnect(opts: {
 	port: number
 	privateKey: string
 	expectHostFingerprint?: string
-	/** Paired devices log in as anyone; a device redeeming a pairing code logs in as `pair:<token>`. */
+	/** Paired devices log in as anyone; a device redeeming a pairing code logs in as `pair:<token>:<name>`. */
 	username?: string
 }): Promise<SshClientType> {
 	return new Promise((resolve, reject) => {
@@ -273,16 +279,16 @@ describe("TunnelKeyStore", () => {
 		expect(new TunnelKeyStore(dir).operatorKey().fingerprint).toBe(operator.fingerprint)
 		expect(store.hostKey().fingerprint).not.toBe(operator.fingerprint)
 
-		const { device, privateKey } = store.addDevice("Seun's phone")
-		expect(privateKey).toContain("OPENSSH PRIVATE KEY")
-		expect(fingerprintOfKeyText(privateKey!)).toBe(device.fingerprint)
+		const own = generateKeyPair()
+		const device = store.addDevice("Seun's phone", own.public)
+		expect(fingerprintOfKeyText(own.private)).toBe(device.fingerprint)
 		expect(store.isAuthorized(device.fingerprint)).toBe(true)
 		expect(store.devices()).toEqual([device])
 		// The file is plain authorized_keys: one key per line, label in the comment.
 		expect(readFileSync(join(dir, "tunnel", "authorized_keys"), "utf8")).toMatch(
 			/^ssh-ed25519 \S+ simplex-device:Seun's%20phone:\d+\n$/,
 		)
-		expect(() => store.addDevice("   ")).toThrow(/label/)
+		expect(() => store.addDevice("   ", generateKeyPair().public)).toThrow(/label/)
 
 		expect(store.removeDevice(device.fingerprint)).toBe(true)
 		expect(store.removeDevice(device.fingerprint)).toBe(false)
@@ -307,7 +313,11 @@ describe("TunnelKeyStore", () => {
 		store.rememberRelay("a:443", "SHA256:zzz")
 		expect(store.knownRelay("a:443")).toEqual({ relay: "a:443", fingerprint: "SHA256:zzz" })
 		expect(store.knownRelay("b:443")).toEqual({ relay: "b:443", fingerprint: "SHA256:bbb" })
-		expect(readFileSync(join(dir, "tunnel", "known_relay"), "utf8").trim().split("\n")).toHaveLength(2)
+		expect(
+			readFileSync(join(dir, "tunnel", "known_relay"), "utf8")
+				.trim()
+				.split("\n"),
+		).toHaveLength(2)
 	})
 
 	it("reads a pre-per-relay known_relay file written as a single line", () => {
@@ -351,12 +361,11 @@ describe("TunnelKeyStore", () => {
 		}
 	})
 
-	it("pairs a pasted public key without ever holding the private half", () => {
+	it("pairs a device's public key, and nothing but a public key", () => {
 		const dir = mkdtempSync(join(tmpdir(), "simplex-tunnel-paste-"))
 		const store = new TunnelKeyStore(dir)
 		const own = utils.generateKeyPairSync("ed25519", { comment: "from the phone app" })
-		const { device, privateKey } = store.addDevice("own key", `  ${own.public}\n`)
-		expect(privateKey).toBeUndefined()
+		const device = store.addDevice("own key", `  ${own.public}\n`)
 		expect(device.publicKey).toBe(normalizePublicKey(own.public))
 		expect(device.publicKey).not.toContain("from the phone app")
 		expect(fingerprintOfKeyText(own.private)).toBe(device.fingerprint)
@@ -367,7 +376,10 @@ describe("TunnelKeyStore", () => {
 		expect(() => store.addDevice("junk", "ssh-ed25519 notbase64")).toThrow(/Not a valid SSH public key/)
 		expect(() => store.addDevice("empty", "   ")).toThrow(/Paste the device/)
 		const rsa = utils.generateKeyPairSync("rsa", { bits: 2048 })
-		expect(store.addDevice("rsa", rsa.public).device.publicKey).toMatch(/^ssh-rsa /)
+		expect(store.addDevice("rsa", rsa.public).publicKey).toMatch(/^ssh-rsa /)
+		// Pairing writes the list of public keys and nothing else: no key file
+		// for a device ever appears beside it.
+		expect(readdirSync(join(dir, "tunnel"))).toEqual(["authorized_keys"])
 	})
 })
 
@@ -380,9 +392,9 @@ describe("PairingCodes", () => {
 		expect(codes.outstanding()).toBeUndefined()
 		expect(codes.accepts("anything")).toBe(false)
 
-		const first = codes.issue("iPhone")
+		const first = codes.issue()
 		expect(first.expiresAt).toBe(1_000 + PAIRING_CODE_TTL_MS)
-		expect(codes.outstanding()).toEqual({ label: "iPhone", expiresAt: first.expiresAt })
+		expect(codes.outstanding()).toEqual({ expiresAt: first.expiresAt })
 		// Asking does not spend it: a login asks once for its probe and once more
 		// when it signs.
 		expect(codes.accepts(first.token)).toBe(true)
@@ -391,28 +403,49 @@ describe("PairingCodes", () => {
 		expect(codes.accepts("")).toBe(false)
 		// A wrong guess leaves the real code standing, so a stranger cannot cancel
 		// a pairing by guessing at it.
-		expect(codes.redeem("wrong")).toBeUndefined()
-		expect(codes.redeem(first.token)).toBe("iPhone")
-		expect(codes.redeem(first.token)).toBeUndefined()
+		expect(codes.redeem("wrong")).toBe(false)
+		expect(codes.redeem(first.token)).toBe(true)
+		expect(codes.redeem(first.token)).toBe(false)
 		expect(codes.outstanding()).toBeUndefined()
 
 		// Only the newest code pairs anything.
-		const second = codes.issue("iPad")
-		const third = codes.issue("Pixel")
+		now = 2_000
+		const second = codes.issue()
+		now = 3_000
+		const third = codes.issue()
 		expect(third.token).not.toBe(second.token)
 		expect(codes.accepts(second.token)).toBe(false)
-		expect(codes.outstanding()?.label).toBe("Pixel")
+		expect(codes.outstanding()).toEqual({ expiresAt: third.expiresAt })
 
 		now = third.expiresAt - 1
 		expect(codes.accepts(third.token)).toBe(true)
 		now = third.expiresAt
 		expect(codes.accepts(third.token)).toBe(false)
-		expect(codes.redeem(third.token)).toBeUndefined()
+		expect(codes.redeem(third.token)).toBe(false)
 		expect(codes.outstanding()).toBeUndefined()
 
-		const fourth = codes.issue("Laptop")
+		const fourth = codes.issue()
 		codes.cancel()
-		expect(codes.redeem(fourth.token)).toBeUndefined()
+		expect(codes.redeem(fourth.token)).toBe(false)
+	})
+
+	it("reads the code and the device's own name out of a login's username", () => {
+		expect(pairingLoginOf("simplex")).toBeUndefined()
+		expect(pairingLoginOf("pair:abc")).toEqual({ token: "abc", name: "unnamed device" })
+		expect(pairingLoginOf("pair:abc:Seun%E2%80%99s%20iPhone")).toEqual({ token: "abc", name: "Seun’s iPhone" })
+		// The name is everything after the second colon, and only ever a name.
+		expect(pairingLoginOf("pair:abc:a%3Ab:c")).toEqual({ token: "abc", name: "a:b:c" })
+		// It is shown in the dashboard and written to the log, so it is kept to
+		// one short line, and one that cannot be read is no name at all.
+		expect(pairingLoginOf("pair:abc:%20%20Pixel%0A9%09%20")?.name).toBe("Pixel 9")
+		expect(pairingLoginOf(`pair:abc:${"x".repeat(200)}`)?.name).toBe("x".repeat(64))
+		expect(pairingLoginOf(`pair:abc:${encodeURIComponent("😀".repeat(40))}`)?.name).toBe("😀".repeat(32))
+		for (const unreadable of ["", "%20", "%0A", "%E2%80", "%zz"]) {
+			expect(pairingLoginOf(`pair:abc:${unreadable}`), unreadable).toEqual({
+				token: "abc",
+				name: "unnamed device",
+			})
+		}
 	})
 })
 
@@ -457,13 +490,37 @@ describe("TunnelService", { timeout: 30_000 }, () => {
 		const service = startTunnel({ enabled: false })
 		expect(service.status().state).toBe("disabled")
 		expect(service.status().relay).toBe(`127.0.0.1:${relay.port}`)
-		expect(
-			new TunnelService({
-				dataDir: mkdtempSync(join(tmpdir(), "x-")),
-				uiTarget: () => ({ host: "127.0.0.1", port: 1 }),
-			}).status().relay,
-		).toBe(DEFAULT_TUNNEL_RELAY)
+		const unconfigured = new TunnelService({
+			dataDir: mkdtempSync(join(tmpdir(), "x-")),
+			uiTarget: () => ({ host: "127.0.0.1", port: 1 }),
+		}).status()
+		expect(unconfigured).toMatchObject({ enabled: false, relay: DEFAULT_TUNNEL_RELAY })
+		expect(unconfigured.enabledByDefault).toBeUndefined()
 		expect(relay.sessions).toBe(0)
+	})
+
+	it("is on under the desktop app's default unless the config turns it off", async () => {
+		relay = new FakeRelay()
+		await relay.start()
+		const desktop = (config: { enabled?: boolean }) =>
+			new TunnelService({
+				dataDir: mkdtempSync(join(tmpdir(), "simplex-tunnel-")),
+				config: { relay: `127.0.0.1:${relay.port}`, ...config },
+				enabledByDefault: true,
+				uiTarget: () => ({ host: "127.0.0.1", port: ui.port }),
+				maxBackoffMs: 200,
+			})
+
+		const turnedOff = desktop({ enabled: false })
+		turnedOff.start()
+		expect(turnedOff.status()).toMatchObject({ enabled: false, enabledByDefault: true, state: "disabled" })
+		expect(relay.sessions).toBe(0)
+
+		const service = desktop({})
+		tunnel = service
+		service.start()
+		await waitFor(() => service.status().state === "connected")
+		expect(service.status()).toMatchObject({ enabled: true, enabledByDefault: true })
 	})
 
 	it("connects, leases a port, and lets a paired phone reach the UI and nothing else", async () => {
@@ -475,7 +532,7 @@ describe("TunnelService", { timeout: 30_000 }, () => {
 		expect(status.port).toBe(relay.leased)
 		expect(status.relayFingerprint).toBe(relay.hostFingerprint)
 
-		const paired = service.addDevice("phone")
+		const paired = pairOwnKey(service, "phone")
 		expect(paired.connection).toMatchObject({
 			host: "127.0.0.1",
 			port: relay.leased,
@@ -486,7 +543,7 @@ describe("TunnelService", { timeout: 30_000 }, () => {
 
 		const phone = await phoneConnect({
 			port: status.port!,
-			privateKey: paired.privateKey!,
+			privateKey: paired.privateKey,
 			expectHostFingerprint: status.hostFingerprint,
 		})
 		phones.push(phone)
@@ -502,21 +559,16 @@ describe("TunnelService", { timeout: 30_000 }, () => {
 			),
 		).rejects.toThrow()
 
-		// A phone that generated its own key and pasted the public half works the same way.
-		const own = utils.generateKeyPairSync("ed25519")
-		const pasted = service.addDevice("own", own.public)
-		expect(pasted.privateKey).toBeUndefined()
-		const ownPhone = await phoneConnect({
-			port: status.port!,
-			privateKey: own.private,
-			expectHostFingerprint: status.hostFingerprint,
-		})
-		phones.push(ownPhone)
-		expect(await httpThrough(ownPhone, "127.0.0.1", ui.port)).toContain("ui ok")
+		// Pairing hands back the device and its public key, never a private one.
+		expect(Object.keys(service.addDevice("other", generateKeyPair().public)).sort()).toEqual([
+			"connection",
+			"device",
+			"publicKey",
+		])
 
 		// A revoked device cannot come back.
 		expect(service.removeDevice(paired.device.fingerprint)).toBe(true)
-		await expect(phoneConnect({ port: status.port!, privateKey: paired.privateKey! })).rejects.toThrow()
+		await expect(phoneConnect({ port: status.port!, privateKey: paired.privateKey })).rejects.toThrow()
 		// Neither can a key simplex never issued.
 		const stranger = utils.generateKeyPairSync("ed25519")
 		await expect(phoneConnect({ port: status.port!, privateKey: stranger.private })).rejects.toThrow()
@@ -591,12 +643,12 @@ describe("TunnelService", { timeout: 30_000 }, () => {
 		await relay.start()
 		const service = startTunnel()
 		await waitFor(() => service.status().state === "connected")
-		const paired = service.addDevice("phone")
+		const paired = pairOwnKey(service, "phone")
 		const connected = () =>
 			service.status().devices.find((device) => device.fingerprint === paired.device.fingerprint)?.connected
 		expect(connected()).toBe(false)
 
-		const login = { port: service.status().port!, privateKey: paired.privateKey! }
+		const login = { port: service.status().port!, privateKey: paired.privateKey }
 		const first = await phoneConnect(login)
 		const second = await phoneConnect(login)
 		phones.push(first, second)
@@ -616,16 +668,16 @@ describe("TunnelService", { timeout: 30_000 }, () => {
 		await relay.start()
 		const service = startTunnel()
 		await waitFor(() => service.status().state === "connected")
-		const paired = service.addDevice("phone")
+		const paired = pairOwnKey(service, "phone")
 		const phone = await phoneConnect({
 			port: service.status().port!,
-			privateKey: paired.privateKey!,
+			privateKey: paired.privateKey,
 		})
 		phones.push(phone)
 		expect(await httpThrough(phone, "127.0.0.1", ui.port)).toContain("ui ok")
 		await waitFor(() => service.status().activeConnections === 1)
 		// The status says which device holds the session, not only how many are open.
-		const spare = service.addDevice("spare")
+		const spare = pairOwnKey(service, "spare")
 		const connectedOf = (fingerprint: string) =>
 			service.status().devices.find((device) => device.fingerprint === fingerprint)?.connected
 		expect(connectedOf(paired.device.fingerprint)).toBe(true)
@@ -637,9 +689,7 @@ describe("TunnelService", { timeout: 30_000 }, () => {
 		// not just refuse its next login.
 		await closed
 		await waitFor(() => service.status().activeConnections === 0)
-		await expect(
-			phoneConnect({ port: service.status().port!, privateKey: paired.privateKey! }),
-		).rejects.toThrow()
+		await expect(phoneConnect({ port: service.status().port!, privateKey: paired.privateKey })).rejects.toThrow()
 	})
 
 	it("counts a password attempt as a failed login but not the client's method probe", async () => {
@@ -670,8 +720,8 @@ describe("TunnelService", { timeout: 30_000 }, () => {
 		// The `none` probe every client opens with is part of the handshake, so a
 		// paired device still connects afterwards rather than being rate-limited
 		// out by its own greeting.
-		const paired = service.addDevice("phone")
-		const phone = await phoneConnect({ port, privateKey: paired.privateKey! })
+		const paired = pairOwnKey(service, "phone")
+		const phone = await phoneConnect({ port, privateKey: paired.privateKey })
 		phones.push(phone)
 		expect(await httpThrough(phone, "127.0.0.1", ui.port)).toContain("ui ok")
 	})
@@ -706,9 +756,9 @@ describe("TunnelService", { timeout: 30_000 }, () => {
 			tunnel = service
 			service.start()
 			await waitFor(() => service.status().state === "connected")
-			const paired = service.addDevice("phone")
+			const paired = pairOwnKey(service, "phone")
 			expect(paired.connection.localForward).toBe(`8686:${lan.host}:${lan.port}`)
-			const phone = await phoneConnect({ port: service.status().port!, privateKey: paired.privateKey! })
+			const phone = await phoneConnect({ port: service.status().port!, privateKey: paired.privateKey })
 			phones.push(phone)
 			// What the panel shows is what the server accepts.
 			const [, forwardHost, forwardPort] = paired.connection.localForward.split(":")
@@ -895,7 +945,7 @@ describe("TunnelService", { timeout: 30_000 }, () => {
 		await relay.start()
 		const service = startTunnel()
 		await waitFor(() => service.status().state === "connected")
-		const paired = service.addDevice("phone")
+		const paired = pairOwnKey(service, "phone")
 		// group18 is an 8192-bit modulus: ~107ms of synchronous CPU per handshake
 		// on the loop that fills orders, chosen by the client. It is no longer
 		// offered, so a client that insists on it cannot connect at all.
@@ -908,7 +958,7 @@ describe("TunnelService", { timeout: 30_000 }, () => {
 					host: "127.0.0.1",
 					port: service.status().port!,
 					username: "simplex",
-					privateKey: paired.privateKey!,
+					privateKey: paired.privateKey,
 					readyTimeout: 5000,
 					hostVerifier: () => true,
 					algorithms: { kex: ["diffie-hellman-group18-sha512"] },
@@ -916,7 +966,7 @@ describe("TunnelService", { timeout: 30_000 }, () => {
 			}),
 		).rejects.toThrow(/kex|algorithm|handshake/i)
 		// A normal client is unaffected.
-		const phone = await phoneConnect({ port: service.status().port!, privateKey: paired.privateKey! })
+		const phone = await phoneConnect({ port: service.status().port!, privateKey: paired.privateKey })
 		phones.push(phone)
 		expect(await httpThrough(phone, "127.0.0.1", ui.port)).toContain("ui ok")
 	})
@@ -977,9 +1027,16 @@ describe("TunnelService", { timeout: 30_000 }, () => {
 				const path = (req.url ?? "/").split("?")[0]
 				const method = req.method ?? "GET"
 				seen.push(`${method} ${path}`)
-				if (path.startsWith("/api/tunnel") && method !== "GET" && method !== "HEAD" && isTunnelled(req.socket)) {
+				if (
+					path.startsWith("/api/tunnel") &&
+					method !== "GET" &&
+					method !== "HEAD" &&
+					isTunnelled(req.socket)
+				) {
 					res.writeHead(403, { "Content-Type": "application/json" })
-					return res.end(JSON.stringify({ error: "Remote access can only be changed from the machine running Simplex" }))
+					return res.end(
+						JSON.stringify({ error: "Remote access can only be changed from the machine running Simplex" }),
+					)
 				}
 				res.end(JSON.stringify({ ok: true, readOnly: isTunnelled(req.socket) }))
 			})
@@ -1000,8 +1057,8 @@ describe("TunnelService", { timeout: 30_000 }, () => {
 			tunnel = service
 			service.start()
 			await waitFor(() => service.status().state === "connected")
-			const paired = service.addDevice("phone")
-			const phone = await phoneConnect({ port: service.status().port!, privateKey: paired.privateKey! })
+			const paired = pairOwnKey(service, "phone")
+			const phone = await phoneConnect({ port: service.status().port!, privateKey: paired.privateKey })
 			phones.push(phone)
 
 			// Pairing a second key over the tunnel would survive revoking this one.
@@ -1032,8 +1089,8 @@ describe("TunnelService", { timeout: 30_000 }, () => {
 		await waitFor(() => service.status().state === "connected")
 		const { port, hostFingerprint } = service.status()
 
-		const offer = service.offerPairing("  Scanner  ")
-		expect(offer.label).toBe("Scanner")
+		const offer = service.offerPairing()
+		expect(Object.keys(offer).sort()).toEqual(["code", "expiresAt"])
 		const code = JSON.parse(offer.code) as { token: string }
 		// Everything a device needs to reach this solver and recognise it.
 		expect(code).toEqual({
@@ -1046,22 +1103,23 @@ describe("TunnelService", { timeout: 30_000 }, () => {
 			token: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/),
 		})
 		// The status says a code is out, never what it is.
-		expect(service.status().pairing).toEqual({ label: "Scanner", expiresAt: offer.expiresAt })
+		expect(service.status().pairing).toEqual({ expiresAt: offer.expiresAt })
 		expect(JSON.stringify(service.status())).not.toContain(code.token)
 
-		// The key a phone's secure hardware makes: P-256, private half never exported.
+		// The key a phone's secure hardware makes: P-256, private half never
+		// exported. The device says what it is called as it logs in.
 		const own = utils.generateKeyPairSync("ecdsa", { bits: 256 })
 		const phone = await phoneConnect({
 			port: port!,
 			privateKey: own.private,
 			expectHostFingerprint: hostFingerprint,
-			username: `pair:${code.token}`,
+			username: `pair:${code.token}:${encodeURIComponent("Seun’s iPhone")}`,
 		})
 		phones.push(phone)
 		expect(await httpThrough(phone, "127.0.0.1", ui.port)).toContain("ui ok")
 		const fingerprint = fingerprintOfKeyText(own.public)
 		expect(service.status().devices).toEqual([
-			{ fingerprint, label: "Scanner", addedAt: expect.any(Number), connected: true },
+			{ fingerprint, label: "Seun’s iPhone", addedAt: expect.any(Number), connected: true },
 		])
 		expect(service.status().pairing).toBeUndefined()
 
@@ -1078,6 +1136,12 @@ describe("TunnelService", { timeout: 30_000 }, () => {
 		expect(await httpThrough(again, "127.0.0.1", ui.port)).toContain("ui ok")
 		expect(service.removeDevice(fingerprint)).toBe(true)
 		await expect(phoneConnect({ port: port!, privateKey: own.private })).rejects.toThrow()
+
+		// A device that gives no name still pairs, and is listed as unnamed.
+		const quiet = generateKeyPair()
+		const next = JSON.parse(service.offerPairing().code) as { token: string }
+		phones.push(await phoneConnect({ port: port!, privateKey: quiet.private, username: `pair:${next.token}` }))
+		expect(service.status().devices.map((d) => d.label)).toEqual(["unnamed device"])
 	})
 
 	it("pairs nothing for a code that is wrong, withdrawn or never issued", async () => {
@@ -1092,14 +1156,17 @@ describe("TunnelService", { timeout: 30_000 }, () => {
 		await expect(phoneConnect({ port, privateKey: stranger.private, username: "pair:" })).rejects.toThrow()
 		await expect(phoneConnect({ port, privateKey: stranger.private, username: "pair:guess" })).rejects.toThrow()
 
-		const { token } = JSON.parse(service.offerPairing("phone").code) as { token: string }
+		const offer = service.offerPairing()
+		const { token } = JSON.parse(offer.code) as { token: string }
+		await expect(phoneConnect({ port, privateKey: stranger.private, username: `pair:${token}x` })).rejects.toThrow()
+		// A name does not make a wrong code right.
 		await expect(
-			phoneConnect({ port, privateKey: stranger.private, username: `pair:${token}x` }),
+			phoneConnect({ port, privateKey: stranger.private, username: `pair:${token}x:phone` }),
 		).rejects.toThrow()
 		// A code is only a code as the username: an unpaired key under any other name is a stranger.
 		await expect(phoneConnect({ port, privateKey: stranger.private, username: token })).rejects.toThrow()
 		// Wrong guesses do not use the code up.
-		expect(service.status().pairing?.label).toBe("phone")
+		expect(service.status().pairing).toEqual({ expiresAt: offer.expiresAt })
 
 		service.cancelPairing()
 		expect(service.status().pairing).toBeUndefined()
@@ -1113,29 +1180,28 @@ describe("TunnelService", { timeout: 30_000 }, () => {
 		const service = startTunnel()
 		await waitFor(() => service.status().state === "connected")
 		const port = service.status().port!
-		const paired = service.addDevice("old phone")
-		const { token } = JSON.parse(service.offerPairing("new phone").code) as { token: string }
+		const paired = pairOwnKey(service, "old phone")
+		const offer = service.offerPairing()
+		const { token } = JSON.parse(offer.code) as { token: string }
 
-		const phone = await phoneConnect({ port, privateKey: paired.privateKey!, username: `pair:${token}` })
+		const phone = await phoneConnect({ port, privateKey: paired.privateKey, username: `pair:${token}:renamed` })
 		phones.push(phone)
 		expect(service.status().devices.map((d) => d.label)).toEqual(["old phone"])
-		expect(service.status().pairing?.label).toBe("new phone")
+		expect(service.status().pairing).toEqual({ expiresAt: offer.expiresAt })
 	})
 
 	it("issues a pairing code only while the tunnel is up, and withdraws it when it goes down", async () => {
 		relay = new FakeRelay()
 		await relay.start()
 		const service = startTunnel({ enabled: false })
-		expect(() => service.offerPairing("phone")).toThrow(/not connected/)
+		expect(() => service.offerPairing()).toThrow(/not connected/)
 
 		await service.configure({ enabled: true })
 		await waitFor(() => service.status().state === "connected")
-		expect(() => service.offerPairing("  ")).toThrow(/label is required/)
-		expect(() => service.offerPairing("x".repeat(65))).toThrow(/64 characters/)
 		expect(service.status().pairing).toBeUndefined()
 
 		// The code names the port this connection leased; the next one leases another.
-		const { token } = JSON.parse(service.offerPairing("phone").code) as { token: string }
+		const { token } = JSON.parse(service.offerPairing().code) as { token: string }
 		await service.configure({ enabled: false })
 		expect(service.status().pairing).toBeUndefined()
 		await service.configure({ enabled: true })
@@ -1150,15 +1216,15 @@ describe("TunnelService", { timeout: 30_000 }, () => {
 	it("counts a wrong pairing code as a failed login, and pairs only a key that signs", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "simplex-pairing-"))
 		const keys = new TunnelKeyStore(dir)
-		const redeemed: string[] = []
+		const redeemed: Array<{ publicKey: string; name: string }> = []
 		const embedded = new EmbeddedSshServer({
 			hostKey: keys.hostKey().privateKey,
 			isAuthorized: (fingerprint) => keys.isAuthorized(fingerprint),
 			pairing: {
 				accepts: (token) => token === "right",
-				redeem: (token, publicKey) => {
-					redeemed.push(publicKey)
-					keys.addDevice("phone", publicKey)
+				redeem: (token, publicKey, name) => {
+					redeemed.push({ publicKey, name })
+					keys.addDevice(name, publicKey)
 					return token === "right"
 				},
 			},
@@ -1196,8 +1262,8 @@ describe("TunnelService", { timeout: 30_000 }, () => {
 
 			// From an address in good standing the right code pairs the key, in the
 			// `<type> <base64>` form authorized_keys holds, after it has signed.
-			expect(await attempt("pair:right", own.private, "198.51.100.9")).toBe(true)
-			expect(redeemed).toEqual([normalizePublicKey(own.public)])
+			expect(await attempt("pair:right:Pixel%209", own.private, "198.51.100.9")).toBe(true)
+			expect(redeemed).toEqual([{ publicKey: normalizePublicKey(own.public), name: "Pixel 9" }])
 			expect(keys.devices().map((d) => d.fingerprint)).toEqual([fingerprintOfKeyText(own.public)])
 		} finally {
 			embedded.close()

@@ -61,6 +61,11 @@ describe("simplex run flags", () => {
 		expect(parseRun([]).watchOnly).toBe(false)
 	})
 
+	it("leaves remote access to the config unless the desktop app's flag is passed", () => {
+		expect(parseRun([]).remoteAccessDefaultOn).toBeUndefined()
+		expect(parseRun(["--remote-access-default-on"]).remoteAccessDefaultOn).toBe(true)
+	})
+
 	/**
 	 * `run` is the default command, so the invocation that reaches an operator is
 	 * `simplex --ui`, with no subcommand named. That routes through the parent

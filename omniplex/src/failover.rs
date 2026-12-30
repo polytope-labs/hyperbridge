@@ -235,6 +235,9 @@ pub mod tests {
 		/** No logs for an `eth_getLogs` of at most this many blocks, and a range limit for a
 		 * longer one. Anything else gets `0x1`. */
 		LogsWithin(u64),
+		/** No logs for an `eth_getLogs` whose blocks times addresses is at most this, as if
+		 * each address had a log in each block, and Dwellir's result cap for more. */
+		ResultsWithin(u64),
 		/** For `eth_getLogs` by block hash, `log`, or `hash_error` when set. By range, no logs
 		 * while `misses` lasts, as from a node behind the tip, then `log`. For
 		 * `eth_getBlockByNumber`, `canonical`, the block now at the tip's height. */
@@ -395,6 +398,27 @@ pub mod tests {
 							"id": id,
 							"error": { "code": -32000, "message": "block range too large" },
 						}),
+					Some("eth_getLogs") =>
+						serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": [] }),
+					_ => serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": "0x1" }),
+				};
+				(200, answer)
+			},
+			Reply::ResultsWithin(most) => {
+				let params = &request["params"][0];
+				let block = |field: &str| {
+					let hex = params[field].as_str().unwrap_or("0x0");
+					u64::from_str_radix(hex.trim_start_matches("0x"), 16).unwrap_or(0)
+				};
+				let addresses = params["address"].as_array().map_or(1, |all| all.len() as u64);
+				let results = (block("toBlock") - block("fromBlock") + 1) * addresses;
+				let id = &request["id"];
+				let answer = match request["method"].as_str() {
+					Some("eth_getLogs") if results > most => serde_json::json!({
+						"jsonrpc": "2.0",
+						"id": id,
+						"error": { "code": -32602, "message": format!("query exceeds max results {most}") },
+					}),
 					Some("eth_getLogs") =>
 						serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": [] }),
 					_ => serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": "0x1" }),

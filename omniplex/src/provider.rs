@@ -8,15 +8,24 @@ use std::{
 };
 
 use alloy::{
-	network::{AnyRpcBlock, AnyTransactionReceipt},
+	network::{AnyNetwork, AnyRpcBlock, AnyTransactionReceipt},
 	primitives::{Address, Bloom, BloomInput, Bytes, TxHash, B256, U64},
-	providers::Provider,
-	rpc::types::{trace::parity::LocalizedTransactionTrace, Filter, Log},
+	providers::{DynProvider, Provider, ProviderBuilder},
+	rpc::{
+		client::ClientBuilder,
+		types::{trace::parity::LocalizedTransactionTrace, Filter, Log},
+	},
+	transports::{
+		http::Http,
+		layers::{RateLimitRetryPolicy, RetryBackoffLayer, RetryPolicy},
+		TransportError,
+	},
 };
 use alloy_chains::Chain;
 use async_trait::async_trait;
 use rindexer::{
 	event::RindexerEventFilter,
+	layer_extensions::RpcLoggingLayer,
 	notifications::ChainStateNotification,
 	provider::{ChainProvider, JsonRpcCachedProvider, ProviderError},
 };
@@ -74,30 +83,95 @@ const BEHIND_RANGE: &[&str] = &["extends beyond current head", "is beyond finali
  * node a block or two behind catches up within these. */
 const QUIET_BEHIND_RETRIES: u32 = 2;
 
-/** Wordings of an RPC that limits the blocks one `eth_getLogs` may span. */
+/** Infura's wording of its cap on the logs in one answer. It comes with -32005, the code of its
+ * rate limits, which alloy retries. */
+const RESULT_CAP: &str = "query returned more than";
+
+/** Wordings of an RPC that limits the blocks one `eth_getLogs` may span, or the logs one
+ * answer may hold, as Dwellir's, Infura's and Alchemy's caps. */
 const RANGE_LIMITS: &[&str] = &[
 	"this block range should work",
 	"try with this block range",
 	"block range is too wide",
 	"limited to a",
 	"block range too large",
+	"exceeds max results",
+	RESULT_CAP,
+	"log response size exceeded",
 ];
+
+/** alloy's retries of rate limits, except for [`RESULT_CAP`], which a retry can't meet. */
+#[derive(Debug, Clone, Copy)]
+struct LogRetries;
+
+impl RetryPolicy for LogRetries {
+	fn should_retry(&self, err: &TransportError) -> bool {
+		!err.to_string().to_lowercase().contains(RESULT_CAP) &&
+			RateLimitRetryPolicy::default().should_retry(err)
+	}
+
+	fn backoff_hint(&self, err: &TransportError) -> Option<Duration> {
+		RateLimitRetryPolicy::default().backoff_hint(err)
+	}
+}
+
+/** The clients of one RPC: rindexer's, and one for `eth_getLogs` that is set up the same but
+ * retries by [`LogRetries`]. */
+#[derive(Debug)]
+pub struct RpcClient {
+	rindexer: Arc<JsonRpcCachedProvider>,
+	logs: DynProvider<AnyNetwork>,
+}
+
+impl RpcClient {
+	pub fn new(
+		rindexer: Arc<JsonRpcCachedProvider>,
+		url: &str,
+		chain_id: u64,
+		compute_units_per_second: Option<u64>,
+	) -> anyhow::Result<Self> {
+		let http = alloy::transports::http::reqwest::Client::builder()
+			.timeout(ATTEMPT_TIMEOUT)
+			.build()?;
+		let retries = RetryBackoffLayer::new_with_policy(
+			5000,
+			1000,
+			compute_units_per_second.unwrap_or(660),
+			LogRetries,
+		);
+		let client = ClientBuilder::default()
+			.layer(retries)
+			.layer(RpcLoggingLayer::new(chain_id, url.to_string()))
+			.transport(Http::with_client(http, url.parse()?), false);
+		let logs = ProviderBuilder::new().network::<AnyNetwork>().connect_client(client).erased();
+		Ok(Self { rindexer, logs })
+	}
+}
+
+impl std::ops::Deref for RpcClient {
+	type Target = JsonRpcCachedProvider;
+
+	fn deref(&self) -> &Self::Target {
+		&self.rindexer
+	}
+}
 
 /**
  * rindexer's provider, except that `eth_getLogs` asks for every topic the chain's handlers
  * subscribe to. rindexer then runs one stream per chain, and handlers see the chain's logs in
  * block order, as SubQuery delivered them.
  *
- * Every call goes through rindexer's own client, which retries rate limits and times out. The
- * chain has one client per RPC URL, and a call fails over between them: see [`Failover`].
- * Two cases rindexer's live loop can't recover from are handled here: an error on a short
- * range, and an empty answer for the tip block from an RPC that hasn't caught up.
+ * Every call goes through rindexer's own client, or for `eth_getLogs` one like it (see
+ * [`RpcClient`]), which retries rate limits and times out. The chain has one per RPC URL, and a
+ * call fails over between them: see [`Failover`]. Two cases rindexer's live loop can't recover
+ * from are handled here: an error on a short range, and an empty answer for the tip block from
+ * an RPC that hasn't caught up.
  */
 #[derive(Debug)]
 pub struct AllTopicsProvider {
-	/** rindexer's client for each of the chain's RPCs that answered at startup, with its
+	/** The clients for each of the chain's RPCs that answered at startup, with its
 	 * position among the chain's URLs. */
-	clients: Vec<(usize, Arc<JsonRpcCachedProvider>)>,
+	clients: Vec<(usize, RpcClient)>,
 	failover: Failover,
 	attempt_timeout: Duration,
 	topics: Vec<B256>,
@@ -115,7 +189,7 @@ pub struct AllTopicsProvider {
 impl AllTopicsProvider {
 	/** A provider over `clients`, of which there is at least one. */
 	pub fn new(
-		clients: Vec<(usize, Arc<JsonRpcCachedProvider>)>,
+		clients: Vec<(usize, RpcClient)>,
 		topics: Vec<B256>,
 		reorg_safe_distance: u64,
 	) -> Self {
@@ -230,7 +304,7 @@ impl AllTopicsProvider {
 		call: F,
 	) -> Result<T, ProviderError>
 	where
-		F: Fn(&'a JsonRpcCachedProvider) -> Fut,
+		F: Fn(&'a RpcClient) -> Fut,
 		Fut: Future<Output = Result<T, ProviderError>>,
 	{
 		self.first_answer_calls(method, 1, call).await
@@ -244,7 +318,7 @@ impl AllTopicsProvider {
 		call: F,
 	) -> Result<T, ProviderError>
 	where
-		F: Fn(&'a JsonRpcCachedProvider) -> Fut,
+		F: Fn(&'a RpcClient) -> Fut,
 		Fut: Future<Output = Result<T, ProviderError>>,
 	{
 		let several = self.clients.len() > 1;
@@ -292,6 +366,8 @@ impl AllTopicsProvider {
 	/**
 	 * The logs `addresses` have from `from` to `to`. A short range an RPC says is too long is
 	 * fetched in halves: handed back to rindexer, it could stop the stream (see [`is_short`]).
+	 * A single block with more logs than the RPC returns at once is asked for half the
+	 * addresses at a time.
 	 */
 	async fn range_logs(
 		&self,
@@ -301,17 +377,23 @@ impl AllTopicsProvider {
 		short: bool,
 		window: &[Arc<AnyRpcBlock>],
 	) -> Result<Vec<Log>, ProviderError> {
-		let mut ranges = vec![(from, to)];
+		let mut ranges = vec![(addresses, from, to)];
 		let mut logs = vec![];
-		while let Some((from, to)) = ranges.pop() {
+		while let Some((addresses, from, to)) = ranges.pop() {
 			match self.request_logs(addresses, from, to, short, window).await {
 				Ok(found) => logs.extend(found),
-				Err(err) if short && from < to && limits_the_range(&err) => {
+				Err(err) if short && splittable(addresses, from, to) && limits_the_range(&err) => {
 					self.hint_range_limit(from, to, &err);
 					self.retry_all("eth_getLogs");
-					let middle = from + (to - from) / 2;
-					ranges.push((middle + 1, to));
-					ranges.push((from, middle));
+					if from < to {
+						let middle = from + (to - from) / 2;
+						ranges.push((addresses, middle + 1, to));
+						ranges.push((addresses, from, middle));
+					} else {
+						let (first, second) = addresses.split_at(addresses.len() / 2);
+						ranges.push((second, from, to));
+						ranges.push((first, from, to));
+					}
 				},
 				Err(err) => {
 					if limits_the_range(&err) {
@@ -326,7 +408,7 @@ impl AllTopicsProvider {
 
 	/**
 	 * One request's logs. On a short range, errors are retried here instead of returned, after
-	 * 1 s, doubling up to 16 s, except a range limit that halving can still meet. An RPC that
+	 * 1 s, doubling up to 16 s, except a range limit that splitting can still meet. An RPC that
 	 * hasn't reached the range's last block is waited for the same way on any range: handed
 	 * back, rindexer would shrink a range that was never too long.
 	 *
@@ -359,7 +441,7 @@ impl AllTopicsProvider {
 			let answer = self
 				.first_answer("eth_getLogs", |client| {
 					let request = &request;
-					async move { Ok(client.get_inner_provider().get_logs(request).await?) }
+					async move { Ok(client.logs.get_logs(request).await?) }
 				})
 				.await;
 			match answer {
@@ -437,7 +519,9 @@ impl AllTopicsProvider {
 					}
 					tokio::time::sleep(delay).await;
 				},
-				Err(err) if short && !(from < to && limits_the_range(&err)) => {
+				Err(err)
+					if short && !(splittable(addresses, from, to) && limits_the_range(&err)) =>
+				{
 					self.retry_all("eth_getLogs");
 					errors += 1;
 					let delay = retry_delay(errors);
@@ -466,7 +550,7 @@ impl AllTopicsProvider {
 		let answer = self
 			.first_answer("eth_getLogs", |client| {
 				let request = &request;
-				async move { Ok(client.get_inner_provider().get_logs(request).await?) }
+				async move { Ok(client.logs.get_logs(request).await?) }
 			})
 			.await;
 		match answer {
@@ -652,7 +736,12 @@ fn is_short(from: u64, to: u64, reorg_safe_distance: u64) -> bool {
 	to.saturating_sub(from) < 2 * (reorg_safe_distance + 2)
 }
 
-/** Whether an `eth_getLogs` error says the request spans too many blocks. */
+/** Whether a request over a range limit can still be split, by blocks or else by addresses. */
+fn splittable(addresses: &[Address], from: u64, to: u64) -> bool {
+	from < to || addresses.len() > 1
+}
+
+/** Whether an `eth_getLogs` error says the request spans too many blocks or logs. */
 fn limits_the_range(err: &ProviderError) -> bool {
 	let text = error_text(err);
 	RANGE_LIMITS.iter().any(|limit| text.contains(limit))
@@ -901,11 +990,11 @@ mod tests {
 		}
 	}
 
-	async fn client(url: &str) -> (usize, Arc<JsonRpcCachedProvider>) {
+	async fn client(url: &str) -> (usize, RpcClient) {
 		let headers = rindexer::HeaderMap::new();
 		let client =
 			rindexer::provider::create_client(url, 1, None, None, None, headers, None, None);
-		(0, client.await.unwrap())
+		(0, RpcClient::new(client.await.unwrap(), url, 1, None).unwrap())
 	}
 
 	#[tokio::test]
@@ -966,6 +1055,47 @@ mod tests {
 		assert!(logs.unwrap().is_empty());
 		// A history range goes back to rindexer, which shrinks it itself.
 		assert!(provider.range_logs(&address, 0, 5_000, false, &[]).await.is_err());
+	}
+
+	/**
+	 * An RPC that caps the logs of one answer, as Dwellir's 20,000, gets a short range in
+	 * halves and then a block over the cap half its addresses at a time.
+	 */
+	#[tokio::test]
+	async fn a_short_range_over_an_rpcs_result_cap_is_split_until_it_fits() {
+		let capped = MockRpc::start(Reply::ResultsWithin(1)).await;
+		let provider = AllTopicsProvider::new(vec![client(&capped.url).await], vec![], 4);
+		let addresses = [Address::repeat_byte(0x11), Address::repeat_byte(0x22)];
+		let logs = tokio::time::timeout(
+			Duration::from_secs(10),
+			provider.range_logs(&addresses, 100, 109, true, &[]),
+		)
+		.await
+		.expect("splitting meets the cap");
+		assert!(logs.unwrap().is_empty());
+	}
+
+	/**
+	 * Infura's result cap comes with the code of a rate limit, which the client would retry for
+	 * over an hour. It is returned at once instead, while a rate limit is still retried.
+	 */
+	#[tokio::test]
+	async fn a_result_cap_sent_as_a_rate_limit_is_returned() {
+		let rpc = MockRpc::start(Reply::Result("0x1")).await;
+		let provider = AllTopicsProvider::new(vec![client(&rpc.url).await], vec![], 0);
+		rpc.set(Reply::Error(-32005, "query returned more than 10000 results"));
+		let address = [Address::repeat_byte(0x11)];
+		let err = tokio::time::timeout(
+			Duration::from_secs(10),
+			provider.range_logs(&address, 0, 5_000, false, &[]),
+		)
+		.await
+		.expect("the client doesn't retry it")
+		.unwrap_err();
+		assert!(limits_the_range(&err), "{err}");
+
+		let limited = serde_json::from_str(r#"{"code":-32005,"message":"rate limit exceeded"}"#);
+		assert!(LogRetries.should_retry(&TransportError::ErrorResp(limited.unwrap())));
 	}
 
 	/**
@@ -1224,6 +1354,11 @@ mod tests {
 		assert!(custom("this block range should work: [0x100, 0x109]"));
 		assert!(custom("eth_getLogs is limited to a 10,000 block range"));
 		assert!(custom("block range too large"));
+		assert!(custom(
+			"query exceeds max results 20000, retry with the range 141076998-141077007"
+		));
+		assert!(custom("query returned more than 10000 results"));
+		assert!(custom("Log response size exceeded. You can make eth_getLogs requests with up to a 2K block range"));
 		assert!(!custom("rate limit exceeded"));
 		assert!(!custom("error sending request for url: connection refused"));
 		// A hint carried in the answer's data.

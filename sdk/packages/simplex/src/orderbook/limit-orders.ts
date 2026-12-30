@@ -939,7 +939,9 @@ export class LimitOrderService {
 				continue
 			}
 			found.set(entry.commitment.toLowerCase(), entry)
-			if (underFunds(entry)) {
+			// A `resizing` row is not marked: the write would refresh `updatedAt`, and a repost that
+			// died holding the row would never look old enough for `replaceStale` to take over.
+			if (underFunds(entry) && owner.status !== "resizing") {
 				const reason = underFunded(entry)
 				this.logger.warn({ id: owner.id, commitment: entry.commitment }, reason)
 				// Guarded on the status this pass listed the order with: the snapshot was
@@ -998,12 +1000,22 @@ export class LimitOrderService {
 	 * tally before it posts, and `resize` waits for this to finish. The EntryPoint
 	 * is only written with a posting that landed, so a pass cut short anywhere leaves a row the next pass still
 	 * reads as stale, or as having no entry, and finishes the job.
+	 *
+	 * A chain with no EntryPoint configured has nothing to sign a replacement for, so
+	 * its posting is left up rather than withdrawn.
 	 */
 	private async replaceStale(listed: LimitOrder, entry: PostedOrder, now: Date): Promise<boolean> {
 		const entryPoint = this.configService.getEntryPointAddress(listed.fillChain)
 		const isStale = (order: LimitOrder) =>
 			(!!entryPoint && !sameAddress(signedFor(order), entryPoint)) || quotesTooMuch(entry, order)
 		if (!isStale(listed)) return false
+		if (!entryPoint) {
+			this.logger.warn(
+				{ id: listed.id, fillChain: listed.fillChain },
+				"No EntryPoint is configured to sign the limit order's stale posting again; leaving it up",
+			)
+			return false
+		}
 
 		const order = await this.store.get(listed.id)
 		if (!order || order.commitment !== listed.commitment || !isStale(order)) return false
@@ -1027,7 +1039,7 @@ export class LimitOrderService {
 		}
 	}
 
-	private async signAgain(order: LimitOrder, entry: PostedOrder, entryPoint: HexString | undefined): Promise<boolean> {
+	private async signAgain(order: LimitOrder, entry: PostedOrder, entryPoint: HexString): Promise<boolean> {
 		const claimed = await this.store.setStatus(order.id, "resizing", null, [order.status])
 		if (!claimed) return false
 

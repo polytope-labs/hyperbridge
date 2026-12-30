@@ -20,6 +20,8 @@ function makeService(balanceOf: () => Promise<bigint>): RebalancingService {
 			getConfiguredChainIds: () => [8453],
 			getBaseBalance: (_chainId: number, asset: string) => (asset === "USDC" ? 1000 : undefined),
 			getUsdcAsset: () => "0xaaaa000000000000000000000000000000000001",
+			// No paymaster, so no gas reserve is held back.
+			getSimplexPaymasterAddress: () => undefined,
 		},
 		chainClientManager: { getPublicClient: () => ({ readContract }) },
 	})

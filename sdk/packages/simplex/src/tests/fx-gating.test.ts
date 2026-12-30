@@ -897,6 +897,36 @@ describe("FXFiller profit gates (fees cover execution; spread independently posi
 			expect(feeCheckWaived(filler, o.id!)).toBe(false)
 		})
 
+		it("is not talked into a thin fill by a far-away ask with little left", async () => {
+			const limitOrders = await limitOrderStore([
+				{ base: "USDC", quote: "CNGN", side: "BID", fillChain: DST, price: "1450", size: "10000000", acceptedSources: [SRC] },
+				{ base: "USDC", quote: "CNGN", side: "ASK", fillChain: DST, price: "1451", size: "10000", acceptedSources: [SRC] },
+				{ base: "USDC", quote: "CNGN", side: "ASK", fillChain: DST, price: "3000", size: "0.01", acceptedSources: [SRC] },
+			])
+			const filler = gateFiller(usdcOnBoth(), estimate, { limitOrders })
+			const o = swap("far-dust")
+
+			expect(await filler.calculateProfitability(o)).toBe(0)
+			expect(bidPlans(filler, o.id!)).toHaveLength(0)
+		})
+
+		it("leaves the wallet to later bids when it refuses one", async () => {
+			// The wallet covers one of the two bids. The first, at 1450, earns too little against 1451.
+			const limitOrders = await limitOrderStore([
+				{ id: "thin", base: "USDC", quote: "CNGN", side: "BID", fillChain: DST, price: "1450", size: "10000000", acceptedSources: [SRC] },
+				{ id: "wide", base: "USDC", quote: "CNGN", side: "BID", fillChain: DST, price: "1400", size: "10000000", acceptedSources: [SRC] },
+				{ base: "USDC", quote: "CNGN", side: "ASK", fillChain: DST, price: "1451", size: "10000", acceptedSources: [SRC] },
+			])
+			const filler = gateFiller(usdcOnBoth(), estimate, {
+				limitOrders,
+				balancesByToken: { [CNGN.toLowerCase()]: parseUnits("1450000", 18) },
+			})
+			const o = swap("refused-refund")
+
+			expect(await filler.calculateProfitability(o)).toBeGreaterThan(0)
+			expect(bidPlans(filler, o.id!)).toMatchObject([{ limitOrderId: "wide", payout: parseUnits("1400000", 18) }])
+		})
+
 		it("bids a full fill whose margin covers the shortfall, and scores what is left", async () => {
 			// 1460 earns 10,000 CNGN, about $6.90.
 			const filler = gateFiller(usdcOnBoth(), estimate, { limitOrders: await twoSided("10000000", "1460") })

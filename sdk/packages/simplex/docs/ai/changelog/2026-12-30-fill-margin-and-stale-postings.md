@@ -9,7 +9,8 @@ order's on-chain budget has left, so a fill on it reverts `LimitOrderExceeded`.
 `LimitOrderService.reconcile` compares each entry's `quotedAmount` with its order's `remaining`. An
 entry quoting more is withdrawn and posted again at the present size, as an entry signed for an old
 EntryPoint already was. A row in `resizing` is left to the repost holding it until it has been
-untouched for `POST_GRACE_MS`. An entry that still will not come down is tried again on the next pass.
+untouched for `POST_GRACE_MS`; an under-funded entry is not marked on such a row, since the write
+would restart that wait. With no EntryPoint configured for the chain, the entry is left up. An entry that still will not come down is tried again on the next pass.
 
 ## Rebalancing counts vault balances
 
@@ -34,14 +35,17 @@ where the operator's own book shows it (`bookMargin` in `src/orderbook/margin.ts
 unless the margin is above the execution cost the fees leave uncovered:
 
 - A same-asset fill keeps what it takes in less what it pays.
-- Any other fill is valued at the open orders on the opposite side of the same book that fill on
-  the same chain, using the one that gives the most back. Prices can differ by chain. A bid is refused
-  only when it loses at every price the operator quotes there.
+- Any other fill is valued by selling its input into the open orders on the opposite side of the
+  same book that fill on the same chain, nearest price first, each for no more than its `remaining`.
+  Prices can differ by chain. Input beyond their total depth counts as earning nothing, or as a loss
+  when the nearest price is one, so an opposite order with little left does not vouch for a larger fill.
+
+A bid the check refuses leaves its wallet share to the order's other bids.
 
 A bid measured this way scores its margin net of cost. The check applies when `minOrderSizeUsd` or
 `minPartialFillUsd` is 0 too.
 
-**The margin is unknown when nothing quotes the opposite side on that chain, or the payout token
+**The margin is unknown when nothing with size left quotes the opposite side on that chain, or the payout token
 has no dollar value.** Those bids go out as before, on the operator's rate alone.
 
 ## Same-asset spread uses the gateway's rounding

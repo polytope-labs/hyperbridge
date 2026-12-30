@@ -1148,6 +1148,37 @@ describe("reposting when the old entry will not come down", () => {
 			expect(await service.reconcile(later)).toMatchObject({ reposted: 1 })
 			expect(await store.get(id)).toMatchObject({ status: "open", commitment: "0xa2" })
 		})
+
+		it("is taken over from a dead repost while the orderbook reports the entry under-funded", async () => {
+			vi.useFakeTimers({ toFake: ["Date"] })
+			try {
+				const { client, service, store, id } = await filledDown()
+				await store.setStatus(id, "resizing")
+				client.entries = [{ ...client.entries[0], resized: true, advertisedSize: "1" }]
+
+				// Passes a minute apart, each on the clock the row is stamped with.
+				for (let pass = 0; pass < 2; pass++) {
+					expect(await service.reconcile()).toEqual({ cancelled: 0, reposted: 0, underFunded: 0 })
+					vi.setSystemTime(Date.now() + 61_000)
+				}
+				expect(client.submitted).toEqual(["0x00"])
+
+				expect(await service.reconcile()).toMatchObject({ reposted: 1 })
+				expect(await store.get(id)).toMatchObject({ status: "open", commitment: "0xa2" })
+			} finally {
+				vi.useRealTimers()
+			}
+		})
+
+		it("is left up while the chain has no EntryPoint to sign a new one for", async () => {
+			const { client, service, store, id } = await filledDown()
+			const cancel = vi.spyOn(client, "cancelOrder")
+			;(service as any).configService.getEntryPointAddress = () => undefined
+
+			expect(await service.reconcile()).toMatchObject({ reposted: 0 })
+			expect(cancel).not.toHaveBeenCalled()
+			expect(await store.get(id)).toMatchObject({ status: "open", commitment: "0xa1" })
+		})
 	})
 })
 

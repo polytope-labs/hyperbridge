@@ -681,10 +681,9 @@ export class FXFiller implements FillerStrategy {
 						}
 					}
 
-					// Decrement the wallet pool by what this fill drew from it. The vault draw
-					// is added to `venuePlanned` later, once the candidate becomes a plan.
+					// What this fill leaves of the wallet pool. Like the vault draw, it is only
+					// taken from the pool once the candidate becomes a plan.
 					const walletRemaining = balance - walletContribution
-					balanceCache.set(tokenAddress, walletRemaining > 0n ? walletRemaining : 0n)
 
 					// One entry per leg, zero on every leg but this one: the gateway skips those.
 					const fillerOutputs: TokenInfo[] = order.output.assets.map((asset, i) => ({
@@ -730,9 +729,12 @@ export class FXFiller implements FillerStrategy {
 					if (sourceChain !== destChain && dispatchFee > 0n) {
 						const feeToken = await this.contractService.getFeeTokenWithDecimals(destChain)
 						const feeTokenLower = feeToken.address.toLowerCase()
-						// `balanceCache` holds the output token's balance net of what the fill
-						// draws from it; a fee token the fill did not pay out is read fresh.
-						const residual = await this.getAndCacheBalance(feeTokenLower, walletAddress, destClient, balanceCache)
+						// The output token's balance counts net of what the fill draws from it; a
+						// fee token the fill does not pay out is read from the pool.
+						const residual =
+							feeTokenLower === tokenAddress
+								? walletRemaining
+								: await this.getAndCacheBalance(feeTokenLower, walletAddress, destClient, balanceCache)
 						const required = dispatchFee + paymasterReserveForToken(destChain, feeTokenLower, this.configService)
 						if (residual < required) {
 							this.logger.info(
@@ -889,11 +891,9 @@ export class FXFiller implements FillerStrategy {
 						(plannedOn.get(candidate.order.id) ?? 0n) + toScaled(finalOutputAmount, outputDecimals),
 					)
 					// Counted here, beside `plannedOn`, once every skip has passed: a candidate
-					// refused by the partial floor, the dispatch-fee check, either gate or a zero
-					// release leaves its vault draw to later candidates. The wallet pool is
-					// decremented earlier, before the dispatch-fee check that reads the net
-					// balance, so a candidate those later checks refuse still holds its wallet
-					// share for the rest of the evaluation; the vault tally does not.
+					// refused by the partial floor, the dispatch-fee check, any gate or a zero
+					// release leaves its wallet share and its vault draw to later candidates.
+					balanceCache.set(tokenAddress, walletRemaining)
 					for (const [key, amount] of venueDraws) venuePlanned.set(key, (venuePlanned.get(key) ?? 0n) + amount)
 					if (feesFallShort) feesWaived = true
 					plans.push({

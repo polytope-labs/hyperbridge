@@ -68,6 +68,7 @@ import {
 import { TRAY_ICON_STATES, trayIconPath, trayIconRetinaPath } from "./tray-icon"
 import { macTeamIdFromAppPackage, updateAuthenticityForInstallation } from "./update-authenticity"
 import { UpdateCoordinator, updateInstalling, waitForSolverExit, type UpdateStatus } from "./update-coordinator"
+import { updateMetadataPublicKeyFromAppPackage } from "./update-metadata-signature"
 import { FileUpdateStore, type UpdateChannel } from "./update-store"
 
 const { autoUpdater } = electronUpdater
@@ -819,12 +820,14 @@ async function prepareDesktop(): Promise<void> {
 		},
 	})
 	supervisor.start()
+	const metadataPublicKey = updateMetadataPublicKeyFromAppPackage(app.getAppPath())
 	const updateAuthenticity = updateAuthenticityForInstallation({
 		packaged: app.isPackaged,
 		platform: process.platform,
 		resourcesPath: process.resourcesPath,
 		executablePath: process.execPath,
 		expectedMacTeamId: process.platform === "darwin" ? macTeamIdFromAppPackage(app.getAppPath()) : undefined,
+		metadataPublicKey,
 	})
 	if (updateAuthenticity.enabled) {
 		updateCoordinator = new UpdateCoordinator({
@@ -870,7 +873,7 @@ async function prepareDesktop(): Promise<void> {
 				notification.show()
 			},
 		})
-		autoUpdater.setFeedURL(SIMPLEX_UPDATE_FEED)
+		autoUpdater.setFeedURL({ ...SIMPLEX_UPDATE_FEED, metadataPublicKey })
 		updateStatus = updateCoordinator.status
 	} else if (app.isPackaged) {
 		console.warn(`Simplex automatic updates are disabled: ${updateAuthenticity.reason}`)

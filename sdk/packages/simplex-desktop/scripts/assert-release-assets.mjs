@@ -11,9 +11,12 @@ async function sha512(path) {
 	return hash.digest("base64")
 }
 
-export async function assertReleaseAssets(directory, version) {
+/** With `signedMetadata`, every channel file must also come with its `.sig` release-key signature. */
+export async function assertReleaseAssets(directory, version, { signedMetadata = false } = {}) {
 	const channelName = version.includes("-beta.") ? "beta" : "latest"
-	const { required, expectedUpdaterArtifacts } = releaseAssetContract(version, channelName)
+	const contract = releaseAssetContract(version, channelName)
+	const { expectedUpdaterArtifacts } = contract
+	const required = signedMetadata ? [...contract.required, ...contract.signatures] : contract.required
 	for (const name of required) await access(join(directory, name))
 
 	const available = new Set(await readdir(directory))
@@ -83,13 +86,17 @@ export function releaseAssetContract(version, channelName = version.includes("-b
 			[`Simplex-${version}-linux-arm64.AppImage`, `Simplex-${version}-linux-arm64.deb`],
 		],
 	])
-	return { artifacts, metadata, required: [...artifacts, ...metadata], expectedUpdaterArtifacts }
+	const signatures = metadata.map((name) => `${name}.sig`)
+	return { artifacts, metadata, signatures, required: [...artifacts, ...metadata], expectedUpdaterArtifacts }
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
 	const directory = resolve(process.argv[2] ?? "release-assets")
 	const version = process.argv[3]
-	if (!version) throw new Error("Usage: assert-release-assets.mjs <directory> <version>")
-	await assertReleaseAssets(directory, version)
+	const flag = process.argv[4]
+	if (!version || (flag !== undefined && flag !== "--signed-metadata")) {
+		throw new Error("Usage: assert-release-assets.mjs <directory> <version> [--signed-metadata]")
+	}
+	await assertReleaseAssets(directory, version, { signedMetadata: flag === "--signed-metadata" })
 	process.stdout.write(`Verified Simplex desktop ${version} release assets\n`)
 }

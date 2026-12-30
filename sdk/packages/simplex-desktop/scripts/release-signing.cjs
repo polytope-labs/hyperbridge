@@ -1,3 +1,4 @@
+const { createPublicKey } = require("node:crypto")
 const { existsSync, readFileSync } = require("node:fs")
 const { resolve } = require("node:path")
 const { parse } = require("yaml")
@@ -42,6 +43,24 @@ function validateAzureEndpoint(value) {
 		)
 	}
 	return endpoint.href
+}
+
+/**
+ * The Ed25519 key that signs updater metadata, as base64 DER SubjectPublicKeyInfo. It is independent
+ * of platform code signing: an unsigned Windows build embeds it too, and updates itself through it.
+ */
+function updateMetadataPublicKey(env = process.env) {
+	const encoded = env.SIMPLEX_UPDATE_PUBLIC_KEY?.trim()
+	if (!encoded) return undefined
+	let key
+	try {
+		if (!/^[A-Za-z0-9+/]+={0,2}$/.test(encoded)) throw new Error("not base64")
+		key = createPublicKey({ key: Buffer.from(encoded, "base64"), format: "der", type: "spki" })
+	} catch {
+		throw new Error("SIMPLEX_UPDATE_PUBLIC_KEY must be a base64 DER Ed25519 public key")
+	}
+	if (key.asymmetricKeyType !== "ed25519") throw new Error("SIMPLEX_UPDATE_PUBLIC_KEY must be an Ed25519 public key")
+	return encoded
 }
 
 function assertReleaseSigningEnvironment(platform = process.platform, env = process.env) {
@@ -96,6 +115,9 @@ function assertReleaseSigningEnvironment(platform = process.platform, env = proc
 function loadBuilderConfig(env = process.env, platform = process.platform, passkeySigningOptions) {
 	const config = parse(readFileSync(resolve(packageRoot, "electron-builder.yml"), "utf8"))
 	const signing = assertReleaseSigningEnvironment(platform, env)
+	const metadataKey = updateMetadataPublicKey(env)
+	// Stored in the app's package.json, where the runtime updater reads it.
+	if (metadataKey) config.extraMetadata = { ...config.extraMetadata, simplexUpdatePublicKey: metadataKey }
 
 	if (!signing.enabled) {
 		config.mac = { ...config.mac, identity: null, notarize: false }
@@ -168,11 +190,13 @@ module.exports = {
 	loadBuilderConfig,
 	releaseSigningEnabled,
 	signPackagedWindowsRuntime,
+	updateMetadataPublicKey,
 	validateAzureEndpoint,
 }
 
 if (require.main === module) {
 	const result = assertReleaseSigningEnvironment()
+	updateMetadataPublicKey()
 	process.stdout.write(
 		result.enabled
 			? `Validated signed Simplex desktop release environment for ${result.platform}\n`

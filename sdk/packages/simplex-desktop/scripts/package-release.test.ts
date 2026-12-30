@@ -261,6 +261,11 @@ describe("desktop package and release layout", () => {
 		}
 
 		await expect(assertReleaseAssets(directory, version)).resolves.toBeUndefined()
+		await expect(assertReleaseAssets(directory, version, { signedMetadata: true })).rejects.toThrow(/\.yml\.sig/)
+		for (const name of contract.signatures) await writeFile(join(directory, name), "signature")
+		await expect(assertReleaseAssets(directory, version, { signedMetadata: true })).resolves.toBeUndefined()
+		await expect(assertReleaseAssets(directory, version)).rejects.toThrow(/Unexpected release assets/)
+		for (const name of contract.signatures) await unlink(join(directory, name))
 		await writeFile(join(directory, "stale-release-asset.txt"), "stale")
 		await expect(assertReleaseAssets(directory, version)).rejects.toThrow(/Unexpected release assets/)
 		await unlink(join(directory, "stale-release-asset.txt"))

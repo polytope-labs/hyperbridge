@@ -1,3 +1,4 @@
+import { generateKeyPairSync } from "node:crypto"
 import { mkdirSync, writeFileSync } from "node:fs"
 import { mkdtemp } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -32,7 +33,27 @@ describe("desktop update authenticity", () => {
 			resourcesPath: await resources("provider: github\n"),
 			executablePath: "C:\\Program Files\\Simplex\\Simplex.exe",
 		})
-		expect(result).toEqual({ enabled: false, reason: "The installed build has no trusted Windows publisher" })
+		expect(result).toEqual({
+			enabled: false,
+			reason: "The installed build has no trusted Windows publisher or update metadata key",
+		})
+	})
+
+	it("enables updates for an unsigned Windows build only with a valid release key", async () => {
+		const { publicKey } = generateKeyPairSync("ed25519")
+		const options = {
+			packaged: true,
+			platform: "win32" as const,
+			resourcesPath: await resources("provider: github\n"),
+			executablePath: "C:\\Program Files\\Simplex\\Simplex.exe",
+		}
+		expect(
+			updateAuthenticityForInstallation({
+				...options,
+				metadataPublicKey: publicKey.export({ format: "der", type: "spki" }).toString("base64"),
+			}),
+		).toEqual({ enabled: true })
+		expect(updateAuthenticityForInstallation({ ...options, metadataPublicKey: "not a key" }).enabled).toBe(false)
 	})
 
 	it("enables Windows updates only with a non-empty publisher identity", async () => {

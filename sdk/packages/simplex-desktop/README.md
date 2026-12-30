@@ -346,8 +346,8 @@ executable, including `Simplex.exe`, the bundled `node.exe`, and the NSIS instal
 
 Only after every native job passes does CI publish the GitHub release. A failed upload remains a draft,
 and CI refuses to mutate an already-public release. Desktop tags are separate from `simplex-v*`, so
-they do not publish npm or Docker artifacts. Linux packages are public for manual installation, but
-Linux automatic updates remain disabled until channel metadata has an independent signature.
+they do not publish npm or Docker artifacts. Linux packages are public for manual installation, and
+Linux automatic updates remain disabled.
 
 ### Release signing configuration
 
@@ -366,8 +366,8 @@ Store these as secrets in a GitHub Actions environment named `simplex-desktop-re
 - `SIMPLEX_APPLE_API_KEY_ID`, `SIMPLEX_APPLE_API_ISSUER`, and `SIMPLEX_APPLE_TEAM_ID`.
 
 Windows releases are signed with Azure Trusted Signing once `SIMPLEX_AZURE_SIGNING_ENDPOINT` is set.
-Until then the Windows build ships unsigned. SmartScreen warns on install, and the installed app keeps
-automatic updates off because it names no trusted publisher. Store the Trusted Signing workload
+Until then the Windows build ships unsigned. SmartScreen warns on install, and the installed app
+updates itself only when the release has an update metadata key, described below. Store the Trusted Signing workload
 identity as secrets in the same `simplex-desktop-release` environment:
 
 - `SIMPLEX_AZURE_TENANT_ID`;
@@ -380,6 +380,20 @@ Store the non-secret Trusted Signing resource identity as variables in that envi
 - `SIMPLEX_AZURE_SIGNING_ENDPOINT`, an HTTPS `*.codesigning.azure.net` endpoint;
 - `SIMPLEX_AZURE_SIGNING_ACCOUNT_NAME`;
 - `SIMPLEX_AZURE_CERTIFICATE_PROFILE_NAME`.
+
+Updater metadata is signed with an Ed25519 release key once `SIMPLEX_UPDATE_PUBLIC_KEY` is set. Every
+installer then embeds that public key and accepts an update only when the channel file, such as
+`latest.yml`, comes with a `.sig` release asset signed by its pair. The signature covers the release
+tag, the file name and the file, which lists the SHA-512 of each installer. This is what lets an
+unsigned Windows build update itself. Generate the pair with
+`node scripts/update-metadata-signature.mjs generate <signing-key-file>` and store it in the same
+environment:
+
+- `SIMPLEX_UPDATE_PUBLIC_KEY`, a variable: the public key the command prints;
+- `SIMPLEX_UPDATE_SIGNING_KEY`, a secret: the contents of the signing-key file.
+
+Keep a backup of the signing key. Installed apps trust only the key they were built with, so a
+replaced key stops them from updating until they are reinstalled by hand.
 
 Configure the `simplex-desktop-release` environment to allow only the `main` branch and tags matching
 `simplex-desktop-v*`, and require release-maintainer approval. Unsigned builds use a separate,
@@ -424,9 +438,11 @@ configured publisher, and a timestamp.
 Trusted installed builds check the `simplex-desktop-v*` releases in `polytope-labs/hyperbridge` at
 launch and every six hours. On macOS the installed application must pass the operating system's code
 signature verification. On Windows the packaged updater configuration must contain a non-empty
-Authenticode publisher identity. Linux automatic updates remain disabled until release metadata has
-an independent signature. Unsigned packages therefore cannot download or install updates. Stable is
-the default channel and beta is opt-in from the native menu when updates are enabled.
+Authenticode publisher identity, or the build must embed the update metadata key. Linux automatic
+updates remain disabled. A build that embeds the key, on any platform, accepts a release only when
+its channel file carries the key's signature. An unsigned package without the key cannot download or
+install updates. Stable is the default channel and beta is opt-in from the native menu when updates
+are enabled.
 
 The provider accepts only plain artifact filenames and resolves them under the selected HTTPS GitHub
 release directory. Absolute URLs, foreign hosts, path traversal, query strings, and fragments are

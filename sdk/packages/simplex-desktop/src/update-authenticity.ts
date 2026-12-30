@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process"
 import { readFileSync } from "node:fs"
 import { join, posix } from "node:path"
 import { parse } from "yaml"
+import { updateMetadataPublicKey } from "./update-metadata-signature"
 
 export interface UpdateAuthenticity {
 	enabled: boolean
@@ -53,6 +54,8 @@ export function updateAuthenticityForInstallation(options: {
 	resourcesPath: string
 	executablePath: string
 	expectedMacTeamId?: string
+	/** The release key embedded in the app, which the update feed requires on channel metadata. */
+	metadataPublicKey?: string
 	verifyMacSignature?: (bundlePath: string, requirement: string) => boolean
 }): UpdateAuthenticity {
 	if (!options.packaged) return { enabled: false, reason: "Updates are disabled in development builds" }
@@ -61,7 +64,13 @@ export function updateAuthenticityForInstallation(options: {
 		try {
 			const config = parse(readFileSync(join(options.resourcesPath, "app-update.yml"), "utf8"))
 			if (publisherNames(config).length > 0) return { enabled: true }
-			return { enabled: false, reason: "The installed build has no trusted Windows publisher" }
+			// An unsigned build has no publisher for the installer to be checked against. Its update
+			// feed instead accepts only channel metadata signed by the embedded release key.
+			if (updateMetadataPublicKey(options.metadataPublicKey)) return { enabled: true }
+			return {
+				enabled: false,
+				reason: "The installed build has no trusted Windows publisher or update metadata key",
+			}
 		} catch (error) {
 			return {
 				enabled: false,

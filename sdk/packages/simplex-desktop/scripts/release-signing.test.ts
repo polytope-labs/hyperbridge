@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto"
+import { createHash, generateKeyPairSync } from "node:crypto"
 import { createRequire } from "node:module"
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -65,6 +65,26 @@ describe("desktop release signing", () => {
 		expect(mac.mac).toMatchObject({ identity: null, notarize: false })
 		const windows = loadBuilderConfig({}, "win32")
 		expect(windows.win).toMatchObject({ signExecutable: false })
+	})
+
+	it("embeds the update metadata key in signed and unsigned packages alike", () => {
+		const { publicKey } = generateKeyPairSync("ed25519")
+		const key = publicKey.export({ format: "der", type: "spki" }).toString("base64")
+		const unsigned = loadBuilderConfig({ SIMPLEX_UPDATE_PUBLIC_KEY: key }, "win32")
+		expect(unsigned.win).toMatchObject({ signExecutable: false })
+		expect(unsigned.extraMetadata).toEqual({ simplexUpdatePublicKey: key })
+		const signed = loadBuilderConfig({ ...windowsEnvironment(), SIMPLEX_UPDATE_PUBLIC_KEY: key }, "win32")
+		expect(signed.extraMetadata).toEqual({ simplexUpdatePublicKey: key })
+		expect(loadBuilderConfig({}, "win32").extraMetadata).toBeUndefined()
+	})
+
+	it("refuses an update metadata key that is not an Ed25519 public key", () => {
+		const rsa = generateKeyPairSync("rsa", { modulusLength: 2048 }).publicKey
+		for (const key of ["not a key", rsa.export({ format: "der", type: "spki" }).toString("base64")]) {
+			expect(() => loadBuilderConfig({ SIMPLEX_UPDATE_PUBLIC_KEY: key }, "win32")).toThrow(
+				/SIMPLEX_UPDATE_PUBLIC_KEY/,
+			)
+		}
 	})
 
 	it("fails closed when signed macOS credentials are incomplete", async () => {

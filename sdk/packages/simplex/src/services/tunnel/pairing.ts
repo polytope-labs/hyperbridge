@@ -30,9 +30,12 @@ export function pairingLoginOf(username: string): { token: string; name: string 
  * The name a device gave for itself, as it is listed: whatever it sent is
  * shown in the dashboard and written to the log, so control characters and line
  * breaks become spaces, and characters that draw nothing or reorder the text go:
- * with them one device could be listed under what reads as another's name. It is
- * cut to the length a label typed in the dashboard may be. A name that
- * cannot be read is no name, never a refusal: the code decides who pairs.
+ * with them one device could be listed under what reads as another's name. The
+ * zero width joiner stays, because an emoji made of several and the letters of
+ * some scripts are drawn with it: `labelAsRead` is how a name that differs from
+ * another's only by joiners is still found to be taken. The name is cut to the
+ * length a label typed in the dashboard may be. A name that cannot be read is no
+ * name, never a refusal: the code decides who pairs.
  */
 function deviceNameFrom(encoded: string): string {
 	let decoded: string
@@ -42,12 +45,19 @@ function deviceNameFrom(encoded: string): string {
 		return UNNAMED_DEVICE
 	}
 	let name = ""
-	const visible = decoded.replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, " ").replace(/\p{Cf}/gu, "")
-	for (const char of visible.trim()) {
+	const visible = decoded.replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, " ").replace(/(?!\u200d)\p{Cf}/gu, "")
+	for (const char of visible) {
+		// Neither end is a space, or a joiner with nothing to join.
+		if (name === "" && /[\s\u200d]/u.test(char)) continue
 		if (name.length + char.length > DEVICE_LABEL_MAX) break
 		name += char
 	}
-	return name.trim() || UNNAMED_DEVICE
+	return name.replace(/[\s\u200d]+$/u, "") || UNNAMED_DEVICE
+}
+
+/** A device's label without the characters in it that draw nothing: two labels that read the same come out equal. */
+export function labelAsRead(label: string): string {
+	return label.replace(/\p{Default_Ignorable_Code_Point}/gu, "")
 }
 
 /** Where a device reaches this solver and how it recognises it. */

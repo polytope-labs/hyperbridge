@@ -29,9 +29,11 @@ Read from the source and exercised by `src/tests/tunnel.test.ts` and
    - `TunnelService.reachable()` is false: no device is paired, no pairing code is out, and no
      device was revoked in the last ten minutes.
 
-   When 64 connections, or 8 from that source, are open and have not logged in, the oldest is closed
-   for the new one. A source a device logged in from in the last 24 hours skips the two limits on all
-   sources together.
+   When 24 connections, or 3 from that source, are open, logged in or not, one that has not logged in
+   is closed for the new one (`makeRoom`). Both are below what the relay allows, 32 and 4 by default,
+   because a connection past the relay's limits is refused there and never becomes an event here. A
+   source a device logged in from in the last 24 hours skips the pace for all sources together, and
+   none of its connections is closed for a stranger's.
 
    A stream that is read is wrapped in a `TunnelStream` and handed to `Server.injectSocket`. The
    wrapper carries `remoteAddress`/`remotePort` from the relay's originator fields, and this side

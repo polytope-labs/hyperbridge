@@ -1377,10 +1377,10 @@ export class UiServer {
 			if (method === "DELETE") {
 				// Another dashboard may have replaced the caller's code with one it is showing, so
 				// the request says which code it means, and any other is left standing.
-				const expiresAt = Number(
-					new URL(req.url ?? "/", "http://localhost").searchParams.get("expiresAt") ?? Number.NaN,
-				)
-				if (!Number.isSafeInteger(expiresAt)) {
+				const named = new URL(req.url ?? "/", "http://localhost").searchParams.get("expiresAt") ?? ""
+				const expiresAt = Number(named)
+				// Digits and nothing else, since `Number` reads an empty value as 0.
+				if (!/^\d+$/.test(named) || !Number.isSafeInteger(expiresAt)) {
 					return sendJson(res, 400, { error: "expiresAt must name the pairing code to withdraw" })
 				}
 				return sendJson(res, 200, { cancelled: tunnel.cancelPairing(expiresAt) })

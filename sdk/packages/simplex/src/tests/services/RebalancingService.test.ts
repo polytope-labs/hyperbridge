@@ -248,6 +248,24 @@ describe("planned amounts", () => {
 			leg("EVM-8453", "EVM-1", "1.00"),
 		])
 	})
+
+	it("plans no leg for less than a dollar, and does not fail over what that leaves short", async () => {
+		const short = (chain: string, deficit: number) => ({ chain, asset: "USDC" as const, deficit })
+		const service = balancedService({ 1: 0, 10: 110, 8453: 105, 42161: 0 }, {}, 100)
+		// A second leg would carry a cent.
+		expect(await service.planPortfolioRebalancing([short("EVM-1", 10.01)])).toEqual([
+			leg("EVM-10", "EVM-1", "10.00"),
+		])
+		// The first deficit leaves Optimism 0.50 to send, so Base covers the second on its own.
+		expect(await service.planPortfolioRebalancing([short("EVM-1", 9.5), short("EVM-42161", 3)])).toEqual([
+			leg("EVM-10", "EVM-1", "9.50"),
+			leg("EVM-8453", "EVM-42161", "3.00"),
+		])
+
+		// Enough between them, and neither has a dollar to send.
+		const change = balancedService({ 1: 0, 10: 100.6, 8453: 100.6 }, {}, 100)
+		expect(await change.planPortfolioRebalancing([short("EVM-1", 1.1)])).toEqual([])
+	})
 })
 
 describe("recipientAddress", () => {

@@ -3,7 +3,7 @@
 Pairing is in `2026-12-28-pair-a-device-by-scanning-a-code.md`. This note covers the rest of remote
 access, the dashboard API and the UI socket.
 
-## Tunnel connections that have not logged in
+## Limits on tunnel connections
 
 `EmbeddedSshServer.inject` decides whether a stream the relay hands over is read. A stream it turns
 away is destroyed unread: no key exchange is done for it.
@@ -12,19 +12,28 @@ away is destroyed unread: no key exchange is done for it.
 | --- | --- | --- |
 | Streams read, all sources | a burst of 120, then 10 a second | `streamBurst`, `streamsPerSecond` |
 | Streams read, one source | a burst of 60, then 1 a second | `streamBurstPerSource`, `streamsPerSecondPerSource` |
-| Open and not logged in | 64 in all, 8 from one source | `maxUnauthenticated`, `maxUnauthenticatedPerSource` |
+| Open at once, logged in or not | 24 in all, 3 from one source | `maxStreams`, `maxStreamsPerSource` |
 | Time to send the SSH identification line | 5 seconds | `identTimeoutMs` |
 | Time to log in | 30 seconds | `authTimeoutMs` |
 | Failed logins on one connection | 3 | `maxAuthFailures` |
 | Failed logins from one source | 10 in ten minutes | `maxFailuresPerSource`, `sourceWindowMs` |
 
 - A source is an IPv4 address, or the first 64 bits of an IPv6 address (`sourceOf`).
-- A connection past an "open and not logged in" cap is read, and the oldest one waiting is closed for
-  it: the source's own oldest at the per-source cap. Counted in one warn line a minute at most,
-  `Too many tunnel connections have not logged in; dropping the oldest for newer ones`.
+- A connection past an "open at once" cap is read, and one that has not logged in is closed for it. At
+  the per-source cap that is the source's own oldest. At the cap for all sources it is the oldest from
+  whichever source has the most waiting. A session is never closed for another connection: with
+  nothing else to close, the new one is taken past the cap, and gives way to the next. Counted in one
+  warn line a minute at most,
+  `Too many tunnel connections are open; dropping ones that have not logged in for newer ones`.
+- **The relay's caps come first, so these have to stay below them.** simplex-tunnel holds 32
+  connections on one operator's port and 4 from one source (`--max-connections-per-port`,
+  `--max-connections-per-source`), logged in or not. It refuses the newest past either, and Simplex
+  never hears of it, so with caps as high as the relay's, strangers who fill the port keep every
+  device out. Strangers who reconnect from many sources as fast as they are closed can still take the
+  places left free; only the relay can limit that.
 - The last 32 sources that logged in are remembered for 24 hours, in memory (`maxTrustedSources`,
-  `trustedSourceMs`). The cap and the pace for all sources together do not apply to them; the
-  per-source ones do.
+  `trustedSourceMs`). The pace for all sources together does not apply to them, and none of their
+  connections is closed for a stranger's. The per-source limits still apply.
 - **The relay has to report each device's own address.** simplex-tunnel puts the peer it accepted in
   `forwarded-tcpip`, or behind a proxy the source in the PROXY header, when `proxy_protocol_from`
   trusts that proxy. A relay that reports a proxy's address makes every device one source.
@@ -94,8 +103,10 @@ A socket path or pipe name says where a solver listens, not which process answer
   user owns, and never on a Windows pipe. Any other endpoint that answers counts as occupied, and the
   shell starts no solver over it.
 - The window's `/health` and `/api/*` requests are rejected unless the latest probe proved the
-  endpoint. One that stalls, fails or has not run yet proves nothing. A request that is not a `GET`
-  or `HEAD` is sent only after a new probe of its own (`SolverSupervisor.proveNow`).
+  endpoint. One that stalls, fails or has not run yet proves nothing. The shell probes every 3 seconds
+  and waits 2.5 for the answer (`POLL_PROOF_TIMEOUT_MS`), because a solver busy filling can take over
+  a second to give one. A request that is not a `GET` or `HEAD` is sent only after a new probe of its
+  own (`SolverSupervisor.proveNow`).
 - The probe and the request are separate connections, so a listener that takes the address between
   the two is not caught. Node cannot set a security descriptor on a named pipe, so on Windows the
   pipe keeps the system's default access rules.

@@ -15,14 +15,24 @@ export type SolverStatus =
 export type SolverAction = "pause" | "resume" | "stop"
 
 /**
+ * How long the status poll waits for the endpoint to prove itself. One that does not is held unproven,
+ * and the dashboard reads nothing, until a later poll. A solver busy filling can take over a second to
+ * answer, so it is given most of the three seconds between polls.
+ */
+const POLL_PROOF_TIMEOUT_MS = 2_500
+
+/**
  * The state the native shell displays, read only through the private socket.
  *
  * It starts from the health probe, so an endpoint that does not prove it is this profile's solver
  * reads as unreachable and never as running.
  */
-export async function probeSolverStatus(endpoint: SolverEndpoint): Promise<SolverStatus> {
+export async function probeSolverStatus(
+	endpoint: SolverEndpoint,
+	proofTimeoutMs = POLL_PROOF_TIMEOUT_MS,
+): Promise<SolverStatus> {
 	const { socketPath } = endpoint
-	const health = await probeHealth(endpoint)
+	const health = await probeHealth(endpoint, { timeoutMs: proofTimeoutMs })
 	if (health.state === "starting") return { state: "starting", pid: health.pid }
 	if (health.state === "stopping") return { state: "stopping", pid: health.pid }
 	if (health.state === "spawnable") return { state: "stopped", detail: health.reason }

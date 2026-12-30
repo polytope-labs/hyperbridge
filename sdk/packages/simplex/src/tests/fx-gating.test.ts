@@ -926,6 +926,29 @@ describe("FXFiller profit gates (fees cover execution; spread independently posi
 			expect(bidPlans(filler, o.id!)).toHaveLength(0)
 		})
 
+		it("prices the margin through an order that is being posted again", async () => {
+			// 9,500 CNGN takes 100 ZARP, which at 96 earns 100 CNGN: about $0.07 against $5. Only the
+			// USDC order says what a CNGN is worth, and a margin nothing prices is taken on trust.
+			const limitOrders = await limitOrderStore([
+				{ base: "ZARP", quote: "CNGN", side: "BID", fillChain: DST, price: "95", size: "9500", acceptedSources: [SRC] },
+				{ base: "ZARP", quote: "CNGN", side: "ASK", fillChain: DST, price: "96", size: "10000", acceptedSources: [SRC] },
+				{ id: "usdc", base: "USDC", quote: "CNGN", side: "BID", fillChain: DST, price: "1450", size: "10000000", acceptedSources: [SRC] },
+			])
+			for (const status of ["open", "resizing"] as const) {
+				await limitOrders.setStatus("usdc", status)
+				const filler = gateFiller(zarpCngnRegistry(), estimate, { limitOrders, minPartialFillUsd: 0 })
+				const o = order(
+					`priced-by-${status}`,
+					{ token: bytes20ToBytes32(ZARP), amount: parseUnits("1000", 18) },
+					{ token: bytes20ToBytes32(CNGN), amount: parseUnits("90000", 18) },
+					parseUnits("4", 6),
+				)
+
+				expect(await filler.calculateProfitability(o)).toBe(0)
+				expect(bidPlans(filler, o.id!), status).toHaveLength(0)
+			}
+		})
+
 		it("is not talked into a thin fill by a far-away ask with little left", async () => {
 			const limitOrders = await limitOrderStore([
 				{ base: "USDC", quote: "CNGN", side: "BID", fillChain: DST, price: "1450", size: "10000000", acceptedSources: [SRC] },

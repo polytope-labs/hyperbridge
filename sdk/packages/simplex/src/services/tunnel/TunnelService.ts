@@ -12,7 +12,7 @@ import type {
 } from "../server/dto"
 import { EmbeddedSshServer } from "./EmbeddedSshServer"
 import { DEVICE_LABEL_MAX, deviceKeyRefusal, fingerprintOf, TunnelKeyStore, type StoredKey } from "./keys"
-import { encodePairingCode, PAIRING_CODE_TTL_MS, PairingCodes } from "./pairing"
+import { encodePairingCode, labelAsRead, PAIRING_CODE_TTL_MS, PairingCodes } from "./pairing"
 
 // ssh2 is CommonJS: named imports resolve under vitest's transform but not in
 // the ESM binary, where Node cannot see them statically.
@@ -445,17 +445,18 @@ export class TunnelService implements TunnelControls {
 	/**
 	 * The name a device that pairs with a code is listed under: the one it gave
 	 * for itself, or that name with the next free number when a paired device
-	 * already has it. Two phones of one model call themselves the same thing,
-	 * and the list is where their owner picks which one to revoke. A key pasted
-	 * in the dashboard is not renamed: its label is what the operator typed.
+	 * already has it, or one that reads the same. Two phones of one model call
+	 * themselves the same thing, and the list is where their owner picks which
+	 * one to revoke. A key pasted in the dashboard is not renamed: its label is
+	 * what the operator typed.
 	 */
 	private unusedLabel(name: string): string {
-		const taken = new Set(this.keys.devices().map((device) => device.label))
-		if (!taken.has(name)) return name
+		const taken = new Set(this.keys.devices().map((device) => labelAsRead(device.label)))
+		if (!taken.has(labelAsRead(name))) return name
 		for (let number = 2; ; number++) {
 			const suffix = ` ${number}`
 			const numbered = `${cutLabel(name, DEVICE_LABEL_MAX - suffix.length)}${suffix}`
-			if (!taken.has(numbered)) return numbered
+			if (!taken.has(labelAsRead(numbered))) return numbered
 		}
 	}
 

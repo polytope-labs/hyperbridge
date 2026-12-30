@@ -416,6 +416,8 @@ describe("the operator's own expiry", () => {
 })
 
 describe("reconciliation", () => {
+	afterEach(() => vi.useRealTimers())
+
 	it("cancels an orderbook entry no limit order here owns", async () => {
 		// Orphaned by a crash, or by a local cancel whose request never landed.
 		const client = countingClient([])
@@ -561,6 +563,74 @@ describe("reconciliation", () => {
 		await creating
 		expect(client.cancelled).toEqual([])
 		expect((await store.list())[0]).toMatchObject({ status: "open", commitment: "0xabc" })
+	})
+
+	it("posts nothing again in a pass that left an entry up for a posting still in flight", async () => {
+		vi.useFakeTimers({ toFake: ["Date"] })
+		const client = countingClient([])
+		const { service, store } = makeService(client)
+		const accepted = (commitment: HexString): SubmitOrderResult => ({
+			kind: "accepted",
+			order: postedOrder({ commitment }),
+			surfaced: true,
+		})
+		let answer = () => {}
+		const answers: Array<() => Promise<SubmitOrderResult>> = [
+			// Taken, and the answer lost on its way back: the row does not say what is up.
+			async () => {
+				client.entries = [postedOrder({ commitment: "0xa1" })]
+				throw new OrderbookRequestError("socket hang up")
+			},
+			// Still on its way when the pass runs.
+			() =>
+				new Promise((resolve) => {
+					answer = () => resolve(accepted("0xb1"))
+				}),
+			async () => accepted("0xa2"),
+		]
+		client.submitOrder = () => answers.shift()!()
+		const { order: lost } = await service.create({ ...REQUEST, ttlSecs: 3600 })
+		expect(await store.get(lost.id)).toMatchObject({ status: "open", commitment: null })
+
+		// The entry may be the second order's, so it stays up. It is the first's, which
+		// would have two if this pass went on to post it again.
+		vi.setSystemTime(later())
+		const creating = service.create(REQUEST)
+		await vi.waitFor(() => expect(answers).toHaveLength(1))
+		expect(await service.reconcile()).toEqual({ cancelled: 0, reposted: 0, underFunded: 0 })
+		expect(client.cancelled).toEqual([])
+		expect(answers).toHaveLength(1)
+
+		// Nothing is on its way by the next pass, so the entry comes down and the order goes up once.
+		answer()
+		await creating
+		client.entries.push(postedOrder({ commitment: "0xb1" }))
+		vi.setSystemTime(later())
+		expect(await service.reconcile()).toEqual({ cancelled: 1, reposted: 1, underFunded: 0 })
+		expect(client.cancelled).toEqual(["0xa1"])
+		expect(await store.get(lost.id)).toMatchObject({ status: "open", commitment: "0xa2" })
+	})
+
+	it("still posts an order again in a pass that found the owner of an entry posted meanwhile", async () => {
+		vi.useFakeTimers({ toFake: ["Date"] })
+		const client = countingClient([
+			{ kind: "accepted", order: postedOrder({ commitment: "0xa1" }), surfaced: true },
+			{ kind: "accepted", order: postedOrder({ commitment: "0xb1" }), surfaced: true },
+			{ kind: "accepted", order: postedOrder({ commitment: "0xa2" }), surfaced: true },
+		])
+		const { service, store } = makeService(client)
+		const { order: dropped } = await service.create(REQUEST)
+		vi.setSystemTime(later())
+		// Posted and answered during the walk, which no longer lists the first order's entry.
+		client.myOrders = async () => {
+			await new Promise((resolve) => setTimeout(resolve, 0))
+			await service.create(REQUEST)
+			return { orders: [postedOrder({ commitment: "0xb1" })], status: "ACTIVE" }
+		}
+
+		expect(await service.reconcile()).toEqual({ cancelled: 0, reposted: 1, underFunded: 0 })
+		expect(client.cancelled).toEqual([])
+		expect((await store.get(dropped.id))?.commitment).toBe("0xa2")
 	})
 
 	it("does not post an order a second time when it was reposted while the orderbook was paged", async () => {

@@ -102,6 +102,12 @@ function selectRoute(coin: "USDC" | "USDT", sourceChainId: number, destChainId: 
 	throw new Error(`No rebalancing route available for ${coin} from chainId ${sourceChainId} to ${destChainId}`)
 }
 
+/**
+ * The smallest leg that is planned, in cents. Each leg pays gas on its source chain, and over CCTP on
+ * the destination too, so one that carries a few cents can cost more than it moves.
+ */
+const MIN_LEG_CENTS = 100
+
 /** `amount` in whole cents, rounded down. */
 function wholeCents(amount: number): number {
 	return new Decimal(amount).times(100).floor().toNumber()
@@ -402,7 +408,7 @@ export class RebalancingService {
 		// Greedy matching: sort deficits and surpluses in descending order
 		const sortedDeficits = [...deficits].sort((a, b) => b.deficit - a.deficit)
 		// Transfers are sent in whole cents, so both sides are matched in them, rounded down: legs
-		// then never add up to more than a wallet can send, and one under a cent is not planned.
+		// then never add up to more than a wallet can send.
 		const workingSurpluses = surpluses
 			.map((s) => ({ chain: s.chain, cents: wholeCents(s.surplus) }))
 			.sort((a, b) => b.cents - a.cents)
@@ -412,11 +418,11 @@ export class RebalancingService {
 			let remainingCents = wholeCents(deficitInfo.deficit)
 
 			for (const surplusInfo of workingSurpluses) {
-				if (remainingCents <= 0) {
+				if (remainingCents < MIN_LEG_CENTS) {
 					break
 				}
 
-				if (surplusInfo.cents <= 0) {
+				if (surplusInfo.cents < MIN_LEG_CENTS) {
 					continue
 				}
 
@@ -437,8 +443,9 @@ export class RebalancingService {
 				surplusInfo.cents -= cents
 			}
 
-			// The surpluses cover the deficits, and rounding takes less than a cent off each of them.
-			if (remainingCents > workingSurpluses.length) {
+			// The surpluses cover the deficits, so what is still short is what rounding and legs too
+			// small to plan leave behind: less than one such leg for each surplus.
+			if (remainingCents > workingSurpluses.length * MIN_LEG_CENTS) {
 				throw new Error(
 					`Could not fully satisfy deficit for ${asset} on ${deficitInfo.chain}. ` +
 						`Remaining deficit: ${remainingCents / 100}`,

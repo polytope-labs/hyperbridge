@@ -37,6 +37,8 @@ async function fixture(): Promise<{
 	socketPath: string
 	setPaused: (paused: boolean) => void
 	setHealthStatus: (status: "ok" | "stopping") => void
+	/** How long the solver takes to answer a health probe. */
+	setHealthDelay: (milliseconds: number) => void
 	/** Fills the solver still has in flight. */
 	setActiveFills: (count: number) => void
 	/** Bids that hold a deposit, as `/api/activity/bids` reports them. */
@@ -48,11 +50,13 @@ async function fixture(): Promise<{
 	const prove = socketProver(directory)
 	let paused = false
 	let healthStatus: "ok" | "stopping" = "ok"
+	let healthDelay = 0
 	let activeFills = 0
 	let deposits = 0
 	const actions: string[] = []
-	const server = createServer((request, response) => {
+	const server = createServer(async (request, response) => {
 		if (routeOf(request.url) === "/health") {
+			if (healthDelay > 0) await new Promise((resolve) => setTimeout(resolve, healthDelay))
 			response.writeHead(200, { "content-type": "application/json" })
 			response.end(
 				JSON.stringify({ status: healthStatus, mode: "operator", pid: process.pid, ...prove(request.url) }),
@@ -105,6 +109,7 @@ async function fixture(): Promise<{
 		socketPath,
 		setPaused: (value) => (paused = value),
 		setHealthStatus: (value) => (healthStatus = value),
+		setHealthDelay: (value) => (healthDelay = value),
 		setActiveFills: (value) => (activeFills = value),
 		setDeposits: (value) => (deposits = value),
 		actions,
@@ -206,6 +211,14 @@ describe("solver supervision", () => {
 		expect(onChange).toHaveBeenLastCalledWith(unproven, expect.objectContaining({ state: "running" }))
 	})
 
+	it("still proves a solver that takes over a second to answer the probe", async () => {
+		const server = await fixture()
+		server.setHealthDelay(1_200)
+		const supervisor = new SolverSupervisor({ endpoint: server.endpoint, onChange() {} })
+		await expect(supervisor.pollNow()).resolves.toMatchObject({ state: "running" })
+		expect(supervisor.endpointUnproven).toBe(false)
+	})
+
 	it("lets nothing through to an endpoint that stalls the probe instead of answering it", async () => {
 		const directory = mkdtempSync(join(tmpdir(), "simplex-impostor-"))
 		const socketPath = socketPathFor(directory)
@@ -224,6 +237,7 @@ describe("solver supervision", () => {
 		const supervisor = new SolverSupervisor({
 			endpoint,
 			onChange() {},
+			probe: () => probeSolverStatus(endpoint, 50),
 			prove: () => probeHealth(endpoint, { timeoutMs: 50 }),
 		})
 		const send = (method: string) =>

@@ -929,12 +929,16 @@ export class LimitOrderService {
 		)
 		const report: ReconcileReport = { cancelled: 0, reposted: 0, underFunded: 0 }
 		const found = new Map<string, PostedOrder>()
+		/** Whether an entry no row holds was left up, because a posting in flight may be it. */
+		let unclaimed = false
 
 		for (const entry of entries) {
 			const owner = owners.get(entry.commitment.toLowerCase())
 			if (!owner) {
 				// The rows were read as the walk began, so an entry posted during it is not theirs yet.
-				if (await this.mayOwn(entry.commitment, now)) continue
+				const claim = await this.claimOn(entry.commitment, now)
+				if (claim === "posting") unclaimed = true
+				if (claim) continue
 				this.logger.warn({ commitment: entry.commitment }, "Orderbook entry no limit order here owns; cancelling it")
 				await this.withdraw(entry.commitment)
 				report.cancelled++
@@ -966,6 +970,11 @@ export class LimitOrderService {
 				}
 				continue
 			}
+			// The entry this pass left up can be this order's just as well, from a posting
+			// whose answer was lost, and posting again would put a second one behind it.
+			// Once no posting is in flight, a pass takes down an entry that is still
+			// nobody's before it posts any order again.
+			if (unclaimed) continue
 			// A row touched moments ago has a posting in flight: a create posts after
 			// its insert, and a repost posts after its cancel, both leaving the row
 			// live with nothing on the book to find. Posting now would put a second
@@ -1236,15 +1245,20 @@ export class LimitOrderService {
 	}
 
 	/**
-	 * Whether a live row holds `commitment` now, or has a posting in flight that may turn out to be
-	 * it: the orderbook lists an entry before its answer has been written to the row.
+	 * What says `commitment` is one of ours: `held` when a live row holds it now, `posting` when a
+	 * live row has a posting in flight that may turn out to be it, since the orderbook lists an
+	 * entry before its answer has been written to the row. Null when nothing does.
 	 */
-	private async mayOwn(commitment: HexString, now: Date): Promise<boolean> {
-		return (await this.live()).some((order) => {
-			if (order.commitment?.toLowerCase() === commitment.toLowerCase()) return true
-			const posting = !isLocal(order) && (!order.commitment || order.status === "resizing")
-			return posting && sinceMs(order.updatedAt, now) < POST_GRACE_MS
-		})
+	private async claimOn(commitment: HexString, now: Date): Promise<"held" | "posting" | null> {
+		const live = await this.live()
+		if (live.some((order) => order.commitment?.toLowerCase() === commitment.toLowerCase())) return "held"
+		const posting = live.some(
+			(order) =>
+				!isLocal(order) &&
+				(!order.commitment || order.status === "resizing") &&
+				sinceMs(order.updatedAt, now) < POST_GRACE_MS,
+		)
+		return posting ? "posting" : null
 	}
 
 	/** Every entry the orderbook holds for this solver, walked to the last page. */

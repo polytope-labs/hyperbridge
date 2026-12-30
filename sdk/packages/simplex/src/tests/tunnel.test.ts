@@ -614,6 +614,15 @@ describe("PairingCodes", () => {
 		expect(pairingLoginOf(`pair:abc:${encodeURIComponent("\u202eiPh\u200bone\u2066\ufeff")}`)?.name).toBe("iPhone")
 		expect(pairingLoginOf(`pair:abc:${encodeURIComponent("My\u2028old\u2029phone")}`)?.name).toBe("My old phone")
 		expect(pairingLoginOf(`pair:abc:${encodeURIComponent("\u200b\u202e")}`)?.name).toBe("unnamed device")
+		// A joiner stays: an emoji made of several is drawn with it, and so are the letters of some
+		// scripts. With nothing to join it draws nothing, so no name is made of one or ends in one.
+		for (const name of ["\u{1f469}\u200d\u{1f4bb} laptop", "\u0dc1\u0dca\u200d\u0dbb\u0dd3 phone"]) {
+			expect(pairingLoginOf(`pair:abc:${encodeURIComponent(name)}`)?.name).toBe(name)
+		}
+		expect(pairingLoginOf(`pair:abc:${encodeURIComponent(" \u200d Pixel 9 \u200d")}`)?.name).toBe("Pixel 9")
+		expect(pairingLoginOf(`pair:abc:${encodeURIComponent("\u200d\u200b\u200d")}`)?.name).toBe("unnamed device")
+		const cut = `${"x".repeat(61)}\u{1f469}`
+		expect(pairingLoginOf(`pair:abc:${encodeURIComponent(`${cut}\u200d\u{1f4bb}`)}`)?.name).toBe(cut)
 		for (const unreadable of ["", "%20", "%0A", "%E2%80", "%zz"]) {
 			expect(pairingLoginOf(`pair:abc:${unreadable}`), unreadable).toEqual({
 				token: "abc",
@@ -1917,6 +1926,10 @@ describe("TunnelService", { timeout: 30_000 }, () => {
 		service.addDevice("iPhone", generateKeyPair().public)
 		await pairAs("iPhone")
 		expect(labels()).toEqual(["iPhone", "iPhone 3", "iPhone 2", "iPhone", "iPhone 4"])
+
+		// A joiner inside a name can draw nothing, so a name that differs by one is taken all the same.
+		await pairAs("iPho\u200dne")
+		expect(labels().at(-1)).toBe("iPho\u200dne 5")
 
 		// The number has to fit in the longest label there is, so the name gives
 		// way to it, between characters and never inside one.

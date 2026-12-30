@@ -290,7 +290,9 @@ describe("UiServer remote-access routes", () => {
 		// been replaced leaves the newer one standing.
 		const withdraw = (query: string) =>
 			fetch(`${base}/api/tunnel/pairing${query}`, { method: "DELETE", headers: CSRF })
-		for (const query of ["", "?expiresAt=soon"]) expect((await withdraw(query)).status).toBe(400)
+		for (const query of ["", "?expiresAt=", "?expiresAt=%20", "?expiresAt=soon"]) {
+			expect((await withdraw(query)).status, query).toBe(400)
+		}
 		expect(tunnel.cancelPairing).not.toHaveBeenCalled()
 		expect(await (await withdraw("?expiresAt=1790000299999")).json()).toEqual({ cancelled: false })
 		expect((await (await fetch(`${base}/api/tunnel`)).json()).pairing).toEqual({ expiresAt: 1790000300000 })

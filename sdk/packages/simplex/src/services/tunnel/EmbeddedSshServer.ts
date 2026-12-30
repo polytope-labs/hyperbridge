@@ -78,17 +78,19 @@ export interface EmbeddedSshServerOptions {
 	/** Milliseconds a connection from a source over `maxFailuresPerSource` may spend unauthenticated. */
 	strictAuthTimeoutMs?: number
 	/**
-	 * Connections that may be open without having logged in, from every source
-	 * together. A stream that arrives past it takes the place of the oldest.
+	 * Streams that may be open at once, logged in or not, from every source
+	 * together. One that arrives past it takes the place of one that has not
+	 * logged in. The relay has to allow more than this: see `MAX_STREAMS`.
 	 */
-	maxUnauthenticated?: number
+	maxStreams?: number
 	/** The same, for one source. */
-	maxUnauthenticatedPerSource?: number
+	maxStreamsPerSource?: number
 	/**
-	 * Sources remembered for `trustedSourceMs` after a login that succeeded.
-	 * Neither `maxUnauthenticated` nor the pace of every source together applies
-	 * to them, so strangers cannot use up what a paired device needs to get back
-	 * in. The limits on one source still do: an address can be shared.
+	 * Sources remembered for `trustedSourceMs` after a login that succeeded. No
+	 * stream from one is closed to make room for a stranger's, and the pace of
+	 * every source together does not apply to them, so strangers cannot use up
+	 * what a paired device needs to get back in. The limits on one source still
+	 * do: an address can be shared.
 	 */
 	maxTrustedSources?: number
 	trustedSourceMs?: number
@@ -117,6 +119,20 @@ export interface EmbeddedSshServerOptions {
  * trying.
  */
 const MAX_TRACKED_SOURCES = 10_000
+
+/**
+ * Streams held open at once, logged in or not: in all, and from one source.
+ *
+ * The relay limits one operator's port too, and its limits come first. Unless
+ * it is told otherwise simplex-tunnel holds 32 connections, 4 of them from one
+ * source, and refuses the newest one past either, so that one never gets here.
+ * With limits as high as the relay's own, strangers who take all its places
+ * would keep every device out and nothing here would notice. These are lower:
+ * a connection is closed here while the relay still has a place for the next.
+ * It counts a session like any other connection, so they do as well.
+ */
+const MAX_STREAMS = 24
+const MAX_STREAMS_PER_SOURCE = 3
 
 /** How often the per-source tables are swept for entries that aged out. */
 const SWEEP_INTERVAL_MS = 60_000
@@ -403,8 +419,8 @@ export class EmbeddedSshServer {
 	private readonly maxAuthFailures: number
 	private readonly maxFailuresPerSource: number
 	private readonly sourceWindowMs: number
-	private readonly maxUnauthenticated: number
-	private readonly maxUnauthenticatedPerSource: number
+	private readonly maxStreams: number
+	private readonly maxStreamsPerSource: number
 	private readonly maxTrustedSources: number
 	private readonly trustedSourceMs: number
 	private readonly streamBurst: number
@@ -420,12 +436,13 @@ export class EmbeddedSshServer {
 	private readonly trustedSources = new Map<string, number>()
 	/** Live authenticated connections per device fingerprint, so revoking one can hang up on it. */
 	private readonly connectionsByDevice = new Map<string, Set<Connection>>()
-	/** Streams that have not logged in: what the caps count, and whose deadlines can be disarmed together. */
+	/** Streams that have not logged in: what may be closed to make room, and whose deadlines can be disarmed together. */
 	private readonly pending = new Set<StreamGuard>()
-	/** How many of those each source holds. Never larger than `pending`, so it needs no ceiling of its own. */
-	private readonly pendingBySource = new Map<string, number>()
-	/** Every stream ssh2 is running a connection over, logged in or not, so they can all be closed at once. */
-	private readonly streams = new Set<TunnelStream>()
+	/**
+	 * Every stream ssh2 is running a connection over, logged in or not, and the
+	 * source it came from: what the limits count, and what can all be closed at once.
+	 */
+	private readonly streams = new Map<TunnelStream, string>()
 	/** The stream ssh2 was given → its guard, and ssh2 connection → the same guard. */
 	private readonly guardByStream = new WeakMap<Duplex, StreamGuard>()
 	private readonly guardByConnection = new WeakMap<Connection, StreamGuard>()
@@ -455,10 +472,8 @@ export class EmbeddedSshServer {
 		this.maxAuthFailures = opts.maxAuthFailures ?? 3
 		this.maxFailuresPerSource = opts.maxFailuresPerSource ?? 10
 		this.sourceWindowMs = opts.sourceWindowMs ?? 10 * 60 * 1000
-		// A login takes a moment, so these are reached only by peers that connect
-		// and then say nothing, or never finish.
-		this.maxUnauthenticated = opts.maxUnauthenticated ?? 64
-		this.maxUnauthenticatedPerSource = opts.maxUnauthenticatedPerSource ?? 8
+		this.maxStreams = opts.maxStreams ?? MAX_STREAMS
+		this.maxStreamsPerSource = opts.maxStreamsPerSource ?? MAX_STREAMS_PER_SOURCE
 		this.maxTrustedSources = opts.maxTrustedSources ?? 32
 		this.trustedSourceMs = opts.trustedSourceMs ?? 24 * 60 * 60 * 1000
 		// Each stream taken costs a key exchange on the event loop that fills
@@ -519,37 +534,57 @@ export class EmbeddedSshServer {
 	}
 
 	/**
-	 * Closes the oldest connection that has not logged in when the next one from
-	 * `source` would be one too many. Turning the newcomer away would let a few
-	 * peers that open connections and say nothing keep every device out, while a
-	 * login takes a moment and is usually done before it is the oldest.
+	 * Closes connections that have not logged in when the next one from `source`
+	 * would be one too many, for that source or in all. Turning the newcomer away
+	 * would let a few peers that open connections and say nothing keep every
+	 * device out. A session is never closed for another connection, so with
+	 * nothing else to close the newcomer is taken all the same.
 	 */
 	private makeRoom(source: string): void {
-		if ((this.pendingBySource.get(source) ?? 0) >= this.maxUnauthenticatedPerSource) {
-			this.displace((guard) => guard.source === source)
-		} else if (this.pending.size >= this.maxUnauthenticated && !this.isTrusted(source)) {
-			this.displace((guard) => !this.isTrusted(guard.source))
+		const fromSource = [...this.streams.values()].filter((from) => from === source).length
+		if (fromSource >= this.maxStreamsPerSource) this.displace((guard) => guard.source === source)
+		const trusted = this.isTrusted(source)
+		while (this.streams.size >= this.maxStreams) {
+			// Strangers go first, and nobody from where a device has logged in goes for one.
+			const closed =
+				this.displace((guard) => !this.isTrusted(guard.source)) || (trusted && this.displace(() => true))
+			if (!closed) return
 		}
 	}
 
-	private displace(eligible: (guard: StreamGuard) => boolean): void {
-		// A Set keeps the order things were added in, so the first is the oldest.
+	/**
+	 * Closes one of the connections `eligible` allows that have not logged in,
+	 * and says whether there was one. It is the oldest from the source that has
+	 * the most of them: a device logs in over one, so peers that hold several
+	 * lose theirs first, and a login over a slow network has time to finish.
+	 */
+	private displace(eligible: (guard: StreamGuard) => boolean): boolean {
+		// Both keep the order things were added in: each source's oldest comes
+		// first, and of two sources with as many, the one whose oldest is older.
+		const waiting = new Map<string, StreamGuard[]>()
 		for (const guard of this.pending) {
 			if (!eligible(guard)) continue
-			// Before the stream says it has closed, so that its place is free now.
-			this.disarm(guard)
-			guard.stream.destroy()
-			this.displaced++
-			const now = this.now()
-			if (now - this.lastDisplacedReport < REFUSAL_REPORT_INTERVAL_MS) return
+			waiting.set(guard.source, [...(waiting.get(guard.source) ?? []), guard])
+		}
+		let most: StreamGuard[] = []
+		for (const held of waiting.values()) if (held.length > most.length) most = held
+		const guard = most.at(0)
+		if (guard === undefined) return false
+		// Before the stream says it has closed, so that its place is free now.
+		this.disarm(guard)
+		this.streams.delete(guard.stream)
+		guard.stream.destroy()
+		this.displaced++
+		const now = this.now()
+		if (now - this.lastDisplacedReport >= REFUSAL_REPORT_INTERVAL_MS) {
 			this.lastDisplacedReport = now
 			this.logger.warn(
 				{ source: guard.source, dropped: this.displaced },
-				"Too many tunnel connections have not logged in; dropping the oldest for newer ones",
+				"Too many tunnel connections are open; dropping ones that have not logged in for newer ones",
 			)
 			this.displaced = 0
-			return
 		}
+		return true
 	}
 
 	/** Whether a device has logged in from `source` recently. */
@@ -683,7 +718,7 @@ export class EmbeddedSshServer {
 		// Destroying a stream can raise 'error' on it; without a listener that is
 		// an uncaught exception in the filler process.
 		stream.on("error", (err) => this.logger.debug({ origin, err: err.message }, "Tunnel stream error"))
-		this.streams.add(stream)
+		this.streams.set(stream, source)
 		stream.once("close", () => this.streams.delete(stream))
 		if (this.correlationBroken) return
 		const guard: StreamGuard = { stream, source, strict, authenticated: false }
@@ -702,7 +737,6 @@ export class EmbeddedSshServer {
 		}, this.identTimeoutMs)
 		guard.identTimer.unref?.()
 		this.pending.add(guard)
-		this.pendingBySource.set(source, (this.pendingBySource.get(source) ?? 0) + 1)
 		this.guardByStream.set(stream, guard)
 		stream.once("close", () => this.disarm(guard))
 	}
@@ -711,10 +745,7 @@ export class EmbeddedSshServer {
 	private disarm(guard: StreamGuard): void {
 		if (guard.timer) clearTimeout(guard.timer)
 		if (guard.identTimer) clearTimeout(guard.identTimer)
-		if (!this.pending.delete(guard)) return
-		const left = (this.pendingBySource.get(guard.source) ?? 1) - 1
-		if (left > 0) this.pendingBySource.set(guard.source, left)
-		else this.pendingBySource.delete(guard.source)
+		this.pending.delete(guard)
 	}
 
 	/**
@@ -789,7 +820,7 @@ export class EmbeddedSshServer {
 	 * that goes on holding it open would otherwise keep their sessions with it.
 	 */
 	disconnectAll(): number {
-		const open = [...this.streams]
+		const open = [...this.streams.keys()]
 		for (const stream of open) stream.destroy()
 		return open.length
 	}

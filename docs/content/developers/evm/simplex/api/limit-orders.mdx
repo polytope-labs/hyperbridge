@@ -129,7 +129,7 @@ A successful response holds the stored order and what the orderbook did with it:
 }
 ```
 
-It answers `201`, or `202` when the order was stored and Simplex then failed to post it, for example because the signer did not answer. The `202` body has the same shape, with a `failed` result that says why. The order exists, so do not create it again: reconciliation posts it.
+It answers `200`, or `202` when the order was stored and Simplex then failed to post it, for example because the signer did not answer. The `202` body has the same shape, with a `failed` result that says why. The order exists, so do not create it again: reconciliation posts it.
 
 [The limit order object](#the-limit-order-object) describes every field of `order`. `result.kind` says what the orderbook did:
 

@@ -8,7 +8,7 @@ import ssh2, {
 } from "ssh2"
 import { addLogSink, configureLogger } from "@/services/Logger"
 import { deviceOf, isTunnelled } from "@/services/server/http-util"
-import { EmbeddedSshServer, type EmbeddedSshServerOptions } from "@/services/tunnel/EmbeddedSshServer"
+import { EmbeddedSshServer, type EmbeddedSshServerOptions, type Origin } from "@/services/tunnel/EmbeddedSshServer"
 import { fingerprintOfKeyText, generateKeyPair } from "@/services/tunnel/keys"
 
 const { Client: SshClient, utils } = ssh2
@@ -49,6 +49,9 @@ function pipePair(): { clientSide: Duplex; serverSide: Duplex } {
 	for (const stream of [a2b, b2a, clientSide, serverSide]) stream.on("error", () => {})
 	return { clientSide, serverSide }
 }
+
+/** What a test hands its streams to: the server itself, or the relay in front of one. */
+type Door = Pick<EmbeddedSshServer, "inject">
 
 describe("EmbeddedSshServer limits", { timeout: 30_000 }, () => {
 	const hostKey = generateKeyPair().private
@@ -100,7 +103,7 @@ describe("EmbeddedSshServer limits", { timeout: 30_000 }, () => {
 	 * Hands the server one stream from `ip` and says what became of it: read,
 	 * which shows as the server's greeting, or destroyed without a byte written.
 	 */
-	function offer(server: EmbeddedSshServer, ip: string) {
+	function offer(server: Door, ip: string) {
 		const { clientSide, serverSide } = pipePair()
 		streams.push(clientSide, serverSide)
 		let received = ""
@@ -120,7 +123,7 @@ describe("EmbeddedSshServer limits", { timeout: 30_000 }, () => {
 
 	/** Logs an ssh2 client in over a stream of its own; resolves true once it is ready, false if it never is. */
 	function dial(
-		server: EmbeddedSshServer,
+		server: Door,
 		login: { ip?: string; privateKey: string; username?: string; config?: Record<string, unknown> },
 	) {
 		const { clientSide, serverSide } = pipePair()
@@ -142,6 +145,43 @@ describe("EmbeddedSshServer limits", { timeout: 30_000 }, () => {
 			...login.config,
 		} as never)
 		return { client, clientSide, serverSide, ready }
+	}
+
+	/**
+	 * Stands in front of `server` as simplex-tunnel does, with the limits it has
+	 * unless told otherwise: 32 connections open on one operator's port and 4 from
+	 * one source, logged in or not. It refuses the one past either by itself, so
+	 * the server never hears of it, and learns that the server has closed one only
+	 * a moment later.
+	 */
+	function relayTo(server: EmbeddedSshServer) {
+		const open = new Map<Duplex, string>()
+		const count = (ip?: string) => [...open.values()].filter((from) => ip === undefined || from === ip).length
+		const refused: string[] = []
+		return {
+			/** Connections it is holding, from one source or from every one. */
+			count,
+			/** The source of each connection it has refused. */
+			refused,
+			inject(stream: Duplex, origin: Origin): void {
+				if (count(origin.ip) >= 4 || count() >= 32) {
+					refused.push(origin.ip)
+					stream.destroy()
+					return
+				}
+				open.set(stream, origin.ip)
+				stream.once("close", () => setTimeout(() => open.delete(stream), 10))
+				server.inject(stream, origin)
+			},
+		}
+	}
+
+	/** Has each source open as many connections as it can and say nothing on them, again for every one that is closed. */
+	async function crowd(relay: ReturnType<typeof relayTo>, sources: string[]): Promise<void> {
+		for (let round = 0; round < 3; round++) {
+			for (let i = 0; i < 4; i++) for (const ip of sources) offer(relay, ip)
+			await settle()
+		}
 	}
 
 	/**
@@ -269,17 +309,17 @@ describe("EmbeddedSshServer limits", { timeout: 30_000 }, () => {
 			"203.0.113.8",
 			"unknown",
 		])
-		// The connections that have not logged in, likewise: one is left from each source.
-		const capped = serve({ maxUnauthenticatedPerSource: 1 })
+		// The connections that are open, likewise: one is left from each source.
+		const capped = serve({ maxStreamsPerSource: 1 })
 		expect(read(capped)).toEqual(addresses.map(() => true))
-		const { pendingBySource } = capped as unknown as { pendingBySource: Map<string, number> }
-		expect(Object.fromEntries(pendingBySource)).toEqual({
-			"2001:db8:0:1::/64": 1,
-			"2001:db8:0:2::/64": 1,
-			"203.0.113.7": 1,
-			"203.0.113.8": 1,
-			unknown: 1,
-		})
+		const { streams: held } = capped as unknown as { streams: Map<unknown, string> }
+		expect([...held.values()]).toEqual([
+			"2001:db8:0:1::/64",
+			"2001:db8:0:2::/64",
+			"203.0.113.7",
+			"203.0.113.8",
+			"unknown",
+		])
 
 		// Failed logins: one from an address puts its whole network over the
 		// limit, and leaves the network beside it alone.
@@ -293,42 +333,53 @@ describe("EmbeddedSshServer limits", { timeout: 30_000 }, () => {
 		expect(unhurried.serverSide.destroyed).toBe(false)
 	})
 
-	it("caps the connections that have not logged in, in total and for one source, giving up the oldest", async () => {
+	it("caps the connections that are open, in total and for one source, giving up the oldest that has not logged in", async () => {
 		const device = generateKeyPair()
 		const fingerprint = fingerprintOfKeyText(device.public)
 		const server = serve({
 			isAuthorized: (fp) => fp === fingerprint,
-			maxUnauthenticated: 3,
-			maxUnauthenticatedPerSource: 2,
+			maxStreams: 3,
+			maxStreamsPerSource: 2,
 		})
 
 		const a1 = offer(server, "203.0.113.1")
 		const a2 = offer(server, "203.0.113.1")
 		expect(a1.unread()).toBe(false)
 		expect(a2.unread()).toBe(false)
-		const waiting = () => (server as unknown as { pending: Set<unknown> }).pending.size
-		// Two from one source are waiting to log in, which is that source's share, so
-		// its next takes the place of its own oldest.
+		const open = () => (server as unknown as { streams: Map<unknown, string> }).streams.size
+		// Two from one source are open, which is that source's share, so its next
+		// takes the place of its own oldest.
 		const a3 = offer(server, "203.0.113.1")
 		expect([a1.unread(), a2.unread(), a3.unread()]).toEqual([true, false, false])
 		const b1 = offer(server, "203.0.113.2")
 		expect([a2.unread(), b1.unread()]).toEqual([false, false])
-		// Three are waiting in all, so the oldest of them goes for a source with none.
+		// Three are open in all, so the oldest of them goes for a source with none.
 		const c1 = offer(server, "203.0.113.3")
 		expect([a2.unread(), a3.unread(), b1.unread(), c1.unread()]).toEqual([true, false, false, false])
-		expect(waiting()).toBe(3)
+		expect(open()).toBe(3)
 
 		// A connection that closes gives its place back.
 		b1.clientSide.destroy()
 		a3.clientSide.destroy()
-		await waitFor(() => waiting() === 1)
+		await waitFor(() => open() === 1)
 
-		// So does one that logs in: the cap is on strangers, not on sessions.
-		const sessions = [dial(server, { privateKey: device.private }), dial(server, { privateKey: device.private })]
+		// One that logs in keeps it, so the next to arrive takes a stranger's.
+		const login = (ip: string) => dial(server, { ip, privateKey: device.private })
+		const sessions = [login("198.51.100.1"), login("198.51.100.1")]
 		for (const session of sessions) expect(await session.ready).toBe(true)
-		expect(waiting()).toBe(1)
-		expect(offer(server, "203.0.113.4").unread()).toBe(false)
 		expect(c1.unread()).toBe(false)
+		sessions.push(login("198.51.100.2"))
+		expect(await sessions[2].ready).toBe(true)
+		expect(c1.unread()).toBe(true)
+
+		// With a session in every place there is nothing to close. The next is
+		// taken all the same, and gives way to the one after it.
+		const d1 = offer(server, "203.0.113.4")
+		expect(d1.unread()).toBe(false)
+		const e1 = offer(server, "203.0.113.5")
+		expect([d1.unread(), e1.unread()]).toEqual([true, false])
+		expect(open()).toBe(4)
+		expect(sessions.map((session) => session.serverSide.destroyed)).toEqual([false, false, false])
 	})
 
 	it("lets a paired device in while strangers hold every place", async () => {
@@ -336,10 +387,107 @@ describe("EmbeddedSshServer limits", { timeout: 30_000 }, () => {
 		const fingerprint = fingerprintOfKeyText(device.public)
 		const server = serve({ isAuthorized: (fp) => fp === fingerprint })
 		const log = captureLog()
-		for (let i = 0; i < 64; i++) expect(offer(server, `203.0.113.${i % 8}`).unread()).toBe(false)
+		for (let i = 0; i < 24; i++) expect(offer(server, `203.0.113.${i % 8}`).unread()).toBe(false)
 		expect(await dial(server, { ip: "198.51.100.1", privateKey: device.private }).ready).toBe(true)
-		const dropping = "Too many tunnel connections have not logged in; dropping the oldest for newer ones"
+		const dropping = "Too many tunnel connections are open; dropping ones that have not logged in for newer ones"
 		expect(log.at("warn", dropping)).toMatchObject([{ source: "203.0.113.0", dropped: 1 }])
+	})
+
+	it("closes nothing from where a device has logged in to make room for a stranger", async () => {
+		const device = generateKeyPair()
+		const fingerprint = fingerprintOfKeyText(device.public)
+		const server = serve({ isAuthorized: (fp) => fp === fingerprint, maxStreams: 4 })
+		const home = "198.51.100.1"
+		const session = dial(server, { ip: home, privateKey: device.private })
+		expect(await session.ready).toBe(true)
+
+		// The device's address has more waiting to log in than any other, and they
+		// are the oldest, but only a stranger goes for a stranger.
+		const waiting = [offer(server, home), offer(server, home)]
+		const first = offer(server, "203.0.113.1")
+		const second = offer(server, "203.0.113.2")
+		expect([first.unread(), second.unread()]).toEqual([true, false])
+		expect(waiting.map((stream) => stream.unread())).toEqual([false, false])
+
+		// Another address a device has logged in from takes a stranger's place
+		// while there is one, and after that the oldest that has not logged in.
+		;(server as unknown as { trust(source: string): void }).trust("198.51.100.2")
+		const third = offer(server, "198.51.100.2")
+		expect([second.unread(), third.unread()]).toEqual([true, false])
+		expect(waiting.map((stream) => stream.unread())).toEqual([false, false])
+		expect(offer(server, "198.51.100.2").unread()).toBe(false)
+		expect(waiting.map((stream) => stream.unread())).toEqual([true, false])
+		expect(session.serverSide.destroyed).toBe(false)
+	})
+
+	it("leaves the relay a place for a paired device, however many connections strangers hold open", async () => {
+		const device = generateKeyPair()
+		const fingerprint = fingerprintOfKeyText(device.public)
+		const relay = relayTo(serve({ isAuthorized: (fp) => fp === fingerprint }))
+		const login = (ip: string) => dial(relay, { ip, privateKey: device.private })
+		// Seen at this address before, and gone again.
+		const known = "198.51.100.1"
+		const earlier = login(known)
+		expect(await earlier.ready).toBe(true)
+		earlier.client.end()
+		await waitFor(() => relay.count() === 0)
+
+		// Eight sources are enough to take all 32 of the relay's places.
+		const strangers = Array.from({ length: 8 }, (_, i) => `203.0.113.${i}`)
+		await crowd(relay, strangers)
+		expect(await login(known).ready).toBe(true)
+		// From an address it never logged in from, it is a stranger itself until it has.
+		await crowd(relay, strangers)
+		expect(await login("198.51.100.2").ready).toBe(true)
+
+		await crowd(relay, strangers)
+		expect(relay.count()).toBe(24)
+		expect(new Set(relay.refused)).toEqual(new Set(strangers))
+	})
+
+	it("leaves the relay a place for a device that shares its address with strangers", async () => {
+		const device = generateKeyPair()
+		const fingerprint = fingerprintOfKeyText(device.public)
+		const relay = relayTo(serve({ isAuthorized: (fp) => fp === fingerprint }))
+		const shared = "198.51.100.1"
+		const sessions: ReturnType<typeof dial>[] = []
+		// The relay counts each session towards the four it allows the address, so
+		// what is left for strangers shrinks as devices log in.
+		for (let loggedIn = 0; loggedIn < 3; loggedIn++) {
+			await crowd(relay, [shared])
+			const session = dial(relay, { ip: shared, privateKey: device.private })
+			expect(await session.ready, `with ${loggedIn} logged in`).toBe(true)
+			sessions.push(session)
+			await settle()
+			expect(relay.count(shared)).toBe(3)
+		}
+		expect(sessions.map((session) => session.serverSide.destroyed)).toEqual([false, false, false])
+	})
+
+	it("counts the devices that are logged in, as the relay does, and closes none of them to make room", async () => {
+		const device = generateKeyPair()
+		const fingerprint = fingerprintOfKeyText(device.public)
+		const relay = relayTo(serve({ isAuthorized: (fp) => fp === fingerprint }))
+		const login = (ip: string) => dial(relay, { ip, privateKey: device.private })
+		const sessions = Array.from({ length: 12 }, (_, i) => login(`198.51.100.${i % 6}`))
+		for (const session of sessions) expect(await session.ready).toBe(true)
+
+		// Twelve places are taken for good, and strangers could fill the other twenty.
+		await crowd(
+			relay,
+			Array.from({ length: 8 }, (_, i) => `203.0.113.${i}`),
+		)
+		expect(relay.count()).toBe(24)
+		expect(await login("192.0.2.1").ready).toBe(true)
+		expect(sessions.some((session) => session.serverSide.destroyed)).toBe(false)
+	})
+
+	it("closes the connections of whoever holds the most, so a slow login does not go for being the oldest", () => {
+		const server = serve()
+		const slow = offer(server, "198.51.100.1")
+		// Several times over what is held at once, from eight sources.
+		for (let i = 0; i < 80; i++) offer(server, `203.0.113.${i % 8}`)
+		expect(slow.unread()).toBe(false)
 	})
 
 	it("holds a source a device has logged in from to its own limits only, until it is forgotten", async () => {
@@ -348,7 +496,7 @@ describe("EmbeddedSshServer limits", { timeout: 30_000 }, () => {
 		const fingerprint = fingerprintOfKeyText(device.public)
 		const server = serve({
 			isAuthorized: (fp) => fp === fingerprint,
-			maxUnauthenticated: 1,
+			maxStreams: 2,
 			streamBurst: 2,
 			streamsPerSecond: 0,
 			streamBurstPerSource: 3,
@@ -366,8 +514,8 @@ describe("EmbeddedSshServer limits", { timeout: 30_000 }, () => {
 
 		const back = offer(server, home)
 		expect(back.unread()).toBe(false)
-		// It took nobody's place, and nobody's turn but its own, of which it has one left.
-		expect(stranger.unread()).toBe(false)
+		// It took the stranger's place, and nobody's turn but its own, of which it has one left.
+		expect(stranger.unread()).toBe(true)
 		clock += 59_999
 		expect(offer(server, home).unread()).toBe(false)
 		expect(offer(server, home).unread()).toBe(true)
@@ -539,7 +687,8 @@ describe("EmbeddedSshServer limits", { timeout: 30_000 }, () => {
 
 	it("says at warn no more than twenty refused logins a minute from every source together, and counts the rest", async () => {
 		let clock = 1_000_000
-		const server = serve({ maxFailuresPerSource: 2, now: () => clock })
+		// Every connection here is left open, and none of them has to make room.
+		const server = serve({ maxFailuresPerSource: 2, maxStreams: 100, now: () => clock })
 		const log = captureLog()
 		const refused = "Tunnel login refused"
 		const tooMany = "Too many failed tunnel logins from one source; each connection from it now gets one attempt"

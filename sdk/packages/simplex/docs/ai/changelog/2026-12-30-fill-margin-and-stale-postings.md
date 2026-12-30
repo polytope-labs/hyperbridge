@@ -14,7 +14,9 @@ would restart that wait. With no EntryPoint configured for the chain, the entry 
 
 The rows are read as the walk over the orderbook begins. An entry no row owned then is checked against
 the store again before it is withdrawn, and left alone while a posting that may be its own is in
-flight. A row whose entry is missing is read again before it is reposted.
+flight. A pass that leaves one alone for that reason posts no missing entry: the one left up can
+belong to an order whose earlier answer was lost, and that order would then have two. A row whose
+entry is missing is read again before it is reposted.
 
 ## Rebalancing counts vault balances
 
@@ -29,7 +31,8 @@ gas-token headroom. Nothing is withdrawn from a vault to fund a transfer: when t
 in vaults, planning fails with `Insufficient wallet surplus`.
 
 Legs are planned in whole cents, rounded down, so together they never exceed what a wallet can send.
-A leg under one cent is not planned.
+A leg under one dollar (`MIN_LEG_CENTS`) is not planned, since its gas can cost more than it moves.
+What that leaves a chain short is not an error.
 
 `rebalance()` and `estimate()` pass `recipientAddress` to the CCTP and USDT0 routes. The CEX route
 ignores it, as `RebalanceOptions` documents.
@@ -49,7 +52,8 @@ unless the margin is above the execution cost the fees leave uncovered:
 
 A bid the check refuses leaves its wallet share to the order's other bids.
 
-A bid measured this way scores its margin net of cost. The check applies when `minOrderSizeUsd` or
+The margin's dollar value comes from the rates of the same `open` and `resizing` orders. A bid measured
+this way scores its margin net of cost. The check applies when `minOrderSizeUsd` or
 `minPartialFillUsd` is 0 too.
 
 **The margin is unknown when nothing with size left quotes the opposite side on that chain, or the payout token

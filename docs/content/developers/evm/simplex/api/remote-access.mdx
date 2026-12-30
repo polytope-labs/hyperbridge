@@ -170,16 +170,22 @@ A fingerprint that matches no device answers `404`.
 
 While no device is paired and no pairing code is out, the SSH server inside Simplex drops every connection unread. The exception is the ten minutes after a device is revoked, when it still answers, so that the revoked device's next login is refused.
 
-A connection that has not logged in is held to these limits:
+Otherwise it holds connections to these limits:
 
 | Limit | Value |
 |---|---|
 | Time to log in | 30 seconds, and three attempts. The SSH identification line has to arrive in the first 5 seconds. |
-| Connections that have not logged in | 64 in all, and 8 from one source. One more closes the oldest. |
+| Open connections | 24 in all, and 3 from one source, counting devices that are logged in. One more closes a connection that has not logged in. |
 | New connections | 120 at once and then 10 a second in all, and 60 at once and then 1 a second from one source. More are dropped unread. |
 | 10 failed logins from one source in 10 minutes | Each new connection from that source gets one attempt and 10 seconds. A login that succeeds clears the count. |
 
-A source is an IPv4 address, or the first 64 bits of an IPv6 address. The last 32 sources a device logged in from are remembered for 24 hours, in memory. The two limits on all sources together do not apply to them, so strangers cannot use up a paired device's way in.
+A source is an IPv4 address, or the first 64 bits of an IPv6 address. The last 32 sources a device logged in from are remembered for 24 hours, in memory. The limit on new connections from all sources together does not apply to them, and none of their connections is closed to make room for a source that is not remembered. So strangers elsewhere cannot make Simplex turn away a device that comes back from one of them.
+
+The relay limits open connections too, and its limits come first: 32 on a solver's port and 4 from one source by default, logged in or not. It refuses a connection past either one itself, and Simplex never sees it. Simplex's limits are lower so that they are the ones reached: while strangers hold connections open, Simplex closes some of them and the relay still has a place for your device. Strangers who reconnect from many addresses as fast as they are closed can still take that place at times, and a login may then need more than one try. Only the relay can limit that.
+
+Simplex never closes a device's session to make room. Four sessions from one source take every place the relay gives that source, so a fifth is refused until one of them ends.
+
+If you run your own relay, keep its `--max-connections-per-port` above 24 and its `--max-connections-per-source` above 3. At or below those, strangers can fill the relay before Simplex closes anything.
 
 The address is the one the relay reports. If you run your own relay behind a proxy, set it up to read the PROXY header. Otherwise every device counts as one source.
 

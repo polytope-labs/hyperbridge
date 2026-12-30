@@ -936,8 +936,12 @@ impl InstanceFilter<RuntimeCall> for ProxyType {
 	fn filter(&self, c: &RuntimeCall) -> bool {
 		match self {
 			ProxyType::Any => true,
-			ProxyType::NonTransfer =>
-				!matches!(c, RuntimeCall::Balances { .. } | RuntimeCall::Assets { .. }),
+			ProxyType::NonTransfer => !matches!(
+				c,
+				RuntimeCall::Balances { .. } |
+					RuntimeCall::Assets { .. } |
+					RuntimeCall::Vesting { .. }
+			),
 			ProxyType::CancelProxy => matches!(
 				c,
 				RuntimeCall::Proxy(pallet_proxy::Call::reject_announcement { .. }) |
@@ -1646,5 +1650,39 @@ mod collator_selection_filter_tests {
 			pallet_collator_selection::Call::update_bond { new_deposit: 1 },
 		);
 		assert!(CollatorSelectionCallFilter::contains(&update_bond));
+	}
+}
+
+#[cfg(test)]
+mod proxy_filter_tests {
+	use super::*;
+	use frame_support::traits::InstanceFilter;
+
+	fn account(byte: u8) -> AccountId {
+		AccountId::new([byte; 32])
+	}
+
+	#[test]
+	fn non_transfer_proxy_cannot_call_vesting() {
+		let call = RuntimeCall::Vesting(pallet_vesting::Call::vested_transfer {
+			target: MultiAddress::Id(account(2)),
+			schedule: pallet_vesting::VestingInfo::new(100, 10, 0),
+		});
+		assert!(!ProxyType::NonTransfer.filter(&call));
+	}
+
+	#[test]
+	fn non_transfer_proxy_still_blocks_balance_transfers() {
+		let call = RuntimeCall::Balances(pallet_balances::Call::transfer_keep_alive {
+			dest: MultiAddress::Id(account(2)),
+			value: 1,
+		});
+		assert!(!ProxyType::NonTransfer.filter(&call));
+	}
+
+	#[test]
+	fn non_transfer_proxy_allows_non_financial_calls() {
+		let call = RuntimeCall::System(frame_system::Call::remark { remark: vec![] });
+		assert!(ProxyType::NonTransfer.filter(&call));
 	}
 }

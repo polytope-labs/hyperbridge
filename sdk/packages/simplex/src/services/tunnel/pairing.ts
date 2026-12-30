@@ -27,15 +27,15 @@ export function pairingLoginOf(username: string): { token: string; name: string 
 }
 
 /**
- * The name a device gave for itself, as it is listed: whatever it sent is
- * shown in the dashboard and written to the log, so control characters and line
- * breaks become spaces, and characters that draw nothing or reorder the text go:
- * with them one device could be listed under what reads as another's name. The
- * zero width joiner stays, because an emoji made of several and the letters of
- * some scripts are drawn with it: `labelAsRead` is how a name that differs from
- * another's only by joiners is still found to be taken. The name is cut to the
- * length a label typed in the dashboard may be. A name that cannot be read is no
- * name, never a refusal: the code decides who pairs.
+ * The name a device gave for itself, as it is listed. Whatever it sent is shown
+ * in the dashboard and written to the log, so characters that draw nothing or
+ * reorder the text go, and a run of whitespace or control characters becomes one
+ * space, as a browser draws it: otherwise one device could be listed under what
+ * reads as another's name. The zero width joiner stays, because an emoji made of
+ * several and the letters of some scripts are drawn with it: `labelAsRead` is how
+ * a name that differs from another's only by joiners is still found to be taken.
+ * The name is cut to the length a label typed in the dashboard may be. A name
+ * that cannot be read is no name, never a refusal: the code decides who pairs.
  */
 function deviceNameFrom(encoded: string): string {
 	let decoded: string
@@ -45,7 +45,7 @@ function deviceNameFrom(encoded: string): string {
 		return UNNAMED_DEVICE
 	}
 	let name = ""
-	const visible = decoded.replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, " ").replace(/(?!\u200d)\p{Cf}/gu, "")
+	const visible = decoded.replace(/(?!\u200d)\p{Cf}/gu, "").replace(/[\s\p{Cc}]+/gu, " ")
 	for (const char of visible) {
 		// Neither end is a space, or a joiner with nothing to join.
 		if (name === "" && /[\s\u200d]/u.test(char)) continue
@@ -55,9 +55,17 @@ function deviceNameFrom(encoded: string): string {
 	return name.replace(/[\s\u200d]+$/u, "") || UNNAMED_DEVICE
 }
 
-/** A device's label without the characters in it that draw nothing: two labels that read the same come out equal. */
+/**
+ * A device's label without what does not show in it: the characters that draw
+ * nothing, and all but one space of a run. Two labels that read the same come
+ * out equal.
+ */
 export function labelAsRead(label: string): string {
-	return label.replace(/\p{Default_Ignorable_Code_Point}/gu, "")
+	// Spaces second: taking out what stood between two of them leaves a run.
+	return label
+		.replace(/\p{Default_Ignorable_Code_Point}/gu, "")
+		.replace(/\s+/gu, " ")
+		.trim()
 }
 
 /** Where a device reaches this solver and how it recognises it. */

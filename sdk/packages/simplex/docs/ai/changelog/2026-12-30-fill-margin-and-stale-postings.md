@@ -47,14 +47,15 @@ unless the margin is above the execution cost the fees leave uncovered:
 - A same-asset fill keeps what it takes in less what it pays.
 - Any other fill is valued by selling its input into the `open` and `resizing` orders on the opposite side of the
   same book that fill on the same chain, nearest price first, each for no more than its `remaining`.
-  Prices can differ by chain. Input beyond their total depth counts as earning nothing, or as a loss
-  when the nearest price is one, so an opposite order with little left does not vouch for a larger fill.
+  Prices can differ by chain. Input beyond their total depth is valued at the nearest price, so an
+  opposite order with little left refuses a larger fill only when its own price is too thin.
 
 A bid the check refuses leaves its wallet share to the order's other bids.
 
 The margin's dollar value comes from the rates of the same `open` and `resizing` orders. A bid measured
-this way scores its margin net of cost. The check applies when `minOrderSizeUsd` or
-`minPartialFillUsd` is 0 too.
+this way scores its margin net of cost, unless the opposite orders have less left than it takes in. They
+cannot vouch for it then (`backed` is false), and it scores as one whose margin is unknown. The check
+applies when `minOrderSizeUsd` or `minPartialFillUsd` is 0 too.
 
 **The margin is unknown when nothing with size left quotes the opposite side on that chain, or the payout token
 has no dollar value.** Those bids go out as before, on the operator's rate alone.

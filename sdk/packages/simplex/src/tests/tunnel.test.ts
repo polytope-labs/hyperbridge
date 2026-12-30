@@ -36,7 +36,7 @@ import {
 	generateKeyPair,
 	normalizePublicKey,
 } from "@/services/tunnel/keys"
-import { PAIRING_CODE_TTL_MS, PairingCodes, pairingLoginOf } from "@/services/tunnel/pairing"
+import { labelAsRead, PAIRING_CODE_TTL_MS, PairingCodes, pairingLoginOf } from "@/services/tunnel/pairing"
 
 const { Client: SshClient, Server: SshServer, utils } = ssh2
 
@@ -614,6 +614,19 @@ describe("PairingCodes", () => {
 		expect(pairingLoginOf(`pair:abc:${encodeURIComponent("\u202eiPh\u200bone\u2066\ufeff")}`)?.name).toBe("iPhone")
 		expect(pairingLoginOf(`pair:abc:${encodeURIComponent("My\u2028old\u2029phone")}`)?.name).toBe("My old phone")
 		expect(pairingLoginOf(`pair:abc:${encodeURIComponent("\u200b\u202e")}`)?.name).toBe("unnamed device")
+		// A run of spaces is drawn as one, so it is kept as one, whatever spaces they are and
+		// whatever stood between them, and takes no more than that of the length there is.
+		for (const spaced of [
+			"My  phone",
+			"My \t\r\n phone",
+			"My\u00a0\u2003\u3000phone",
+			"My \u200b\u202e phone",
+			"My\u0000\u0085\u2028phone",
+			`My${" ".repeat(100)}phone`,
+		]) {
+			const { name } = pairingLoginOf(`pair:abc:${encodeURIComponent(spaced)}`)!
+			expect(name, JSON.stringify(spaced)).toBe("My phone")
+		}
 		// A joiner stays: an emoji made of several is drawn with it, and so are the letters of some
 		// scripts. With nothing to join it draws nothing, so no name is made of one or ends in one.
 		for (const name of ["\u{1f469}\u200d\u{1f4bb} laptop", "\u0dc1\u0dca\u200d\u0dbb\u0dd3 phone"]) {
@@ -629,6 +642,23 @@ describe("PairingCodes", () => {
 				name: "unnamed device",
 			})
 		}
+	})
+
+	it("finds two labels that read the same to be the same", () => {
+		for (const label of [
+			"M\u200cy pho\u200dne",
+			"My  phone",
+			"My\u00a0phone",
+			"My \u2003\u3000phone",
+			" My phone\t",
+			// A character that draws nothing hides a space beside it.
+			"My \u200d phone",
+			"My phone \u034f",
+			"\ufe0f My phone",
+		]) {
+			expect(labelAsRead(label), JSON.stringify(label)).toBe("My phone")
+		}
+		for (const other of ["Myphone", "My phone 2"]) expect(labelAsRead(other)).toBe(other)
 	})
 })
 
@@ -1930,6 +1960,13 @@ describe("TunnelService", { timeout: 30_000 }, () => {
 		// A joiner inside a name can draw nothing, so a name that differs by one is taken all the same.
 		await pairAs("iPho\u200dne")
 		expect(labels().at(-1)).toBe("iPho\u200dne 5")
+
+		// Extra spaces do not show either, in the name a device sends or in a label already listed.
+		service.addDevice("My  phone", generateKeyPair().public)
+		await pairAs("My phone")
+		await pairAs("My \u00a0\u2003phone")
+		await pairAs("My phone \u034f")
+		expect(labels().slice(-4)).toEqual(["My  phone", "My phone 2", "My phone 3", "My phone \u034f 4"])
 
 		// The number has to fit in the longest label there is, so the name gives
 		// way to it, between characters and never inside one.

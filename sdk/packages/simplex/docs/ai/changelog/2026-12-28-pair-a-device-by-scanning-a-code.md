@@ -70,12 +70,12 @@ percent-encoded. In `EmbeddedSshServer`:
   outstanding code, the code is withdrawn once its signature is checked (`pairing.withdraw`), and
   nothing is paired or renamed.
 
-`pairingLoginOf` reads the name: control characters and line separators become
-spaces, invisible and text-direction characters (`\p{Cf}`) are removed, at most 64 characters are kept,
+`pairingLoginOf` reads the name: invisible and text-direction characters (`\p{Cf}`) are removed, each run
+of whitespace and control characters becomes one space, at most 64 characters are kept,
 and a login that sends `pair:<token>` alone, or a name that cannot be decoded, is listed as
 `unnamed device`. The zero width joiner (U+200D) is kept inside a name, because emoji made of several
 and the letters of some scripts are drawn with it. When a paired device already has that name, or one
-that reads the same without its invisible characters, the new one is listed with the next
+that reads the same without its invisible characters and extra spaces, the new one is listed with the next
 free number (`My phone 2`), cut to fit 64 characters (`TunnelService.unusedLabel`). A key pasted
 under "SSH client" keeps the label the operator typed. The name never decides whether a device pairs.
 

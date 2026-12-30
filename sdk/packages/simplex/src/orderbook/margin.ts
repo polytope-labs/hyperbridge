@@ -2,17 +2,27 @@ import { normalizeSymbol } from "@/config/asset-registry"
 import type { LimitOrder } from "@/data/types"
 import { offerFor } from "./amounts"
 
+/** What the operator's own book says a fill earns. */
+export interface BookMargin {
+	/**
+	 * What the input the fill takes in would sell back for, less what it pays, at 1e18 of the
+	 * token it pays. Negative when the book itself says the fill loses.
+	 */
+	amount: bigint
+	/** Whether the opposite orders have enough left to take all of that input. */
+	backed: boolean
+}
+
 /**
- * What a fill at `order`'s rate earns going by the operator's own book, at 1e18 of the token
- * the order pays: what the input it takes in would sell back for, less what it pays. Negative
- * when the book itself says the fill loses.
+ * What a fill at `order`'s rate earns going by the operator's own book.
  *
  * A same-asset order takes in what it pays out, so the difference is the margin. Any other
  * order sells its input into the live orders on the opposite side of its book that fill on the
  * same chain, nearest price first, each for no more than it has left. Input they have no room
- * for is counted as earning nothing, so an order with little left cannot vouch for a fill many
- * times its size. Null when nothing with any size left quotes the opposite side on that chain:
- * the margin is then only in the operator's head.
+ * for is priced at the nearest of them, the least any of them gives, and the margin is then not
+ * `backed`: an order with little left can show a fill many times its size to be too thin, going
+ * by its price, but cannot vouch for it. Null when nothing with any size left quotes the
+ * opposite side on that chain: the margin is then only in the operator's head.
  */
 export function bookMargin(params: {
 	order: LimitOrder
@@ -22,11 +32,11 @@ export function bookMargin(params: {
 	input: bigint
 	paid: bigint
 	now?: Date
-}): bigint | null {
+}): BookMargin | null {
 	const { order, open, input, paid, now = new Date() } = params
 	const base = normalizeSymbol(order.base)
 	const quote = normalizeSymbol(order.quote)
-	if (base === quote) return input - paid
+	if (base === quote) return { amount: input - paid, backed: true }
 
 	const opposite = open
 		.filter(
@@ -61,11 +71,7 @@ export function bookMargin(params: {
 		back += valueAt(taken, price)
 		left -= taken
 	}
-	if (left > 0n) {
-		// At what the fill pays for it, or at the nearest price when that is a loss.
-		const atCost = (paid * left) / input
-		const atNearest = valueAt(left, opposite[0].price)
-		back += atCost < atNearest ? atCost : atNearest
-	}
-	return back - paid
+	// What they have no room for, at the nearest price.
+	back += valueAt(left, opposite[0].price)
+	return { amount: back - paid, backed: left === 0n }
 }

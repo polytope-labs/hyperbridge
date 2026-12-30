@@ -803,7 +803,9 @@ export class FXFiller implements FillerStrategy {
 					// the margin in the limit order pays for them, so when the operator's own book
 					// can say what that margin is, it has to. The book cannot when nothing quotes
 					// the opposite side, or nothing gives the payout token a dollar value; the
-					// limit order's rate is then taken as the operator's word that it pays.
+					// limit order's rate is then taken as the operator's word that it pays. The
+					// same goes for a fill larger than the opposite orders have left, unless their
+					// nearest price is itself too thin to pay for it.
 					let marginNetUsd: Decimal | null = null
 					if (partialFill || feesFallShort) {
 						// A `resizing` order is between two postings and still the operator's quote. Without
@@ -828,11 +830,11 @@ export class FXFiller implements FillerStrategy {
 								: usdValueOf(
 										usdFactorsFrom(limitOrderUsdEdges(live)),
 										limitOrderLegs(candidate.order).output,
-										new Decimal(formatUnits(margin, 18)),
+										new Decimal(formatUnits(margin.amount, 18)),
 									)
 						const uncovered = partialFill ? executionCost : executionCost - order.fees
-						marginNetUsd = marginUsd?.minus(formatUnits(uncovered, feeTokenDecimals)) ?? null
-						if (marginNetUsd?.lte(0)) {
+						const netUsd = marginUsd?.minus(formatUnits(uncovered, feeTokenDecimals)) ?? null
+						if (netUsd?.lte(0)) {
 							this.logger.info(
 								{
 									orderId: order.id,
@@ -846,6 +848,8 @@ export class FXFiller implements FillerStrategy {
 							)
 							continue
 						}
+						// A margin the opposite orders are too small to back can refuse a bid, not score it.
+						if (margin?.backed) marginNetUsd = netUsd
 					}
 
 					// Every gate passed → the order is not known to lose. This number is only the

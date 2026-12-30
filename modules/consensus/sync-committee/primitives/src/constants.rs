@@ -276,7 +276,7 @@ pub mod mainnet {
 		const ELECTRA_FORK_EPOCH: Epoch = 364032;
 		const FULU_FORK_EPOCH: Epoch = 411392;
 		const FULU_FORK_VERSION: Version = hex_literal::hex!("06000000");
-		const GLOAS_FORK_EPOCH: Epoch = FAR_FUTURE_EPOCH;
+		const GLOAS_FORK_EPOCH: Epoch = 505600;
 		const GLOAS_FORK_VERSION: Version = hex_literal::hex!("07000000");
 		const ID: [u8; 4] = BEACON_CONSENSUS_ID;
 	}
@@ -394,18 +394,31 @@ pub mod devnet {
 
 #[cfg(test)]
 mod tests {
-	use super::{sepolia::Sepolia, *};
+	use super::{mainnet::Mainnet, sepolia::Sepolia, *};
+
+	fn assert_indices_switch_at_gloas<C: Config>() {
+		let before = C::GLOAS_FORK_EPOCH - 1;
+		assert_eq!(C::finalized_root_index(before), C::FINALIZED_ROOT_INDEX);
+		assert_eq!(C::next_sync_committee_index(before), C::NEXT_SYNC_COMMITTEE_INDEX);
+		assert_eq!(C::execution_payload_index(before), C::EXECUTION_PAYLOAD_INDEX);
+
+		let at = C::GLOAS_FORK_EPOCH;
+		assert_eq!(C::finalized_root_index(at), GLOAS_FINALIZED_ROOT_INDEX);
+		assert_eq!(C::next_sync_committee_index(at), GLOAS_NEXT_SYNC_COMMITTEE_INDEX);
+		assert_eq!(C::execution_payload_index(at), GLOAS_EXECUTION_PAYLOAD_INDEX);
+	}
 
 	#[test]
 	fn indices_switch_at_the_gloas_fork() {
-		let before = Sepolia::GLOAS_FORK_EPOCH - 1;
-		assert_eq!(Sepolia::finalized_root_index(before), Sepolia::FINALIZED_ROOT_INDEX);
-		assert_eq!(Sepolia::next_sync_committee_index(before), Sepolia::NEXT_SYNC_COMMITTEE_INDEX);
-		assert_eq!(Sepolia::execution_payload_index(before), Sepolia::EXECUTION_PAYLOAD_INDEX);
+		assert_indices_switch_at_gloas::<Sepolia>();
+		assert_indices_switch_at_gloas::<Mainnet>();
+	}
 
-		let at = Sepolia::GLOAS_FORK_EPOCH;
-		assert_eq!(Sepolia::finalized_root_index(at), GLOAS_FINALIZED_ROOT_INDEX);
-		assert_eq!(Sepolia::next_sync_committee_index(at), GLOAS_NEXT_SYNC_COMMITTEE_INDEX);
-		assert_eq!(Sepolia::execution_payload_index(at), GLOAS_EXECUTION_PAYLOAD_INDEX);
+	/// Mainnet forks to Gloas at epoch 505600 (2027-01-26 14:40:23 UTC), as eth-clients/mainnet
+	/// and consensus-specs configs/mainnet.yaml schedule it.
+	#[test]
+	fn mainnet_forks_to_gloas_at_its_scheduled_epoch() {
+		assert_eq!(Mainnet::GLOAS_FORK_EPOCH, 505600);
+		assert_eq!(Mainnet::GLOAS_FORK_VERSION, hex_literal::hex!("07000000"));
 	}
 }

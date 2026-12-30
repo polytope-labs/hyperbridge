@@ -291,6 +291,8 @@ users = [
 
 A source chain whose merged set (global `users` + its `bySource` override) is empty rejects every order from that chain.
 
+While an allowlist is set, the dashboard lists it under **Operations**: it shows the addresses and can clear the whole list, which takes effect on the next order. The addresses are edited here in the config file. The desktop app encrypts its config, so there an allowlist can be cleared from the dashboard but not edited.
+
 ## Gas Fee Bump
 
 UserOperation gas prices are bumped above the base `gasPrice` by configurable percentages. Defaults are `8%` for the priority fee and `10%` for the max fee. Override under `[simplex.gasFeeBump]`:

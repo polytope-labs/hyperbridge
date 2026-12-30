@@ -183,6 +183,7 @@ function operatorContext(tunnel?: TunnelControls): OperatorContext & { configPat
 		bids: data.bids,
 		setPaused: vi.fn(),
 		setLogLevel: vi.fn(),
+		clearAllowlist: vi.fn(),
 		applyRebalancing: vi.fn(),
 		tunnel,
 		version: "0.0.0-test",
@@ -498,6 +499,24 @@ describe("UiServer requests from a paired device", () => {
 		const local = logged("Vault treasury saved from the UI for the next start")[1]
 		expect(local).toMatchObject({ vaultCount: 1 })
 		expect(local).not.toHaveProperty("device")
+	})
+
+	it("says an allowlist was cleared whatever the log level is, and names the device", async () => {
+		const context = operatorContext()
+		context.config.allowlist = { users: [`0x${"11".repeat(20)}`], bySource: { "EVM-8453": [`0x${"22".repeat(20)}`] } }
+		const { ui } = await start({ config: context.config })
+		const lines = captureLogs()
+		const logged = () => lines.filter((line) => line.msg === "Order allowlist cleared from the UI")
+		// A level that leaves an ordinary warning out.
+		configureLogger("error")
+
+		const cleared = await tunnelRequest(ui, "/api/allowlist", { method: "DELETE", headers: CSRF })
+		expect(JSON.parse(cleared.body)).toEqual({ cleared: true, persisted: true })
+		expect(logged()).toEqual([expect.objectContaining({ users: 1, sources: 1, device: PHONE })])
+
+		// With none left to clear, nothing is said.
+		expect((await tunnelRequest(ui, "/api/allowlist", { method: "DELETE", headers: CSRF })).status).toBe(200)
+		expect(logged()).toHaveLength(1)
 	})
 
 	it("names the device when it changes the vault set of a running vault", async () => {

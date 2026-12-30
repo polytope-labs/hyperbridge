@@ -186,6 +186,7 @@ function baseOperator(overrides: Partial<OperatorContext> = {}): TestOperator {
 		bids: data.bids,
 		setPaused: (paused: boolean) => data.state.set({ paused }),
 		setLogLevel: (level: LogLevel) => loggers.setLevel(level),
+		clearAllowlist: vi.fn(),
 		applyRebalancing: vi.fn(),
 		version: "0.0.0-test",
 		startedAt: Date.now(),
@@ -582,6 +583,96 @@ describe("UiServer (operator mode)", () => {
 		const written = parse(encryptedConfigStore(operator.configPath!, key).read()) as FillerConfigFile
 		expect(written.simplex.logging).toBe("warn")
 		expect(written.simplex.signer).toEqual(operator.config.simplex.signer)
+	})
+
+	describe("order allowlist", () => {
+		const users = [`0x${"11".repeat(20)}`, `0x${"22".repeat(20)}`]
+		const bySource = { "EVM-8453": [`0x${"33".repeat(20)}`] }
+		const configured = async (base: string) =>
+			((await (await fetch(`${base}/api/config`)).json()) as { allowlist?: unknown }).allowlist
+		const clear = (base: string) => fetch(`${base}/api/allowlist`, { method: "DELETE", headers: CSRF })
+
+		it.each([
+			["no allowlist section", undefined, undefined],
+			["a section with nothing set in it", {}, undefined],
+			["a list for every chain", { users }, { users, bySource: {} }],
+			["a list for one source chain", { bySource }, { users: [], bySource }],
+			["both", { users, bySource }, { users, bySource }],
+			// The filler holds orders to an empty list too, and then fills for nobody.
+			["a list that is set but empty", { users: [] }, { users: [], bySource: {} }],
+		])("reports the allowlist only while one is in force: %s", async (_name, allowlist, reported) => {
+			const { base } = await startServer({ config: { ...fakeConfig(), allowlist } })
+			expect(await configured(base)).toEqual(reported)
+		})
+
+		it("clears the allowlist from the running filler and from the config file", async () => {
+			const clearAllowlist = vi.fn()
+			const { base, operator } = await startServer({
+				clearAllowlist,
+				config: { ...fakeConfig(), allowlist: { users, bySource } },
+			})
+
+			const cleared = await clear(base)
+			expect(cleared.status).toBe(200)
+			expect(await cleared.json()).toEqual({ cleared: true, persisted: true })
+			expect(clearAllowlist).toHaveBeenCalledTimes(1)
+			expect(operator.config.allowlist).toBeUndefined()
+			const written = parse(readFileSync(operator.configPath!, "utf-8")) as FillerConfigFile
+			expect(written.allowlist).toBeUndefined()
+			// The rest of the config is written back as it was.
+			expect(written.simplex.signer).toEqual(operator.config.simplex.signer)
+			expect(await configured(base)).toBeUndefined()
+
+			// Asked again, there is none to clear and the filler is left alone.
+			expect(await (await clear(base)).json()).toEqual({ cleared: false })
+			expect(clearAllowlist).toHaveBeenCalledTimes(1)
+		})
+
+		it("clears an allowlist from a config that is kept encrypted", async () => {
+			const key = Buffer.alloc(32, 9)
+			const { base, operator } = await startServer({
+				config: { ...fakeConfig(), allowlist: { users } },
+				writeConfigFile: (path, content) => encryptedConfigStore(path, key).write(path, content),
+			})
+
+			expect(await (await clear(base)).json()).toEqual({ cleared: true, persisted: true })
+			expect(isEncryptedConfig(readFileSync(operator.configPath!, "utf8"))).toBe(true)
+			const written = parse(encryptedConfigStore(operator.configPath!, key).read()) as FillerConfigFile
+			expect(written.allowlist).toBeUndefined()
+			expect(written.simplex.signer).toEqual(operator.config.simplex.signer)
+		})
+
+		it("says so when the cleared allowlist could not be written to the config", async () => {
+			const clearAllowlist = vi.fn()
+			const { base } = await startServer({
+				clearAllowlist,
+				config: { ...fakeConfig(), allowlist: { users } },
+				writeConfigFile: () => {
+					throw new Error("disk full")
+				},
+			})
+
+			// It is cleared for this run all the same.
+			expect(await (await clear(base)).json()).toEqual({ cleared: true, persisted: false })
+			expect(clearAllowlist).toHaveBeenCalledTimes(1)
+			expect(await configured(base)).toBeUndefined()
+		})
+
+		it("has no route that sets or edits the allowlist", async () => {
+			const clearAllowlist = vi.fn()
+			const { base, operator } = await startServer({
+				clearAllowlist,
+				config: { ...fakeConfig(), allowlist: { users } },
+			})
+
+			for (const method of ["PUT", "POST", "GET"]) {
+				const body = method === "GET" ? undefined : JSON.stringify({ users: [] })
+				const response = await fetch(`${base}/api/allowlist`, { method, headers: CSRF, body })
+				expect(response.status).toBe(405)
+			}
+			expect(clearAllowlist).not.toHaveBeenCalled()
+			expect(operator.config.allowlist).toEqual({ users })
+		})
 	})
 
 	it("exposes vault controls only when a vault is configured", async () => {

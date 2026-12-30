@@ -307,6 +307,12 @@ export interface ConfigDto {
 	knownVaults: Record<string, KnownVault[]>
 	/** Remote-access summary for the Operations list; absent when the filler has no tunnel. */
 	tunnel?: { enabled: boolean; devices: number }
+	/**
+	 * The order allowlist the filler is holding orders to, for the Operations list to
+	 * show and clear. Absent when none is in force, which is every order being accepted.
+	 * `users` apply on every chain; `bySource` adds users per source chain (state machine id).
+	 */
+	allowlist?: { users: string[]; bySource: Record<string, string[]> }
 }
 
 /** Where the remote-access tunnel is in its lifecycle. */

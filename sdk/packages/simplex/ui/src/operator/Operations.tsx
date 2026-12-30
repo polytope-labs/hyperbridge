@@ -2,17 +2,25 @@ import { useCallback, useEffect, useState } from "react"
 import { api } from "../api"
 import { OperationLink } from "../components/OperationLink"
 import { OperatorSheet } from "../components/OperatorSheet"
+import { Allowlist, allowlistSize } from "./Allowlist"
 import { Chains } from "./Chains"
 import { RemoteAccess } from "./RemoteAccess"
 import { useAction, usePolling } from "../lib/hooks"
 import type { BalanceSnapshot, ConfigDto } from "../types"
 
-export type OperationsPanel = "chains" | "remote"
+export type OperationsPanel = "allowlist" | "chains" | "remote"
+
+/** What the Operations list says about an allowlist in force. */
+function allowlistMeta(allowlist: NonNullable<ConfigDto["allowlist"]>): string {
+	const size = allowlistSize(allowlist)
+	if (size === 0) return "Fills no orders"
+	return `${size} address${size === 1 ? "" : "es"}`
+}
 
 /**
  * Live configuration tools. Moving funds (Send, Vault treasury) lives on the
  * Wallet page next to the ledger; this page keeps the chain set and remote
- * access.
+ * access. The order allowlist is listed only while the config sets one.
  */
 export function Operations(props: {
 	chains: number[]
@@ -66,6 +74,14 @@ export function Operations(props: {
 						}
 						onClick={() => setPanel("remote")}
 					/>
+					{config?.allowlist ? (
+						<OperationLink
+							title="Order allowlist"
+							description="Simplex only fills orders placed by the addresses on it."
+							meta={allowlistMeta(config.allowlist)}
+							onClick={() => setPanel("allowlist")}
+						/>
+					) : null}
 				</div>
 			</section>
 
@@ -98,6 +114,15 @@ export function Operations(props: {
 				description="Manage the networks and providers used by this running solver."
 			>
 				<Chains balances={props.balances} onBalancesChanged={props.onBalancesChanged} />
+			</OperatorSheet>
+
+			<OperatorSheet
+				open={panel === "allowlist"}
+				onClose={() => setPanel(undefined)}
+				title="Order allowlist"
+				description="Who Simplex is permitted to fill for."
+			>
+				<Allowlist allowlist={config?.allowlist} onCleared={load} />
 			</OperatorSheet>
 
 			{error && <p className="error">{error}</p>}

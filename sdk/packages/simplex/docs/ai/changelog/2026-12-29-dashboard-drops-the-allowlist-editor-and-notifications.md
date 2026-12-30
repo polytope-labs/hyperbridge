@@ -1,24 +1,36 @@
 # The dashboard drops the order allowlist editor and notifications
 
-Operations now holds two tools: Chains & endpoints, and Remote access.
+Operations now holds two tools: Chains & endpoints, and Remote access. A third, Order allowlist, is
+listed only while the config sets one.
 
 ## Order allowlist
 
-Removed from the dashboard and its server:
+The dashboard no longer edits the allowlist. Removed from it and its server:
 
-- the Operations card and sheet,
+- the address editor,
 - `PUT /api/allowlist`,
 - `allowlistUsers` on `GET /api/config`,
 - the `applyAllowlist` hook on `OperatorContext`.
 
-The allowlist itself is unchanged: the `[allowlist]` config section, the filler's check on each
-order, the `simplex init` step and `Simplex.setAllowlist` all work as before. Under the CLI an
-operator sets it in the config file, and a change takes a restart.
+It can still show an allowlist and take it away:
 
-Simplex Desktop keeps its config encrypted, so there the file cannot be edited and the allowlist can
-no longer be seen or changed. An allowlist saved by an earlier version stays in force: every
-dashboard save writes it back, the orders it skips are logged at `debug` only, and Reset
-configuration is the one thing that removes it.
+- `GET /api/config` carries `allowlist: { users, bySource }` while one is in force, and leaves the
+  field out otherwise. A list that is set but empty is in force: the filler then fills for nobody.
+- Operations lists **Order allowlist** only while that field is present, with the number of
+  addresses, or "Fills no orders" for an empty one. Its sheet lists the addresses, those for every
+  chain and those for one source chain, and has one action, **Clear allowlist**, which asks first.
+- `DELETE /api/allowlist` drops the allowlist from the running filler (`clearAllowlist` on
+  `OperatorContext`) and from the config, and answers `{ cleared, persisted }`. It takes effect on
+  the next order. `Order allowlist cleared from the UI` is logged whatever the log level is, with
+  the device when a paired one asked.
+
+Clearing is kept because Simplex Desktop encrypts its config: there the file cannot be edited, and
+an allowlist saved by an earlier version would otherwise stay in force with Reset configuration as
+the only way to remove it. The orders an allowlist skips are logged at `debug` only.
+
+The allowlist itself is unchanged: the `[allowlist]` config section, the filler's check on each
+order, the `simplex init` step and `Simplex.setAllowlist` all work as before. It is set and edited
+in the config file, and a change made there takes a restart.
 
 ## Notifications
 

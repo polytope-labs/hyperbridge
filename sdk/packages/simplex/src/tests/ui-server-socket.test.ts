@@ -190,6 +190,7 @@ function operatorContext(): OperatorContext & { configPath: string } {
 		bids: data.bids,
 		setPaused: vi.fn(),
 		setLogLevel: vi.fn(),
+		clearAllowlist: vi.fn(),
 		applyRebalancing: vi.fn(),
 		version: "0.0.0-test",
 		startedAt: Date.now(),

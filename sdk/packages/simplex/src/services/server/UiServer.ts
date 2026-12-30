@@ -22,7 +22,7 @@ import {
 } from "@/config/filler-toml"
 import { emitFillerToml, writeConfigFileAtomic } from "@/cli/init/emit-toml"
 import { formatUnits } from "viem"
-import { validateRpcUrls } from "@/services/FillerConfigService"
+import { validateRpcUrls, type AllowlistConfig } from "@/services/FillerConfigService"
 import { withTimeout, PROBE_TIMEOUT_MS } from "@/cli/init/prompt-utils"
 import type { ActivityRecorder } from "@/data/recorder"
 import type {
@@ -197,6 +197,8 @@ export interface OperatorContext {
 		reconfigure(vaults: VaultToml[], sweepIntervalMs?: number): Promise<void>
 	}
 	rebalancing?: { checkTriggers(): Promise<unknown> }
+	/** Drops the order allowlist from the running filler; the next order is checked against none. */
+	clearAllowlist(): void
 	/** Applies rebalancing settings to the running filler; trigger checks read them live. */
 	applyRebalancing(rebalancing: FillerTomlConfig["rebalancing"]): void
 	/** First RPC URL for a running chain (state machine id) — backs the custom-token verify probe. */
@@ -1269,8 +1271,15 @@ export class UiServer {
 				tunnel: op.tunnel
 					? { enabled: op.tunnel.status().enabled, devices: op.tunnel.status().devices.length }
 					: undefined,
+				allowlist: allowlistInForce(op.config.allowlist),
 			}
 			return sendJson(res, 200, configDto)
+		}
+
+		if (path === "/api/allowlist") {
+			if (this.mode !== "operator") return sendJson(res, 409, { error: "Filler is not running" })
+			if (method !== "DELETE") return sendJson(res, 405, { error: "Method not allowed" })
+			return this.handleAllowlistClear(req, res)
 		}
 
 		if (path === "/api/chains/enable-fills") {
@@ -1864,6 +1873,30 @@ export class UiServer {
 		return sendJson(res, 200, { ...tunnel.status(), persisted })
 	}
 
+	/**
+	 * DELETE /api/allowlist. The dashboard does not edit the allowlist, but it can take
+	 * one away: Simplex Desktop encrypts its config, so there an allowlist cannot be
+	 * removed by editing the file.
+	 */
+	private handleAllowlistClear(req: IncomingMessage, res: ServerResponse): void {
+		const op = this.operator!
+		const inForce = allowlistInForce(op.config.allowlist)
+		if (!inForce) return sendJson(res, 200, { cleared: false })
+		// Written whatever the log level is: from here on the solver fills for everyone.
+		this.audit.warn(
+			{
+				users: inForce.users.length,
+				sources: Object.keys(inForce.bySource).length,
+				device: deviceOf(req.socket),
+			},
+			"Order allowlist cleared from the UI",
+		)
+		op.clearAllowlist()
+		op.config.allowlist = undefined
+		const persisted = this.persistConfig()
+		return sendJson(res, 200, { cleared: true, persisted })
+	}
+
 	private async handleLogLevel(req: IncomingMessage, res: ServerResponse): Promise<void> {
 		let body: { level?: string }
 		try {
@@ -2279,6 +2312,16 @@ export class UiServer {
 		)
 		return sendJson(res, 200, { applied, restartNeeded: !applied, persisted })
 	}
+}
+
+/**
+ * The allowlist the filler is holding orders to, or undefined when it holds them to
+ * none. Read the way `FillerConfigService` reads it: a list that is set is in force
+ * even when it is empty, and then it leaves no user to fill for.
+ */
+function allowlistInForce(allowlist: AllowlistConfig | undefined): ConfigDto["allowlist"] {
+	if (!allowlist?.users && !allowlist?.bySource) return undefined
+	return { users: allowlist.users ?? [], bySource: allowlist.bySource ?? {} }
 }
 
 /** Catalog label for a chain id, falling back to the bare id for unlisted chains. */

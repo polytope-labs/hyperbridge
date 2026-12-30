@@ -225,6 +225,7 @@ async function operatorContextFrom(
 		rebalancing: runtime.rebalancingService
 			? { checkTriggers: () => runtime.rebalancingService!.checkRebalanceTriggers() }
 			: undefined,
+		clearAllowlist: () => runtime.configService.setAllowlist(undefined),
 		applyRebalancing: (rebalancing) => runtime.configService.setRebalancing(rebalancing),
 		vaultPreflight: (vaults) => runtime.vaultPreflight(vaults),
 		rpcUrlFor: (chain) => {

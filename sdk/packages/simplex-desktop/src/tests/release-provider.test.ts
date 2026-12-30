@@ -25,30 +25,7 @@ describe("Simplex desktop release provider", () => {
 		expect(selectSimplexRelease(releases, "beta")?.tag_name).toBe("simplex-desktop-v1.6.0-beta.3")
 	})
 
-	it("loads updater metadata and resolves artifacts from the selected prefixed release", async () => {
-		const request = vi.fn(async (options: { path?: string }) => {
-			if (options.path?.startsWith("/repos/")) {
-				return JSON.stringify([
-					{ tag_name: "tesseract-v9.0.0", draft: false, prerelease: false },
-					{ tag_name: "simplex-desktop-v1.10.0", draft: false, prerelease: false },
-				])
-			}
-			return "version: 1.10.0\nfiles:\n  - url: Simplex-1.10.0.dmg\n    sha512: test-hash\n"
-		})
-		const provider = new SimplexReleaseProvider({ provider: "custom" }, { channel: "latest" } as AppUpdater, {
-			platform: "darwin",
-			isUseMultipleRangeRequest: false,
-			executor: { request } as unknown as ProviderRuntimeOptions["executor"],
-		})
-
-		const info = await provider.getLatestVersion()
-		expect(info).toMatchObject({ version: "1.10.0", tag: "simplex-desktop-v1.10.0" })
-		expect(provider.resolveFiles(info)[0].url.href).toBe(
-			"https://github.com/polytope-labs/hyperbridge/releases/download/simplex-desktop-v1.10.0/Simplex-1.10.0.dmg",
-		)
-	})
-
-	describe("with an embedded release key", () => {
+	describe("channel metadata", () => {
 		const tag = "simplex-desktop-v1.10.0"
 		const metadata = "version: 1.10.0\nfiles:\n  - url: Simplex-1.10.0-win-x64.exe\n    sha512: test-hash\n"
 		const { privateKey, publicKey } = generateKeyPairSync("ed25519")
@@ -56,17 +33,21 @@ describe("Simplex desktop release provider", () => {
 		const signature = (fileName: string, contents = metadata) =>
 			`${sign(null, signedUpdateMetadataMessage(tag, fileName, contents), privateKey).toString("base64")}\n`
 
-		function provider(assets: Record<string, string>) {
+		/** `null` leaves the key to the provider, which then uses the one in this build. */
+		function provider(assets: Record<string, string>, key: string | null = metadataPublicKey) {
 			const request = vi.fn(async (options: { path?: string }) => {
 				if (options.path?.startsWith("/repos/")) {
-					return JSON.stringify([{ tag_name: tag, draft: false, prerelease: false }])
+					return JSON.stringify([
+						{ tag_name: "tesseract-v9.0.0", draft: false, prerelease: false },
+						{ tag_name: tag, draft: false, prerelease: false },
+					])
 				}
 				const name = options.path?.split("/").pop() ?? ""
 				if (!(name in assets)) throw new Error(`404: ${name}`)
 				return assets[name]
 			})
 			return new SimplexReleaseProvider(
-				{ provider: "custom", metadataPublicKey },
+				{ provider: "custom", metadataPublicKey: key ?? undefined },
 				{ channel: "latest" } as AppUpdater,
 				{
 					platform: "win32",
@@ -76,12 +57,13 @@ describe("Simplex desktop release provider", () => {
 			)
 		}
 
-		it("accepts channel metadata signed for this release and channel file", async () => {
-			const info = await provider({
-				"latest.yml": metadata,
-				"latest.yml.sig": signature("latest.yml"),
-			}).getLatestVersion()
+		it("loads metadata signed for the selected release and resolves its artifacts there", async () => {
+			const releases = provider({ "latest.yml": metadata, "latest.yml.sig": signature("latest.yml") })
+			const info = await releases.getLatestVersion()
 			expect(info).toMatchObject({ version: "1.10.0", tag })
+			expect(releases.resolveFiles(info)[0].url.href).toBe(
+				"https://github.com/polytope-labs/hyperbridge/releases/download/simplex-desktop-v1.10.0/Simplex-1.10.0-win-x64.exe",
+			)
 		})
 
 		it.each([
@@ -104,19 +86,18 @@ describe("Simplex desktop release provider", () => {
 			)
 		})
 
-		it("refuses a release key that is not an Ed25519 public key", () => {
-			expect(
-				() =>
-					new SimplexReleaseProvider(
-						{ provider: "custom", metadataPublicKey: "not a key" },
-						{ channel: "latest" } as AppUpdater,
-						{
-							platform: "win32",
-							isUseMultipleRangeRequest: false,
-							executor: {} as unknown as ProviderRuntimeOptions["executor"],
-						},
-					),
-			).toThrow(/not a valid Ed25519 public key/)
+		it("requires the key this build was made with when no other is given", async () => {
+			const assets = { "latest.yml": metadata, "latest.yml.sig": signature("latest.yml") }
+			await expect(provider(assets, null).getLatestVersion()).rejects.toThrow(
+				/not signed by the Simplex release key/,
+			)
+		})
+
+		it("fails the update check, not construction, when the release key is unusable", async () => {
+			const assets = { "latest.yml": metadata, "latest.yml.sig": signature("latest.yml") }
+			await expect(provider(assets, "not a key").getLatestVersion()).rejects.toThrow(
+				/not a valid Ed25519 public key/,
+			)
 		})
 	})
 

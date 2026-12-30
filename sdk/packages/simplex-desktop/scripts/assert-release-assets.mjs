@@ -11,12 +11,9 @@ async function sha512(path) {
 	return hash.digest("base64")
 }
 
-/** With `signedMetadata`, every channel file must also come with its `.sig` release-key signature. */
-export async function assertReleaseAssets(directory, version, { signedMetadata = false } = {}) {
+export async function assertReleaseAssets(directory, version) {
 	const channelName = version.includes("-beta.") ? "beta" : "latest"
-	const contract = releaseAssetContract(version, channelName)
-	const { expectedUpdaterArtifacts } = contract
-	const required = signedMetadata ? [...contract.required, ...contract.signatures] : contract.required
+	const { required, expectedUpdaterArtifacts } = releaseAssetContract(version, channelName)
 	for (const name of required) await access(join(directory, name))
 
 	const available = new Set(await readdir(directory))
@@ -86,17 +83,21 @@ export function releaseAssetContract(version, channelName = version.includes("-b
 			[`Simplex-${version}-linux-arm64.AppImage`, `Simplex-${version}-linux-arm64.deb`],
 		],
 	])
+	// Installed apps accept a channel file only with its release-key signature.
 	const signatures = metadata.map((name) => `${name}.sig`)
-	return { artifacts, metadata, signatures, required: [...artifacts, ...metadata], expectedUpdaterArtifacts }
+	return {
+		artifacts,
+		metadata,
+		signatures,
+		required: [...artifacts, ...metadata, ...signatures],
+		expectedUpdaterArtifacts,
+	}
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
 	const directory = resolve(process.argv[2] ?? "release-assets")
 	const version = process.argv[3]
-	const flag = process.argv[4]
-	if (!version || (flag !== undefined && flag !== "--signed-metadata")) {
-		throw new Error("Usage: assert-release-assets.mjs <directory> <version> [--signed-metadata]")
-	}
-	await assertReleaseAssets(directory, version, { signedMetadata: flag === "--signed-metadata" })
+	if (!version) throw new Error("Usage: assert-release-assets.mjs <directory> <version>")
+	await assertReleaseAssets(directory, version)
 	process.stdout.write(`Verified Simplex desktop ${version} release assets\n`)
 }

@@ -3,11 +3,12 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, expect, it } from "vitest"
 import {
+	UPDATE_METADATA_PUBLIC_KEY,
 	updateMetadataPublicKey,
-	updateMetadataPublicKeyFromAppPackage,
 	verifyUpdateMetadata,
 } from "../src/update-metadata-signature"
 import {
+	committedUpdatePublicKey,
 	generateUpdateSigningKey,
 	signUpdateMetadata,
 	verifyUpdateMetadataSignatures,
@@ -19,7 +20,7 @@ const METADATA = "version: 1.2.3\nfiles:\n  - url: Simplex-1.2.3-win-x64.exe\n  
 async function signedRelease() {
 	const directory = await mkdtemp(join(tmpdir(), "simplex-update-signature-"))
 	const keys = generateUpdateSigningKey()
-	const env = { SIMPLEX_UPDATE_SIGNING_KEY: keys.signingKey, SIMPLEX_UPDATE_PUBLIC_KEY: keys.publicKey }
+	const env = { signingKey: keys.signingKey, publicKey: keys.publicKey }
 	await writeFile(join(directory, "latest.yml"), METADATA)
 	await writeFile(join(directory, "latest-mac.yml"), METADATA)
 	await writeFile(join(directory, "Simplex-1.2.3-win-x64.exe"), "installer")
@@ -73,24 +74,21 @@ describe("desktop update metadata signature", () => {
 	it("refuses to sign with a key the installers do not embed, or for a tag that is not a desktop release", async () => {
 		const { directory, env } = await signedRelease()
 		const other = generateUpdateSigningKey()
-		await expect(
-			signUpdateMetadata(directory, TAG, { ...env, SIMPLEX_UPDATE_PUBLIC_KEY: other.publicKey }),
-		).rejects.toThrow(/not the pair/)
-		await expect(signUpdateMetadata(directory, TAG, { ...env, SIMPLEX_UPDATE_SIGNING_KEY: "" })).rejects.toThrow(
+		await expect(signUpdateMetadata(directory, TAG, { ...env, publicKey: other.publicKey })).rejects.toThrow(
+			/not the pair/,
+		)
+		// A test key is never the pair of the key the installers are built with.
+		await expect(signUpdateMetadata(directory, TAG, { signingKey: env.signingKey })).rejects.toThrow(/not the pair/)
+		await expect(signUpdateMetadata(directory, TAG, { ...env, signingKey: "" })).rejects.toThrow(
 			/SIMPLEX_UPDATE_SIGNING_KEY/,
 		)
 		await expect(signUpdateMetadata(directory, "simplex-v1.2.3", env)).rejects.toThrow(/Not a Simplex desktop/)
 	})
 
-	it("reads only a valid Ed25519 release key from the app package", async () => {
-		const appPath = await mkdtemp(join(tmpdir(), "simplex-app-metadata-"))
-		const { publicKey } = generateUpdateSigningKey()
-		await writeFile(join(appPath, "package.json"), JSON.stringify({ simplexUpdatePublicKey: publicKey }))
-		expect(updateMetadataPublicKeyFromAppPackage(appPath)).toBe(publicKey)
-		await writeFile(join(appPath, "package.json"), JSON.stringify({ simplexUpdatePublicKey: "not a key" }))
-		expect(updateMetadataPublicKeyFromAppPackage(appPath)).toBeUndefined()
-		await writeFile(join(appPath, "package.json"), JSON.stringify({}))
-		expect(updateMetadataPublicKeyFromAppPackage(appPath)).toBeUndefined()
+	it("builds the app and signs releases with the same valid Ed25519 key", () => {
+		expect(committedUpdatePublicKey()).toBe(UPDATE_METADATA_PUBLIC_KEY)
+		expect(updateMetadataPublicKey(UPDATE_METADATA_PUBLIC_KEY)?.asymmetricKeyType).toBe("ed25519")
+		expect(updateMetadataPublicKey("not a key")).toBeUndefined()
 		expect(updateMetadataPublicKey(undefined)).toBeUndefined()
 	})
 })

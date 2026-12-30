@@ -6,7 +6,7 @@ import {
 	resolveFiles,
 } from "electron-updater/out/providers/Provider.js"
 import type { KeyObject } from "node:crypto"
-import { updateMetadataPublicKey, verifyUpdateMetadata } from "./update-metadata-signature"
+import { UPDATE_METADATA_PUBLIC_KEY, updateMetadataPublicKey, verifyUpdateMetadata } from "./update-metadata-signature"
 
 const DEFAULT_OWNER = "polytope-labs"
 const DEFAULT_REPOSITORY = "hyperbridge"
@@ -20,7 +20,7 @@ interface SimplexProviderOptions {
 	owner?: string
 	repo?: string
 	tagNamePrefix?: string
-	/** The release key of this build. When set, channel metadata must carry its signature. */
+	/** Replaces the release key that channel metadata must be signed with. Tests set it. */
 	metadataPublicKey?: string
 }
 
@@ -116,9 +116,10 @@ export function selectSimplexRelease(
 /**
  * GitHub's stock updater provider treats every release in the monorepo as a desktop release.
  * This provider selects only `simplex-desktop-v*` tags, then delegates artifact integrity and
- * installation to electron-updater using the release's normal YAML metadata. A build that embeds a
- * release key accepts that metadata only with the key's signature, which authenticates the SHA-512
- * of every artifact the metadata lists.
+ * installation to electron-updater using the release's normal YAML metadata. It accepts that
+ * metadata only with the release key's signature, which authenticates the SHA-512 of every artifact
+ * the metadata lists. The signature does not say which release is the newest: that still comes from
+ * GitHub's release list.
  */
 export class SimplexReleaseProvider extends Provider<SimplexUpdateInfo> {
 	private readonly owner: string
@@ -135,13 +136,13 @@ export class SimplexReleaseProvider extends Provider<SimplexUpdateInfo> {
 		this.owner = options.owner ?? DEFAULT_OWNER
 		this.repository = options.repo ?? DEFAULT_REPOSITORY
 		this.tagPrefix = options.tagNamePrefix ?? DEFAULT_TAG_PREFIX
-		if (options.metadataPublicKey !== undefined) {
-			this.metadataKey = updateMetadataPublicKey(options.metadataPublicKey)
-			if (!this.metadataKey) throw new Error("The Simplex update metadata key is not a valid Ed25519 public key")
-		}
+		// An unusable key is reported by the first check. Throwing here would fail app startup.
+		this.metadataKey = updateMetadataPublicKey(options.metadataPublicKey ?? UPDATE_METADATA_PUBLIC_KEY)
 	}
 
 	async getLatestVersion(): Promise<SimplexUpdateInfo> {
+		const metadataKey = this.metadataKey
+		if (!metadataKey) throw new Error("The Simplex release key in this build is not a valid Ed25519 public key")
 		const channel = this.updater.channel === "beta" ? "beta" : "latest"
 		let selected: GitHubRelease | undefined
 
@@ -165,21 +166,19 @@ export class SimplexReleaseProvider extends Provider<SimplexUpdateInfo> {
 		const downloadBase = this.releaseDownloadBase(selected.tag_name)
 		const channelUrl = new URL(channelFile, downloadBase)
 		const metadata = await this.httpRequest(channelUrl)
-		if (this.metadataKey) {
-			const signature = await this.httpRequest(new URL(`${channelFile}.sig`, downloadBase))
-			const signed =
-				typeof metadata === "string" &&
-				typeof signature === "string" &&
-				verifyUpdateMetadata({
-					publicKey: this.metadataKey,
-					tag: selected.tag_name,
-					fileName: channelFile,
-					metadata,
-					signature,
-				})
-			if (!signed) {
-				throw new Error(`${channelFile} of ${selected.tag_name} is not signed by the Simplex release key`)
-			}
+		const signature = await this.httpRequest(new URL(`${channelFile}.sig`, downloadBase))
+		const signed =
+			typeof metadata === "string" &&
+			typeof signature === "string" &&
+			verifyUpdateMetadata({
+				publicKey: metadataKey,
+				tag: selected.tag_name,
+				fileName: channelFile,
+				metadata,
+				signature,
+			})
+		if (!signed) {
+			throw new Error(`${channelFile} of ${selected.tag_name} is not signed by the Simplex release key`)
 		}
 		const update = parseUpdateInfo(metadata, channelFile, channelUrl)
 		return {

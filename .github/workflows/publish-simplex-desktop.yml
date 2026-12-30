@@ -241,10 +241,8 @@ jobs:
         if: needs.prepare.outputs.sign_artifacts == 'true'
         env:
           # Windows is signed once Azure Trusted Signing is configured. Until then it ships unsigned,
-          # and the installed app updates itself only through metadata signed by the release key below.
+          # and the installed app accepts an update only on the release key's signature over its metadata.
           SIMPLEX_DESKTOP_SIGN_RELEASE: ${{ runner.os == 'Windows' && vars.SIMPLEX_AZURE_SIGNING_ENDPOINT == '' && 'false' || 'true' }}
-          # Embedded in every installer. The release job signs the updater metadata with its pair.
-          SIMPLEX_UPDATE_PUBLIC_KEY: ${{ vars.SIMPLEX_UPDATE_PUBLIC_KEY }}
           SIMPLEX_PASSKEY_RP_ID: ${{ runner.os == 'macOS' && vars.SIMPLEX_PASSKEY_RP_ID || '' }}
           SIMPLEX_MACOS_PROVISIONING_PROFILE_PATH: ${{ runner.temp }}/simplex-passkeys.provisionprofile
           APPLE_API_KEY: ${{ runner.temp }}/simplex-notary-key.p8
@@ -393,20 +391,17 @@ jobs:
       - name: Assemble release assets
         run: node packages/simplex-desktop/scripts/assemble-release.mjs release-input release-assets
 
-      # Installers built with SIMPLEX_UPDATE_PUBLIC_KEY accept an update only with this signature.
+      # Every installer accepts an update only with this signature, made with the pair of the
+      # public key in src/update-metadata-key.json.
       - name: Sign updater metadata
-        if: vars.SIMPLEX_UPDATE_PUBLIC_KEY != ''
         env:
           SIMPLEX_UPDATE_SIGNING_KEY: ${{ secrets.SIMPLEX_UPDATE_SIGNING_KEY }}
-          SIMPLEX_UPDATE_PUBLIC_KEY: ${{ vars.SIMPLEX_UPDATE_PUBLIC_KEY }}
         run: node packages/simplex-desktop/scripts/update-metadata-signature.mjs sign release-assets "$GITHUB_REF_NAME"
 
       - name: Verify release assets
-        env:
-          SIGNED_METADATA: ${{ vars.SIMPLEX_UPDATE_PUBLIC_KEY != '' && '--signed-metadata' || '' }}
         run: |
           VERSION="${GITHUB_REF_NAME#simplex-desktop-v}"
-          node packages/simplex-desktop/scripts/assert-release-assets.mjs release-assets "$VERSION" $SIGNED_METADATA
+          node packages/simplex-desktop/scripts/assert-release-assets.mjs release-assets "$VERSION"
 
       - name: Create, verify, and publish GitHub release
         env:

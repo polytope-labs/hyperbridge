@@ -2,7 +2,6 @@ import { spawnSync } from "node:child_process"
 import { readFileSync } from "node:fs"
 import { join, posix } from "node:path"
 import { parse } from "yaml"
-import { updateMetadataPublicKey } from "./update-metadata-signature"
 
 export interface UpdateAuthenticity {
 	enabled: boolean
@@ -10,13 +9,6 @@ export interface UpdateAuthenticity {
 }
 
 const APPLE_TEAM_ID = /^[A-Z0-9]{6,20}$/
-
-function publisherNames(config: unknown): string[] {
-	if (!config || typeof config !== "object") return []
-	const value = (config as { publisherName?: unknown }).publisherName
-	const names = Array.isArray(value) ? value : [value]
-	return names.filter((name): name is string => typeof name === "string" && name.trim().length > 0)
-}
 
 /** Resolve a macOS bundle with macOS path semantics, even in cross-platform tests. */
 export function macApplicationBundlePath(executablePath: string): string {
@@ -54,23 +46,17 @@ export function updateAuthenticityForInstallation(options: {
 	resourcesPath: string
 	executablePath: string
 	expectedMacTeamId?: string
-	/** The release key embedded in the app, which the update feed requires on channel metadata. */
-	metadataPublicKey?: string
 	verifyMacSignature?: (bundlePath: string, requirement: string) => boolean
 }): UpdateAuthenticity {
 	if (!options.packaged) return { enabled: false, reason: "Updates are disabled in development builds" }
 
 	if (options.platform === "win32") {
 		try {
-			const config = parse(readFileSync(join(options.resourcesPath, "app-update.yml"), "utf8"))
-			if (publisherNames(config).length > 0) return { enabled: true }
-			// An unsigned build has no publisher for the installer to be checked against. Its update
-			// feed instead accepts only channel metadata signed by the embedded release key.
-			if (updateMetadataPublicKey(options.metadataPublicKey)) return { enabled: true }
-			return {
-				enabled: false,
-				reason: "The installed build has no trusted Windows publisher or update metadata key",
-			}
+			// The installer checks a download against the Authenticode publisher this file names. An
+			// unsigned build names none: its updates rest on the release key's signature over the
+			// channel metadata, which the update feed requires of every build.
+			parse(readFileSync(join(options.resourcesPath, "app-update.yml"), "utf8"))
+			return { enabled: true }
 		} catch (error) {
 			return {
 				enabled: false,
@@ -98,6 +84,6 @@ export function updateAuthenticityForInstallation(options: {
 
 	return {
 		enabled: false,
-		reason: "Linux automatic updates require independently signed release metadata",
+		reason: "Linux automatic updates are not enabled",
 	}
 }

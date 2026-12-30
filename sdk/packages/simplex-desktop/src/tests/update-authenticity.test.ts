@@ -1,4 +1,3 @@
-import { generateKeyPairSync } from "node:crypto"
 import { mkdirSync, writeFileSync } from "node:fs"
 import { mkdtemp } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -26,44 +25,28 @@ describe("desktop update authenticity", () => {
 		)
 	})
 
-	it("disables Windows updates when publisher verification is absent", async () => {
+	it.each([
+		["names no Authenticode publisher", "provider: github\n"],
+		["names an Authenticode publisher", 'publisherName: "Polytope Labs"\n'],
+	])("enables Windows updates for a build that %s", async (_case, config) => {
 		const result = updateAuthenticityForInstallation({
 			packaged: true,
 			platform: "win32",
-			resourcesPath: await resources("provider: github\n"),
-			executablePath: "C:\\Program Files\\Simplex\\Simplex.exe",
-		})
-		expect(result).toEqual({
-			enabled: false,
-			reason: "The installed build has no trusted Windows publisher or update metadata key",
-		})
-	})
-
-	it("enables updates for an unsigned Windows build only with a valid release key", async () => {
-		const { publicKey } = generateKeyPairSync("ed25519")
-		const options = {
-			packaged: true,
-			platform: "win32" as const,
-			resourcesPath: await resources("provider: github\n"),
-			executablePath: "C:\\Program Files\\Simplex\\Simplex.exe",
-		}
-		expect(
-			updateAuthenticityForInstallation({
-				...options,
-				metadataPublicKey: publicKey.export({ format: "der", type: "spki" }).toString("base64"),
-			}),
-		).toEqual({ enabled: true })
-		expect(updateAuthenticityForInstallation({ ...options, metadataPublicKey: "not a key" }).enabled).toBe(false)
-	})
-
-	it("enables Windows updates only with a non-empty publisher identity", async () => {
-		const result = updateAuthenticityForInstallation({
-			packaged: true,
-			platform: "win32",
-			resourcesPath: await resources('publisherName: "Polytope Labs"\n'),
+			resourcesPath: await resources(config),
 			executablePath: "C:\\Program Files\\Simplex\\Simplex.exe",
 		})
 		expect(result).toEqual({ enabled: true })
+	})
+
+	it("disables Windows updates when the updater configuration cannot be read", async () => {
+		const result = updateAuthenticityForInstallation({
+			packaged: true,
+			platform: "win32",
+			resourcesPath: await resources(),
+			executablePath: "C:\\Program Files\\Simplex\\Simplex.exe",
+		})
+		expect(result.enabled).toBe(false)
+		expect(result.reason).toMatch(/Windows update trust configuration is unavailable/)
 	})
 
 	it("requires a valid macOS application signature", async () => {
@@ -120,7 +103,7 @@ describe("desktop update authenticity", () => {
 		)
 	})
 
-	it("keeps Linux automatic installation disabled without signed metadata", () => {
+	it("keeps Linux automatic installation disabled", () => {
 		expect(
 			updateAuthenticityForInstallation({
 				packaged: true,
@@ -130,7 +113,7 @@ describe("desktop update authenticity", () => {
 			}),
 		).toEqual({
 			enabled: false,
-			reason: "Linux automatic updates require independently signed release metadata",
+			reason: "Linux automatic updates are not enabled",
 		})
 	})
 })

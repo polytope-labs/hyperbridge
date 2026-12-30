@@ -1,10 +1,16 @@
 import { createPublicKey, type KeyObject, verify } from "node:crypto"
-import { readFileSync } from "node:fs"
-import { join } from "node:path"
+import releaseKey from "./update-metadata-key.json"
 
 /** Must match `scripts/update-metadata-signature.mjs`, which signs what this verifies. */
 const SIGNATURE_CONTEXT = "simplex-desktop-update-metadata-v1"
 const ED25519_SIGNATURE = /^[A-Za-z0-9+/]{86}==$/
+
+/**
+ * The release key every build trusts, as base64 DER SubjectPublicKeyInfo. Its private half signs the
+ * channel files of each release. Installed apps keep the key they were built with, so changing this
+ * value stops them from updating until they are reinstalled.
+ */
+export const UPDATE_METADATA_PUBLIC_KEY: string = releaseKey.publicKey
 
 /** Parses the release key: a base64 DER SubjectPublicKeyInfo holding an Ed25519 public key. */
 export function updateMetadataPublicKey(encoded: unknown): KeyObject | undefined {
@@ -12,19 +18,6 @@ export function updateMetadataPublicKey(encoded: unknown): KeyObject | undefined
 	try {
 		const key = createPublicKey({ key: Buffer.from(encoded, "base64"), format: "der", type: "spki" })
 		return key.asymmetricKeyType === "ed25519" ? key : undefined
-	} catch {
-		return undefined
-	}
-}
-
-/** The release key the build wrote into the app's `package.json`, if it is a valid one. */
-export function updateMetadataPublicKeyFromAppPackage(appPath: string): string | undefined {
-	try {
-		const manifest = JSON.parse(readFileSync(join(appPath, "package.json"), "utf8")) as {
-			simplexUpdatePublicKey?: unknown
-		}
-		const encoded = manifest.simplexUpdatePublicKey
-		return typeof encoded === "string" && updateMetadataPublicKey(encoded) ? encoded : undefined
 	} catch {
 		return undefined
 	}

@@ -367,7 +367,7 @@ Store these as secrets in a GitHub Actions environment named `simplex-desktop-re
 
 Windows releases are signed with Azure Trusted Signing once `SIMPLEX_AZURE_SIGNING_ENDPOINT` is set.
 Until then the Windows build ships unsigned. SmartScreen warns on install, and the installed app
-updates itself only when the release has an update metadata key, described below. Store the Trusted Signing workload
+updates itself on the strength of the signed updater metadata described below. Store the Trusted Signing workload
 identity as secrets in the same `simplex-desktop-release` environment:
 
 - `SIMPLEX_AZURE_TENANT_ID`;
@@ -381,19 +381,19 @@ Store the non-secret Trusted Signing resource identity as variables in that envi
 - `SIMPLEX_AZURE_SIGNING_ACCOUNT_NAME`;
 - `SIMPLEX_AZURE_CERTIFICATE_PROFILE_NAME`.
 
-Updater metadata is signed with an Ed25519 release key once `SIMPLEX_UPDATE_PUBLIC_KEY` is set. Every
-installer then embeds that public key and accepts an update only when the channel file, such as
-`latest.yml`, comes with a `.sig` release asset signed by its pair. The signature covers the release
-tag, the file name and the file, which lists the SHA-512 of each installer. This is what lets an
-unsigned Windows build update itself. Generate the pair with
-`node scripts/update-metadata-signature.mjs generate <signing-key-file>` and store it in the same
-environment:
+Updater metadata is signed with an Ed25519 release key. Every build carries the public key, which is
+committed in `src/update-metadata-key.json`, and accepts an update only when the channel file, such
+as `latest.yml`, comes with a `.sig` release asset signed by its pair. The signature covers the
+release tag, the file name and the file, which lists the SHA-512 of each installer. This is what
+lets an unsigned Windows build update itself. Store the private key as a secret in the same
+`simplex-desktop-release` environment:
 
-- `SIMPLEX_UPDATE_PUBLIC_KEY`, a variable: the public key the command prints;
-- `SIMPLEX_UPDATE_SIGNING_KEY`, a secret: the contents of the signing-key file.
+- `SIMPLEX_UPDATE_SIGNING_KEY`: the base64 DER PKCS#8 signing key.
 
-Keep a backup of the signing key. Installed apps trust only the key they were built with, so a
-replaced key stops them from updating until they are reinstalled by hand.
+The release job fails unless this secret is the pair of the committed public key.
+`node scripts/update-metadata-signature.mjs generate <signing-key-file>` creates a new pair. Keep a
+backup of the signing key and do not replace the pair: installed apps trust only the key they were
+built with, so a new key stops them from updating until they are reinstalled by hand.
 
 Configure the `simplex-desktop-release` environment to allow only the `main` branch and tags matching
 `simplex-desktop-v*`, and require release-maintainer approval. Unsigned builds use a separate,
@@ -437,12 +437,11 @@ configured publisher, and a timestamp.
 
 Trusted installed builds check the `simplex-desktop-v*` releases in `polytope-labs/hyperbridge` at
 launch and every six hours. On macOS the installed application must pass the operating system's code
-signature verification. On Windows the packaged updater configuration must contain a non-empty
-Authenticode publisher identity, or the build must embed the update metadata key. Linux automatic
-updates remain disabled. A build that embeds the key, on any platform, accepts a release only when
-its channel file carries the key's signature. An unsigned package without the key cannot download or
-install updates. Stable is the default channel and beta is opt-in from the native menu when updates
-are enabled.
+signature verification. On Windows every packaged build has updates, and one that names an
+Authenticode publisher also checks each installer against it. Linux automatic updates remain
+disabled. On every platform the app accepts a release only when its channel file carries the release
+key's signature, so an unsigned package can install only what Polytope signed. Stable is the default
+channel and beta is opt-in from the native menu when updates are enabled.
 
 The provider accepts only plain artifact filenames and resolves them under the selected HTTPS GitHub
 release directory. Absolute URLs, foreign hosts, path traversal, query strings, and fragments are

@@ -26,9 +26,10 @@ export interface EmbeddedSshServerOptions {
 		 * Spends the code on a key that has just proved itself with a signature,
 		 * and authorizes that key under `name`, what the device calls itself.
 		 * `publicKey` is its `<type> <base64>` line. False when the code is no
-		 * longer outstanding.
+		 * longer outstanding; "unstored" when the key could not be saved, which is
+		 * no fault of the device and leaves the code standing.
 		 */
-		redeem: (token: string, publicKey: string, name: string) => boolean
+		redeem: (token: string, publicKey: string, name: string) => boolean | "unstored"
 		/**
 		 * Told the code a key that is already authorized has logged in with, once
 		 * its signature has been checked, so the code can be withdrawn if it is
@@ -62,6 +63,8 @@ export interface EmbeddedSshServerOptions {
 	reachable?: () => boolean
 	/** Milliseconds a connection may spend unauthenticated. */
 	authTimeoutMs?: number
+	/** Milliseconds a stream may take to send its SSH identification line, which a client does at once. */
+	identTimeoutMs?: number
 	/** Failed attempts before the connection is dropped. */
 	maxAuthFailures?: number
 	/**
@@ -76,11 +79,19 @@ export interface EmbeddedSshServerOptions {
 	strictAuthTimeoutMs?: number
 	/**
 	 * Connections that may be open without having logged in, from every source
-	 * together. A stream that arrives past it is destroyed unread.
+	 * together. A stream that arrives past it takes the place of the oldest.
 	 */
 	maxUnauthenticated?: number
 	/** The same, for one source. */
 	maxUnauthenticatedPerSource?: number
+	/**
+	 * Sources remembered for `trustedSourceMs` after a login that succeeded.
+	 * Neither `maxUnauthenticated` nor the pace of every source together applies
+	 * to them, so strangers cannot use up what a paired device needs to get back
+	 * in. The limits on one source still do: an address can be shared.
+	 */
+	maxTrustedSources?: number
+	trustedSourceMs?: number
 	/**
 	 * New streams taken in one burst from every source together; past it they
 	 * are taken at `streamsPerSecond` and the rest are destroyed unread.
@@ -287,6 +298,8 @@ interface StreamGuard {
 	/** Whether the source was over its failed-login limit when the stream arrived. */
 	strict: boolean
 	timer?: NodeJS.Timeout
+	/** Runs until the peer has sent its identification line. */
+	identTimer?: NodeJS.Timeout
 	authenticated: boolean
 }
 
@@ -355,11 +368,10 @@ function sourceOf(ip: string): string {
 }
 
 /** Why a stream is destroyed without being read. */
-type Refusal = "pace" | "unauthenticated" | "unreachable"
+type Refusal = "pace" | "unreachable"
 
 const REFUSAL_REASONS: Record<Refusal, string> = {
 	pace: "streams are arriving faster than they are taken",
-	unauthenticated: "too many connections are open that have not logged in",
 	unreachable: "no device is paired and no pairing code is outstanding",
 }
 
@@ -387,11 +399,14 @@ export class EmbeddedSshServer {
 	private readonly now: () => number
 	private readonly authTimeoutMs: number
 	private readonly strictAuthTimeoutMs: number
+	private readonly identTimeoutMs: number
 	private readonly maxAuthFailures: number
 	private readonly maxFailuresPerSource: number
 	private readonly sourceWindowMs: number
 	private readonly maxUnauthenticated: number
 	private readonly maxUnauthenticatedPerSource: number
+	private readonly maxTrustedSources: number
+	private readonly trustedSourceMs: number
 	private readonly streamBurst: number
 	private readonly streamsPerSecond: number
 	private readonly streamBurstPerSource: number
@@ -401,6 +416,8 @@ export class EmbeddedSshServer {
 	/** What is left of the pace for every source together, and for each one. */
 	private readonly pace: Bucket
 	private readonly paceBySource = new Map<string, Bucket>()
+	/** When each source last logged in, the longest ago first. */
+	private readonly trustedSources = new Map<string, number>()
 	/** Live authenticated connections per device fingerprint, so revoking one can hang up on it. */
 	private readonly connectionsByDevice = new Map<string, Set<Connection>>()
 	/** Streams that have not logged in: what the caps count, and whose deadlines can be disarmed together. */
@@ -419,6 +436,9 @@ export class EmbeddedSshServer {
 	/** Streams destroyed unread since the last line written about them. */
 	private refused = 0
 	private lastRefusalReport = Number.NEGATIVE_INFINITY
+	/** The same for connections that gave their place to a newer one. */
+	private displaced = 0
+	private lastDisplacedReport = Number.NEGATIVE_INFINITY
 	/** Lines about refused logins written at warn in the window that began at `loginWarningsSince`. */
 	private loginWarnings = 0
 	private loginWarningsSince = Number.NEGATIVE_INFINITY
@@ -431,6 +451,7 @@ export class EmbeddedSshServer {
 		this.now = opts.now ?? Date.now
 		this.authTimeoutMs = opts.authTimeoutMs ?? 30_000
 		this.strictAuthTimeoutMs = Math.min(opts.strictAuthTimeoutMs ?? 10_000, this.authTimeoutMs)
+		this.identTimeoutMs = opts.identTimeoutMs ?? 5_000
 		this.maxAuthFailures = opts.maxAuthFailures ?? 3
 		this.maxFailuresPerSource = opts.maxFailuresPerSource ?? 10
 		this.sourceWindowMs = opts.sourceWindowMs ?? 10 * 60 * 1000
@@ -438,6 +459,8 @@ export class EmbeddedSshServer {
 		// and then say nothing, or never finish.
 		this.maxUnauthenticated = opts.maxUnauthenticated ?? 64
 		this.maxUnauthenticatedPerSource = opts.maxUnauthenticatedPerSource ?? 8
+		this.maxTrustedSources = opts.maxTrustedSources ?? 32
+		this.trustedSourceMs = opts.trustedSourceMs ?? 24 * 60 * 60 * 1000
 		// Each stream taken costs a key exchange on the event loop that fills
 		// orders, so their rate is what bounds that work. One address can be
 		// several phones behind a router, or one phone reconnecting as it moves
@@ -477,6 +500,7 @@ export class EmbeddedSshServer {
 		const source = sourceOf(origin.ip)
 		const refusal = this.refusalFor(source)
 		if (refusal !== undefined) return this.turnAway(stream, origin, refusal)
+		this.makeRoom(source)
 		// ssh2 is given a stream of this class's own, which carries the origin and
 		// can be closed without the far side's help. inject() takes any Duplex and
 		// does not care which: the relay hands over an ssh2 channel.
@@ -490,27 +514,72 @@ export class EmbeddedSshServer {
 	/** Why the next stream from `source` will not be read, if it will not. Asking spends that stream's place in the pace. */
 	private refusalFor(source: string): Refusal | undefined {
 		if (!this.takeTurn(source)) return "pace"
-		if (
-			this.pending.size >= this.maxUnauthenticated ||
-			(this.pendingBySource.get(source) ?? 0) >= this.maxUnauthenticatedPerSource
-		) {
-			return "unauthenticated"
-		}
 		if (this.opts.reachable !== undefined && !this.opts.reachable()) return "unreachable"
 		return undefined
 	}
 
 	/**
+	 * Closes the oldest connection that has not logged in when the next one from
+	 * `source` would be one too many. Turning the newcomer away would let a few
+	 * peers that open connections and say nothing keep every device out, while a
+	 * login takes a moment and is usually done before it is the oldest.
+	 */
+	private makeRoom(source: string): void {
+		if ((this.pendingBySource.get(source) ?? 0) >= this.maxUnauthenticatedPerSource) {
+			this.displace((guard) => guard.source === source)
+		} else if (this.pending.size >= this.maxUnauthenticated && !this.isTrusted(source)) {
+			this.displace((guard) => !this.isTrusted(guard.source))
+		}
+	}
+
+	private displace(eligible: (guard: StreamGuard) => boolean): void {
+		// A Set keeps the order things were added in, so the first is the oldest.
+		for (const guard of this.pending) {
+			if (!eligible(guard)) continue
+			// Before the stream says it has closed, so that its place is free now.
+			this.disarm(guard)
+			guard.stream.destroy()
+			this.displaced++
+			const now = this.now()
+			if (now - this.lastDisplacedReport < REFUSAL_REPORT_INTERVAL_MS) return
+			this.lastDisplacedReport = now
+			this.logger.warn(
+				{ source: guard.source, dropped: this.displaced },
+				"Too many tunnel connections have not logged in; dropping the oldest for newer ones",
+			)
+			this.displaced = 0
+			return
+		}
+	}
+
+	/** Whether a device has logged in from `source` recently. */
+	private isTrusted(source: string): boolean {
+		const loggedInAt = this.trustedSources.get(source)
+		return loggedInAt !== undefined && this.now() - loggedInAt < this.trustedSourceMs
+	}
+
+	private trust(source: string): void {
+		// Delete before set so Map order stays longest ago first.
+		this.trustedSources.delete(source)
+		this.trustedSources.set(source, this.now())
+		if (this.trustedSources.size <= this.maxTrustedSources) return
+		const oldest = this.trustedSources.keys().next().value
+		if (oldest !== undefined) this.trustedSources.delete(oldest)
+	}
+
+	/**
 	 * Takes one stream's turn out of the pace, for its source and for every
 	 * source together. False when either has none left, and then neither is
-	 * charged: a source that floods uses up its own turns, not everyone's.
+	 * charged: a source that floods uses up its own turns, not everyone's. A
+	 * source a device has logged in from has only its own to keep to.
 	 */
 	private takeTurn(source: string): boolean {
 		const now = this.now()
 		// Asked first, and without touching the per-source table: when streams
 		// arrive from more sources than the pace allows, most are turned away
 		// here and leave nothing behind.
-		if (!refill(this.pace, now, this.streamBurst, this.streamsPerSecond)) return false
+		const trusted = this.isTrusted(source)
+		if (!refill(this.pace, now, this.streamBurst, this.streamsPerSecond) && !trusted) return false
 		if (now - this.lastPaceSweep >= SWEEP_INTERVAL_MS) {
 			this.prunePace(now)
 			this.lastPaceSweep = now
@@ -526,7 +595,7 @@ export class EmbeddedSshServer {
 		}
 		if (!refill(mine, now, this.streamBurstPerSource, this.streamsPerSecondPerSource)) return false
 		mine.tokens -= 1
-		this.pace.tokens -= 1
+		if (!trusted) this.pace.tokens -= 1
 		return true
 	}
 
@@ -627,6 +696,11 @@ export class EmbeddedSshServer {
 			strict ? this.strictAuthTimeoutMs : this.authTimeoutMs,
 		)
 		guard.timer.unref?.()
+		guard.identTimer = setTimeout(() => {
+			this.logger.debug({ origin }, "Dropping tunnel connection: no SSH identification line in time")
+			stream.destroy()
+		}, this.identTimeoutMs)
+		guard.identTimer.unref?.()
 		this.pending.add(guard)
 		this.pendingBySource.set(source, (this.pendingBySource.get(source) ?? 0) + 1)
 		this.guardByStream.set(stream, guard)
@@ -636,6 +710,7 @@ export class EmbeddedSshServer {
 	/** Stops counting a stream as not yet logged in, because it has logged in or has closed, and drops its deadline. */
 	private disarm(guard: StreamGuard): void {
 		if (guard.timer) clearTimeout(guard.timer)
+		if (guard.identTimer) clearTimeout(guard.identTimer)
 		if (!this.pending.delete(guard)) return
 		const left = (this.pendingBySource.get(guard.source) ?? 1) - 1
 		if (left > 0) this.pendingBySource.set(guard.source, left)
@@ -652,6 +727,8 @@ export class EmbeddedSshServer {
 		const sock = (conn as unknown as { _sock?: Duplex })._sock
 		const guard = sock ? this.guardByStream.get(sock) : undefined
 		if (guard) {
+			// ssh2 raises a connection once it has read the identification line.
+			if (guard.identTimer) clearTimeout(guard.identTimer)
 			this.guardByConnection.set(conn, guard)
 			return guard
 		}
@@ -856,7 +933,14 @@ export class EmbeddedSshServer {
 			// what the per-channel check below reads from here on.
 			if (pairingLogin !== undefined) {
 				const publicKey = `${key.type} ${ctx.key.data.toString("base64")}`
-				if (!this.opts.pairing?.redeem(pairingLogin.token, publicKey, pairingLogin.name)) {
+				const redeemed = this.opts.pairing?.redeem(pairingLogin.token, publicKey, pairingLogin.name)
+				if (redeemed === "unstored") {
+					// Said by whoever could not store it. The device did nothing wrong, so
+					// it is not counted against its source.
+					ctx.reject(["publickey"])
+					return drop()
+				}
+				if (!redeemed) {
 					return fail(`pairing code was spent before ${fingerprint} could redeem it`)
 				}
 			}
@@ -868,6 +952,7 @@ export class EmbeddedSshServer {
 			// Whoever failed from this source before, someone there holds a paired
 			// key: the next connection from it is given the usual allowance again.
 			this.clearFailures(source)
+			this.trust(source)
 			deviceFingerprint = fingerprint
 			const open = this.connectionsByDevice.get(fingerprint) ?? new Set<Connection>()
 			open.add(conn)

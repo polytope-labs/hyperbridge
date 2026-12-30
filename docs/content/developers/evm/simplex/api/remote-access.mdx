@@ -33,7 +33,7 @@ curl -s $SIMPLEX/api/tunnel
   "connectedAt": 1790243521334,
   "hostFingerprint": "SHA256:…",
   "operatorFingerprint": "SHA256:…",
-  "devices": [ { "fingerprint": "SHA256:…", "label": "iPhone", "addedAt": 1790200000000, "connected": true } ],
+  "devices": [ { "fingerprint": "SHA256:…", "label": "iPhone", "addedAt": 1790200000000, "connected": true, "canConnect": true } ],
   "activeConnections": 1,
   "connection": {
     "host": "simplex.tunnel.polytope.technology",
@@ -58,10 +58,11 @@ curl -s $SIMPLEX/api/tunnel
 | `lastError` | The last error, cleared when the tunnel connects. `The relay closed the connection` means the relay ended the session. |
 | `hostFingerprint` | The host key of the SSH server inside Simplex. Devices check it when they connect. |
 | `operatorFingerprint` | The key this solver identifies itself to the relay with. |
-| `devices` | Each paired device's key fingerprint, label, when it was paired, and whether it is `connected` right now. `addedAt` is `0` for a key added to `authorized_keys` by hand. |
+| `devices` | Each paired device's key fingerprint, label, when it was paired, and whether it is `connected` right now. `canConnect` is `false` for a key of a kind no longer accepted, such as RSA: that device can only be revoked. `addedAt` is `0` for a key added to `authorized_keys` by hand. |
 | `activeConnections` | How many connections to the SSH server inside Simplex are open right now, including one that has not logged in yet. |
 | `connection` | What to enter in an SSH client: host, port, username, the host key to expect, and the local port forward. |
 | `pairing` | The `expiresAt` of the [pairing code](#post-apitunnelpairing) that is waiting to be scanned. Absent when there is none. The code itself is never returned here. |
+| `pairingError` | Why the last device to present the pairing code was not paired, when its key could not be saved. The code still works. Absent otherwise. |
 | `readOnly` | `true` when this request came through the tunnel, where these settings cannot be changed. |
 
 ## PUT /api/tunnel
@@ -93,7 +94,7 @@ curl -s -X POST $SIMPLEX/api/tunnel/devices \
 
 ```json lineNumbers
 {
-  "device": { "fingerprint": "SHA256:…", "label": "iPhone", "addedAt": 1790243521334, "connected": false },
+  "device": { "fingerprint": "SHA256:…", "label": "iPhone", "addedAt": 1790243521334, "connected": false, "canConnect": true },
   "publicKey": "ssh-ed25519 AAAAC3Nz…",
   "connection": { "host": "…", "port": 41022, "username": "simplex", "hostFingerprint": "SHA256:…", "localForward": "…" }
 }
@@ -120,11 +121,12 @@ curl -s -X POST $SIMPLEX/api/tunnel/pairing -H 'X-Simplex-UI: 1'
 ```json lineNumbers
 {
   "expiresAt": 1790243821334,
+  "expiresInMs": 300000,
   "code": "{\"simplexPairing\":1,\"host\":\"simplex.tunnel.polytope.technology\",\"port\":41022,\"hostFingerprint\":\"SHA256:…\",\"apiHost\":\"127.0.0.1\",\"apiPort\":8686,\"token\":\"…\"}"
 }
 ```
 
-It answers `201`. `code` is the text to show as a QR code, and this is the only time it is returned. It is a JSON object:
+It answers `201`. `code` is the text to show as a QR code, and this is the only time it is returned. `expiresInMs` is how long the code has left as it is issued, for a countdown that does not depend on your clock matching the solver's. `code` is a JSON object:
 
 | Field | Description |
 |---|---|
@@ -142,12 +144,14 @@ The request has no body. The route answers `409` while the tunnel is not connect
 
 ## DELETE /api/tunnel/pairing
 
-Withdraws the pairing code that is waiting to be scanned, if there is one.
+Withdraws a pairing code. `expiresAt` is required and names the code, with the value `POST` returned for it.
 
 ```bash lineNumbers
-curl -s -X DELETE $SIMPLEX/api/tunnel/pairing -H 'X-Simplex-UI: 1'
+curl -s -X DELETE "$SIMPLEX/api/tunnel/pairing?expiresAt=1790243821334" -H 'X-Simplex-UI: 1'
 # → { "cancelled": true }
 ```
+
+`cancelled` is `false` when that code is no longer the one waiting. A newer code, such as one another dashboard is showing, stays valid. A request without a valid `expiresAt` answers `400`.
 
 ## POST /api/tunnel/devices/revoke
 
@@ -170,11 +174,13 @@ A connection that has not logged in is held to these limits:
 
 | Limit | Value |
 |---|---|
-| Time to log in | 30 seconds, and three attempts. |
-| Connections that have not logged in | 64 in all, and 8 from one source. More are dropped unread. |
+| Time to log in | 30 seconds, and three attempts. The SSH identification line has to arrive in the first 5 seconds. |
+| Connections that have not logged in | 64 in all, and 8 from one source. One more closes the oldest. |
 | New connections | 120 at once and then 10 a second in all, and 60 at once and then 1 a second from one source. More are dropped unread. |
 | 10 failed logins from one source in 10 minutes | Each new connection from that source gets one attempt and 10 seconds. A login that succeeds clears the count. |
 
-A source is an IPv4 address, or the first 64 bits of an IPv6 address.
+A source is an IPv4 address, or the first 64 bits of an IPv6 address. The last 32 sources a device logged in from are remembered for 24 hours, in memory. The two limits on all sources together do not apply to them, so strangers cannot use up a paired device's way in.
+
+The address is the one the relay reports. If you run your own relay behind a proxy, set it up to read the PROXY header. Otherwise every device counts as one source.
 
 Every change a paired device asks for, on any route of the API, is written to the log at `info` as `Change requested from a paired device`, with the `device` (its `fingerprint` and `label`), the `method`, the `path` and the `status` of the answer. Refused requests are logged too.

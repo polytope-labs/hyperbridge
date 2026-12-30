@@ -2432,6 +2432,10 @@ button.operator-runtime-stop:hover:not(:disabled) {
 	color: var(--ok);
 }
 
+.tunnel-device-refused {
+	color: var(--err);
+}
+
 button.tunnel-revoke {
 	flex: none;
 	min-height: 2rem;

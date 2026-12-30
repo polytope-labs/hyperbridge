@@ -9,7 +9,7 @@ export type SolverStatus =
 	| { state: "paused"; pid?: number; version?: string; work?: SolverWork }
 	| { state: "stopping"; pid?: number }
 	| { state: "stopped"; detail?: string }
-	/** `unproven`: the endpoint answered, and did not prove it is this profile's solver. */
+	/** `unproven`: the endpoint did not prove it is this profile's solver, by its answer or by giving none. */
 	| { state: "unreachable"; detail: string; unproven?: true }
 
 export type SolverAction = "pause" | "resume" | "stop"
@@ -27,7 +27,8 @@ export async function probeSolverStatus(endpoint: SolverEndpoint): Promise<Solve
 	if (health.state === "stopping") return { state: "stopping", pid: health.pid }
 	if (health.state === "spawnable") return { state: "stopped", detail: health.reason }
 	if (health.state === "occupied") return { state: "unreachable", detail: health.detail, unproven: true }
-	if (health.state === "unavailable") return { state: "unreachable", detail: health.detail }
+	// A probe that is stalled, reset or flooded proves nothing either, and an impostor can do all three.
+	if (health.state === "unavailable") return { state: "unreachable", detail: health.detail, unproven: true }
 	try {
 		const response = await socketRequest(socketPath, "/api/status", "GET")
 		if (response.status !== 200) {
@@ -210,18 +211,23 @@ function sameStatus(left: SolverStatus, right: SolverStatus): boolean {
 	)
 }
 
+/** How long a solver busy filling is given to prove itself ahead of a change the operator asked for. */
+const PROVE_TIMEOUT_MS = 5_000
+
 export class SolverSupervisor {
 	private timer?: NodeJS.Timeout
 	private polling?: Promise<SolverStatus>
 	private current: SolverStatus = { state: "starting" }
 	private consecutiveFailures = 0
-	private unproven = false
+	private unproven = true
 
 	constructor(
 		private readonly options: {
 			endpoint: SolverEndpoint
 			onChange: (next: SolverStatus, previous: SolverStatus) => void
 			probe?: (endpoint: SolverEndpoint) => Promise<SolverStatus>
+			/** The health probe behind `proveNow`. */
+			prove?: typeof probeHealth
 			intervalMs?: number
 			failureThreshold?: number
 		},
@@ -232,12 +238,22 @@ export class SolverSupervisor {
 	}
 
 	/**
-	 * Whether the latest probe found an endpoint that answered without proving it is this profile's
-	 * solver. It follows every probe, so it is already true on the failed probe that `status` rides
-	 * out for a live solver.
+	 * Whether the latest probe ended without proof that this profile's solver is on the endpoint,
+	 * which is also how it stands before the first one. It follows every probe, so it is already true
+	 * on the failed probe that `status` rides out for a live solver.
 	 */
 	get endpointUnproven(): boolean {
 		return this.unproven
+	}
+
+	/**
+	 * Asks the endpoint for a proof now, with a nonce of its own. The status poll is up to one
+	 * interval old, and a solver that stopped since has left its address for anyone to take.
+	 */
+	async proveNow(): Promise<boolean> {
+		const health = await (this.options.prove ?? probeHealth)(this.options.endpoint, { timeoutMs: PROVE_TIMEOUT_MS })
+		this.unproven = !("mode" in health)
+		return !this.unproven
 	}
 
 	setStatus(next: SolverStatus): void {
@@ -259,7 +275,7 @@ export class SolverSupervisor {
 	}
 
 	private applyProbe(next: SolverStatus): SolverStatus {
-		this.unproven = next.state === "unreachable" && next.unproven === true
+		this.unproven = next.state === "stopped" || (next.state === "unreachable" && next.unproven === true)
 		const wasLive = this.current.state === "running" || this.current.state === "paused"
 		const failed = next.state === "stopped" || next.state === "unreachable"
 		if (wasLive && failed) {
@@ -279,6 +295,7 @@ export class SolverSupervisor {
 				this.applyProbe({
 					state: "unreachable",
 					detail: error instanceof Error ? error.message : String(error),
+					unproven: true,
 				}),
 			)
 		poll()

@@ -15,11 +15,14 @@ The `POST` and `DELETE` routes are refused with `403` from a tunnelled connectio
 `/api/tunnel*` guard, so a paired device cannot pair another.
 
 - `POST /api/tunnel/pairing` takes no body and answers `201` with `TunnelPairingCodeDto`:
-  `{ expiresAt, code }`. It answers `409` unless the tunnel is `connected`, because the code names the
+  `{ expiresAt, expiresInMs, code }`. It answers `409` unless the tunnel is `connected`, because the code names the
   port the relay leased.
-- `DELETE /api/tunnel/pairing` withdraws the outstanding code and answers `{ cancelled: true }`.
+- `DELETE /api/tunnel/pairing?expiresAt=<ms>` withdraws the code that lapses then and answers
+  `{ cancelled: true }`. It answers `{ cancelled: false }` when another code, or none, is outstanding,
+  and `400` without a valid `expiresAt`.
 - `GET /api/tunnel` carries `pairing: { expiresAt }` while a code is outstanding. No `GET` returns the
-  code or its token.
+  code or its token. `pairingError` says why the last device to present the code was not paired, when
+  its key could not be saved.
 - `POST /api/tunnel/devices` requires `label` and `publicKey`. It answers `400` without either, and
   for a key of a kind a device may not use (`ACCEPTED_DEVICE_KEYS` in `services/tunnel/keys.ts`).
   `TunnelNewDeviceDto` is `{ device, publicKey, connection }`; it has no `privateKey`.
@@ -58,15 +61,17 @@ percent-encoded. In `EmbeddedSshServer`:
   clears the source's count.
 - A source is an IPv4 address, or the first 64 bits of an IPv6 address; an IPv4 address written as
   `::ffff:a.b.c.d` counts as that IPv4 address.
-- Once the signature verifies, `pairing.redeem` spends the code and `TunnelKeyStore.addDevice`
-  authorizes the key under the device's name. The same login then continues as a paired device.
+- Once the signature verifies, `TunnelKeyStore.addDevice` authorizes the key under the device's name,
+  and then the code is spent. The same login continues as a paired device. When the key cannot be
+  stored the login is refused, the code stays valid, and no failed login is counted.
 - A public-key signature covers the user name, so the token, the name and the key are proved
   together. Only the holder of the private key can spend a code on it.
 - A key that is already paired logs in as usual, whatever its user name. If it presents the
   outstanding code, the code is withdrawn once its signature is checked (`pairing.withdraw`), and
   nothing is paired or renamed.
 
-`pairingLoginOf` reads the name: control characters become spaces, at most 64 characters are kept,
+`pairingLoginOf` reads the name: control characters and line separators become
+spaces, invisible and text-direction characters (`\p{Cf}`) are removed, at most 64 characters are kept,
 and a login that sends `pair:<token>` alone, or a name that cannot be decoded, is listed as
 `unnamed device`. When a paired device already has that name, the new one is listed with the next
 free number (`My phone 2`), cut to fit 64 characters (`TunnelService.unusedLabel`). A key pasted
@@ -92,11 +97,8 @@ can be paired without a setting to turn on first.
 - `TunnelServiceOptions.enabledByDefault` is what `[simplex.tunnel] enabled` means when the config
   leaves it out. An `enabled = false` already in the config keeps the tunnel off.
 - `GET /api/tunnel` then carries `enabledByDefault: true`.
-- With that field set and the tunnel on, `RemoteAccess.tsx` shows no switch, and its first card
-  appears only for a tunnel problem, or on a paired device, where it says "Managed from the machine
-  running Simplex." A tunnel the config turned off keeps its switch, which is the way to turn it
-  back on.
-- Under the CLI the tunnel is off unless `enabled = true`, and the switch shows.
+- `RemoteAccess.tsx` shows the same switch as under the CLI, so the tunnel can be turned off there.
+- Under the CLI the tunnel is off unless `enabled = true`.
 
 ## Constraints
 

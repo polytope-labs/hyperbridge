@@ -22,7 +22,11 @@ let root: Root
 let element: HTMLDivElement
 /** The stand-in solver: its tunnel, its one outstanding code, and what was asked of it. */
 let tunnel: TunnelStatusDto["state"]
-let outstanding: { expiresAt: number; code: string } | undefined
+let outstanding: { expiresAt: number; expiresInMs: number; code: string } | undefined
+/** What a test has the status say beyond the tunnel and its code. */
+let extra: Partial<TunnelStatusDto>
+/** How far the solver's clock is behind the browser's. */
+let behindMs: number
 let requests: PairingRequest[]
 let asked: number
 /** Requests a test has asked the solver to hold, to have one on its way when something else happens. */
@@ -48,6 +52,7 @@ function status(): TunnelStatusDto {
 		activeConnections: 0,
 		connection,
 		...(outstanding ? { pairing: { expiresAt: outstanding.expiresAt } } : {}),
+		...extra,
 	}
 }
 
@@ -65,7 +70,19 @@ async function solver(path: string, init?: RequestInit): Promise<Response> {
 		await whileHeld(method)
 		return Response.json(read)
 	}
-	if (path !== PAIRING) throw new Error(`Unexpected request: ${method} ${path}`)
+	if (path === "/api/tunnel" && method === "PUT") {
+		const { enabled } = JSON.parse(String(init?.body)) as { enabled: boolean }
+		extra = { ...extra, enabled }
+		tunnel = enabled ? "connected" : "disabled"
+		return Response.json({ ...status(), persisted: true })
+	}
+	if (path === "/api/tunnel/devices/revoke") {
+		if (!extra.devices?.length) return Response.json({ error: "No device with that fingerprint" }, { status: 404 })
+		extra = { ...extra, devices: [] }
+		return Response.json({ removed: true })
+	}
+	const [route, query] = path.split("?")
+	if (route !== PAIRING) throw new Error(`Unexpected request: ${method} ${path}`)
 	requests.push({
 		method,
 		keepalive: init?.keepalive === true,
@@ -74,12 +91,18 @@ async function solver(path: string, init?: RequestInit): Promise<Response> {
 	// A pairing request that is held is late reaching the solver, so one sent after it is taken first.
 	await whileHeld(method)
 	if (method === "DELETE") {
-		outstanding = undefined
-		return Response.json({ cancelled: true })
+		// Only the code the request names.
+		const cancelled = outstanding !== undefined && query === `expiresAt=${outstanding.expiresAt}`
+		if (cancelled) outstanding = undefined
+		return Response.json({ cancelled })
 	}
 	// The panel tells its code from another by when it lapses. The clock here stands still, so
 	// each code is given a lapse of its own, as codes issued a moment apart have.
-	outstanding = { expiresAt: Date.now() + 300_000 - mints(), code: `code-${mints()}` }
+	outstanding = {
+		expiresAt: Date.now() - behindMs + 300_000 - mints(),
+		expiresInMs: 300_000,
+		code: `code-${mints()}`,
+	}
 	return Response.json(outstanding, { status: 201 })
 }
 
@@ -157,6 +180,8 @@ beforeEach(() => {
 	vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] })
 	tunnel = "connected"
 	outstanding = undefined
+	extra = {}
+	behindMs = 0
 	requests = []
 	asked = 0
 	held = []
@@ -199,7 +224,7 @@ describe("the pairing code", () => {
 		expect(element.innerHTML).not.toContain("code-1")
 
 		// The solver refuses a change without the headers `api` sends, so the two have to agree.
-		await api.del(PAIRING)
+		await api.del(`${PAIRING}?expiresAt=1`)
 		expect(withdrawals()[0].headers).toEqual(withdrawals()[1].headers)
 		expect(withdrawals()[0].headers["X-Simplex-UI"]).toBe("1")
 	})
@@ -224,15 +249,16 @@ describe("the pairing code", () => {
 		expect(withdrawals()).toHaveLength(1)
 	})
 
-	it("is withdrawn once when the page is closed while it is on its way, and again when it arrives", async () => {
+	it("is withdrawn once it arrives when the page was closed while it was on its way", async () => {
 		const arrive = hold("POST")
 		await open()
 		await fire("pagehide")
 		await see("hidden")
-		expect(withdrawals()).toHaveLength(1)
+		// Nothing says yet which code is meant, and another dashboard's may be out.
+		expect(withdrawals()).toHaveLength(0)
 
 		await arrive()
-		expect(withdrawals()).toHaveLength(2)
+		expect(withdrawals()).toHaveLength(1)
 		expect(outstanding).toBeUndefined()
 	})
 
@@ -268,7 +294,7 @@ describe("the pairing code", () => {
 		const answer = hold("DELETE")
 		await arrive()
 		// The code that came back is withdrawn, and the next waits for that to be answered.
-		expect(withdrawals()).toHaveLength(2)
+		expect(withdrawals()).toHaveLength(1)
 		expect(mints()).toBe(1)
 
 		await answer()
@@ -354,6 +380,29 @@ describe("the pairing code", () => {
 		expect(onShow()).toBe("code-2")
 	})
 
+	it("leaves the code another dashboard has issued since standing", async () => {
+		await open()
+		outstanding = { expiresAt: Date.now() + 300_000, expiresInMs: 300_000, code: "theirs" }
+		await see("hidden")
+		expect(withdrawals()).toHaveLength(1)
+		expect(outstanding?.code).toBe("theirs")
+	})
+
+	it.each([
+		["ahead of", 600_000],
+		["behind", -600_000],
+	])("is on show for its five minutes on a clock ten minutes %s the solver's", async (_which, ms) => {
+		behindMs = ms
+		await open()
+		expect(onShow()).toBe("code-1")
+		expect(element.querySelector(".tunnel-pair-expiry")?.textContent).toBe("Expires in 5:00")
+		await wait(60_000)
+		expect(element.querySelector(".tunnel-pair-expiry")?.textContent).toBe("Expires in 4:00")
+		// The solver drops it from the status as it lapses, and the countdown ends with it.
+		await wait(240_000)
+		expect(title()).toBe("No code showing")
+	})
+
 	it("stops listening for the page when the tab is left", async () => {
 		const added = [vi.spyOn(document, "addEventListener"), vi.spyOn(window, "addEventListener")]
 		const removed = [vi.spyOn(document, "removeEventListener"), vi.spyOn(window, "removeEventListener")]
@@ -397,5 +446,74 @@ describe("the pairing code", () => {
 		expect(onShow()).toBe("code-1")
 		expect(element.querySelector(".tunnel-pair-expiry")?.textContent).toBe("Expires in 5:00")
 		expect(button("Copy code")).toBeUndefined()
+	})
+})
+
+describe("the panel", () => {
+	const phone = {
+		fingerprint: "SHA256:phone",
+		label: "Phone",
+		addedAt: 1_790_000_000_000,
+		connected: false,
+		canConnect: true,
+	}
+	const toggle = () => element.querySelector<HTMLInputElement>('input[aria-label="Remote access"]')
+
+	it("offers the switch under the desktop app, to turn remote access off and on again", async () => {
+		extra = { enabledByDefault: true }
+		await open()
+		expect(toggle()?.checked).toBe(true)
+
+		await act(async () => toggle()?.click())
+		await settle()
+		expect(extra.enabled).toBe(false)
+		expect(toggle()?.checked).toBe(false)
+
+		await act(async () => toggle()?.click())
+		await settle()
+		expect(toggle()?.checked).toBe(true)
+	})
+
+	it("keeps what an action came to on show while it goes on polling", async () => {
+		vi.spyOn(window, "confirm").mockReturnValue(true)
+		extra = { devices: [phone] }
+		await open()
+		await click("Revoke")
+		expect(element.textContent).toContain("Device revoked")
+		await wait(5000)
+		expect(element.textContent).toContain("Device revoked")
+
+		// Revoked from somewhere else in the meantime, so this one is refused.
+		extra = { devices: [phone] }
+		await wait(3000)
+		vi.mocked(window.confirm).mockImplementation(() => {
+			extra = { devices: [] }
+			return true
+		})
+		await click("Revoke")
+		expect(element.querySelector("p.error")?.textContent).toBe("No device with that fingerprint")
+		await wait(5000)
+		expect(element.querySelector("p.error")?.textContent).toBe("No device with that fingerprint")
+	})
+
+	it("clears an error of the polling's own once a poll succeeds", async () => {
+		await open()
+		vi.mocked(fetch).mockRejectedValueOnce(new Error("offline"))
+		await wait(1000)
+		expect(element.querySelector("p.error")?.textContent).toBe("offline")
+		await wait(1000)
+		expect(element.querySelector("p.error")).toBeNull()
+	})
+
+	it("says which device holds a key that can no longer log in, and why the last one was not paired", async () => {
+		extra = {
+			devices: [phone, { ...phone, fingerprint: "SHA256:old", label: "Old tablet", canConnect: false }],
+			pairingError: "Its key could not be saved: disk full",
+		}
+		await open()
+		const rows = [...element.querySelectorAll(".tunnel-device")].map((row) => row.textContent)
+		expect(rows[0]).not.toContain("Cannot connect")
+		expect(rows[1]).toContain("Cannot connect")
+		expect(element.textContent).toContain("Its key could not be saved: disk full")
 	})
 })

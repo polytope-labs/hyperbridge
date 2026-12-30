@@ -93,6 +93,7 @@ function fakeTunnel(): TunnelControls & {
 			label,
 			addedAt: 1,
 			connected: false,
+			canConnect: true,
 		})),
 		activeConnections: 0,
 		connection: {
@@ -125,10 +126,12 @@ function fakeTunnel(): TunnelControls & {
 		}),
 		offerPairing: vi.fn(() => {
 			state.pairing = { expiresAt: 1790000300000 }
-			return { ...state.pairing, code: '{"simplexPairing":1,"token":"secret-token"}' }
+			return { ...state.pairing, expiresInMs: 300_000, code: '{"simplexPairing":1,"token":"secret-token"}' }
 		}),
-		cancelPairing: vi.fn(() => {
+		cancelPairing: vi.fn((expiresAt: number) => {
+			if (state.pairing?.expiresAt !== expiresAt) return false
 			state.pairing = undefined
+			return true
 		}),
 	})
 }
@@ -275,6 +278,7 @@ describe("UiServer remote-access routes", () => {
 		expect(issued.status).toBe(201)
 		expect(await issued.json()).toEqual({
 			expiresAt: 1790000300000,
+			expiresInMs: 300_000,
 			code: '{"simplexPairing":1,"token":"secret-token"}',
 		})
 		// Reading the status says a code is out and until when. It never repeats the code.
@@ -282,7 +286,16 @@ describe("UiServer remote-access routes", () => {
 		expect(JSON.parse(status).pairing).toEqual({ expiresAt: 1790000300000 })
 		expect(status).not.toContain("secret-token")
 
-		const withdrawn = await fetch(`${base}/api/tunnel/pairing`, { method: "DELETE", headers: CSRF })
+		// A withdrawal names its code: one that names none is refused, and one for a code that has
+		// been replaced leaves the newer one standing.
+		const withdraw = (query: string) =>
+			fetch(`${base}/api/tunnel/pairing${query}`, { method: "DELETE", headers: CSRF })
+		for (const query of ["", "?expiresAt=soon"]) expect((await withdraw(query)).status).toBe(400)
+		expect(tunnel.cancelPairing).not.toHaveBeenCalled()
+		expect(await (await withdraw("?expiresAt=1790000299999")).json()).toEqual({ cancelled: false })
+		expect((await (await fetch(`${base}/api/tunnel`)).json()).pairing).toEqual({ expiresAt: 1790000300000 })
+
+		const withdrawn = await withdraw("?expiresAt=1790000300000")
 		expect(withdrawn.status).toBe(200)
 		expect(await withdrawn.json()).toEqual({ cancelled: true })
 		expect((await (await fetch(`${base}/api/tunnel`)).json()).pairing).toBeUndefined()

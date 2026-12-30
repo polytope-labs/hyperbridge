@@ -8,7 +8,7 @@ import { offerFor } from "./amounts"
  * when the book itself says the fill loses.
  *
  * A same-asset order takes in what it pays out, so the difference is the margin. Any other
- * order sells its input into the open orders on the opposite side of its book that fill on the
+ * order sells its input into the live orders on the opposite side of its book that fill on the
  * same chain, nearest price first, each for no more than it has left. Input they have no room
  * for is counted as earning nothing, so an order with little left cannot vouch for a fill many
  * times its size. Null when nothing with any size left quotes the opposite side on that chain:
@@ -16,7 +16,7 @@ import { offerFor } from "./amounts"
  */
 export function bookMargin(params: {
 	order: LimitOrder
-	/** The operator's open limit orders. */
+	/** The operator's limit orders that still stand: the open ones, and those being posted again. */
 	open: readonly LimitOrder[]
 	/** What the fill takes in and pays out, at 1e18. */
 	input: bigint

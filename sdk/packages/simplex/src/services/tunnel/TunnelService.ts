@@ -11,8 +11,8 @@ import type {
 	TunnelStatusDto,
 } from "../server/dto"
 import { EmbeddedSshServer } from "./EmbeddedSshServer"
-import { DEVICE_LABEL_MAX, fingerprintOf, TunnelKeyStore, type StoredKey } from "./keys"
-import { encodePairingCode, PairingCodes } from "./pairing"
+import { DEVICE_LABEL_MAX, deviceKeyRefusal, fingerprintOf, TunnelKeyStore, type StoredKey } from "./keys"
+import { encodePairingCode, PAIRING_CODE_TTL_MS, PairingCodes } from "./pairing"
 
 // ssh2 is CommonJS: named imports resolve under vitest's transform but not in
 // the ESM binary, where Node cannot see them statically.
@@ -121,8 +121,8 @@ export interface TunnelControls {
 	 * issued before. Throws until the tunnel is connected.
 	 */
 	offerPairing(): TunnelPairingCodeDto
-	/** Withdraws the outstanding pairing code, if there is one. */
-	cancelPairing(): void
+	/** Withdraws the pairing code that lapses at `expiresAt`. False, leaving any other standing, when it is not out. */
+	cancelPairing(expiresAt: number): boolean
 }
 
 export interface TunnelServiceOptions {
@@ -208,6 +208,8 @@ export class TunnelService implements TunnelControls {
 	private relayFingerprint?: string
 	private connectedAt?: number
 	private lastError?: string
+	/** Why the last device to present the pairing code was not paired, when that was this side's doing. */
+	private pairingError?: string
 	private attempt = 0
 	private reconnectTimer?: NodeJS.Timeout
 	private stopped = false
@@ -323,6 +325,7 @@ export class TunnelService implements TunnelControls {
 			activeConnections: this.server.connections,
 			connection: this.connection(),
 			pairing: this.pairingCodes.outstanding(),
+			pairingError: this.pairingError,
 		}
 	}
 
@@ -384,6 +387,7 @@ export class TunnelService implements TunnelControls {
 
 	addDevice(label: string, publicKey: string): TunnelNewDeviceDto {
 		const device = this.keys.addDevice(label, publicKey)
+		this.pairingError = undefined
 		this.logger.info(
 			{ label: device.label, fingerprint: device.fingerprint },
 			"Paired a new device for remote access",
@@ -400,34 +404,41 @@ export class TunnelService implements TunnelControls {
 		}
 		const ui = this.opts.uiTarget()
 		const { token, expiresAt } = this.pairingCodes.issue()
+		this.pairingError = undefined
 		this.logger.info({ expiresAt }, "Issued a remote-access pairing code")
 		return {
 			expiresAt,
+			expiresInMs: PAIRING_CODE_TTL_MS,
 			code: encodePairingCode({ host, port, hostFingerprint, apiHost: ui.host, apiPort: ui.port }, token),
 		}
 	}
 
-	cancelPairing(): void {
-		this.pairingCodes.cancel()
+	cancelPairing(expiresAt: number): boolean {
+		return this.pairingCodes.withdraw(expiresAt)
 	}
 
 	/**
 	 * Spends the pairing code on a key that has just proved itself to the SSH
-	 * server, and authorizes it under the name the device gave for itself. Never
-	 * throws: it runs inside a login, where an exception would be the filler's.
+	 * server, and authorizes it under the name the device gave for itself. The
+	 * code is spent only once the key is stored, so a device can present it again
+	 * after a write that failed. Never throws: it runs inside a login, where an
+	 * exception would be the filler's.
 	 */
-	private redeemPairingCode(token: string, publicKey: string, name: string): boolean {
-		if (!this.pairingCodes.redeem(token)) return false
+	private redeemPairingCode(token: string, publicKey: string, name: string): boolean | "unstored" {
+		if (!this.pairingCodes.accepts(token)) return false
 		try {
 			const device = this.keys.addDevice(this.unusedLabel(name), publicKey)
+			this.pairingCodes.redeem(token)
+			this.pairingError = undefined
 			this.logger.info(
 				{ label: device.label, fingerprint: device.fingerprint, pairingCode: true },
 				"Paired a new device for remote access",
 			)
 			return true
 		} catch (err) {
-			this.logger.warn({ label: name, err }, "A pairing code was redeemed, but its key could not be stored")
-			return false
+			this.pairingError = `A device presented the pairing code, but its key could not be saved: ${err instanceof Error ? err.message : String(err)}`
+			this.logger.error({ label: name, err }, "Could not store the key of a device that presented the pairing code")
+			return "unstored"
 		}
 	}
 
@@ -522,12 +533,23 @@ export class TunnelService implements TunnelControls {
 			// embedded server counts a source by, so it has to be an address, and
 			// one without a zone: that names an interface on the far side's own
 			// machine, and may be any text of any length.
+			//
+			// It also has to be the device's own address. simplex-tunnel sends the
+			// peer it accepted, or behind a proxy the source in the PROXY header its
+			// `proxy_protocol_from` setting makes it read. A relay that sent a
+			// proxy's address would make every device one source, sharing one limit.
 			if (isIP(details.srcIP) === 0 || details.srcIP.includes("%")) return reject()
 			const channel: ClientChannel = accept()
 			this.server.inject(channel, { ip: details.srcIP, port: details.srcPort })
 		})
 
 		client.on("error", (err) => {
+			// A connection this side gave up fails as its socket goes, a moment after
+			// the status was cleared. That is no fault of remote access as it is now.
+			if (this.givenUp.has(client) || this.client !== client) {
+				this.logger.debug({ relay, err: err.message.slice(0, RELAY_TEXT_MAX) }, "Closed tunnel connection error")
+				return
+			}
 			// ssh2 gives an error a numeric code only when it stands for a
 			// DISCONNECT message. The text of one is the far side's to choose, and
 			// one can arrive before the host key has been checked, so it is not
@@ -634,6 +656,7 @@ export class TunnelService implements TunnelControls {
 		// A pairing code names the port this connection leased. Once that is gone
 		// the code leads nowhere, and the next connection may be to another relay.
 		this.pairingCodes.cancel()
+		this.pairingError = undefined
 		if (client) this.givenUp.add(client)
 		// destroy(), not end(): end() sends a DISCONNECT and then waits for the
 		// relay to close its half, and until it does every device session on the
@@ -647,8 +670,9 @@ export class TunnelService implements TunnelControls {
 }
 
 function toDeviceDto(
-	device: { fingerprint: string; label: string; addedAt: number },
+	device: { fingerprint: string; label: string; publicKey: string; addedAt: number },
 	connected: boolean,
 ): TunnelDeviceDto {
-	return { fingerprint: device.fingerprint, label: device.label, addedAt: device.addedAt, connected }
+	const canConnect = deviceKeyRefusal({ type: device.publicKey.split(" ")[0] }) === undefined
+	return { fingerprint: device.fingerprint, label: device.label, addedAt: device.addedAt, connected, canConnect }
 }

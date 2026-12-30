@@ -28,8 +28,10 @@ export function pairingLoginOf(username: string): { token: string; name: string 
 
 /**
  * The name a device gave for itself, as it is listed: whatever it sent is
- * shown in the dashboard and written to the log, so control characters go and
- * it is cut to the length a label typed in the dashboard may be. A name that
+ * shown in the dashboard and written to the log, so control characters and line
+ * breaks become spaces, and characters that draw nothing or reorder the text go:
+ * with them one device could be listed under what reads as another's name. It is
+ * cut to the length a label typed in the dashboard may be. A name that
  * cannot be read is no name, never a refusal: the code decides who pairs.
  */
 function deviceNameFrom(encoded: string): string {
@@ -40,7 +42,8 @@ function deviceNameFrom(encoded: string): string {
 		return UNNAMED_DEVICE
 	}
 	let name = ""
-	for (const char of decoded.replace(/\p{Cc}/gu, " ").trim()) {
+	const visible = decoded.replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, " ").replace(/\p{Cf}/gu, "")
+	for (const char of visible.trim()) {
 		if (name.length + char.length > DEVICE_LABEL_MAX) break
 		name += char
 	}
@@ -123,5 +126,12 @@ export class PairingCodes {
 	/** Withdraws the outstanding code, if there is one. */
 	cancel(): void {
 		this.pending = undefined
+	}
+
+	/** Withdraws the code that lapses at `expiresAt`. False, leaving any other standing, when it is not out. */
+	withdraw(expiresAt: number): boolean {
+		if (this.live()?.expiresAt !== expiresAt) return false
+		this.pending = undefined
+		return true
 	}
 }

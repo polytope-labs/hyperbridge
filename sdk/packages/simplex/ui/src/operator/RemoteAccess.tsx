@@ -137,72 +137,64 @@ export function RemoteAccess() {
 	// The optimistic switch position, and a badge that agrees with it.
 	const enabled = pendingEnabled ?? status.enabled
 	const state = pendingEnabled === undefined ? status.state : pendingEnabled ? "connecting" : "disabled"
-	// Under the desktop app remote access is simply on, so there is no switch to
-	// offer and the pairing card says how the relay is doing. One that the config
-	// turned off keeps its switch: it is the way back on.
-	const switchless = status.enabledByDefault === true && enabled
 	return (
 		<div className="tunnel-panel">
-			{switchless && !readOnly && !status.lastError ? null : (
-				<section className="card tunnel-card">
-					{switchless ? null : (
-						<div className="tunnel-relay">
-							<label className="chain-enable-toggle">
-								<input
-									type="checkbox"
-									aria-label="Remote access"
-									checked={enabled}
-									disabled={readOnly || isPending("toggle")}
-									onChange={(e) => {
-										const next = e.target.checked
-										setPendingEnabled(next)
-										void act(
-											async () => {
-												try {
-													const result = await api.put<
-														TunnelStatusDto & { persisted?: boolean }
-													>("/api/tunnel", { enabled: next })
-													setStatus(result)
-													// The running tunnel changed either way, but an unwritten
-													// config comes back as it was on the next start — and
-													// turning remote access off is when that matters most.
-													if (result.persisted === false) {
-														throw new Error(
-															`Remote access is ${next ? "on" : "off"} for this run only: the config file could not be written, so it reverts on restart.`,
-														)
-													}
-												} finally {
-													// Whatever the server said, or did not say, the switch
-													// goes back to following it.
-													setPendingEnabled(undefined)
-												}
-											},
-											next ? "Remote access enabled" : "Remote access disabled",
-											"toggle",
-										)
-									}}
-								/>
-								<span className="chain-enable-switch" aria-hidden="true" />
-								<span>{enabled ? "On" : "Off"}</span>
-							</label>
-							{/* Off is what the switch already says. */}
-							{state === "disabled" ? null : (
-								<span className={`badge ${STATE_BADGE[state]}`}>{STATE_LABEL[state]}</span>
-							)}
-						</div>
+			<section className="card tunnel-card">
+				<div className="tunnel-relay">
+					<label className="chain-enable-toggle">
+						<input
+							type="checkbox"
+							aria-label="Remote access"
+							checked={enabled}
+							disabled={readOnly || isPending("toggle")}
+							onChange={(e) => {
+								const next = e.target.checked
+								setPendingEnabled(next)
+								void act(
+									async () => {
+										try {
+											const result = await api.put<
+												TunnelStatusDto & { persisted?: boolean }
+											>("/api/tunnel", { enabled: next })
+											setStatus(result)
+											// The running tunnel changed either way, but an unwritten
+											// config comes back as it was on the next start — and
+											// turning remote access off is when that matters most.
+											if (result.persisted === false) {
+												throw new Error(
+													`Remote access is ${next ? "on" : "off"} for this run only: the config file could not be written, so it reverts on restart.`,
+												)
+											}
+										} finally {
+											// Whatever the server said, or did not say, the switch
+											// goes back to following it.
+											setPendingEnabled(undefined)
+										}
+									},
+									next ? "Remote access enabled" : "Remote access disabled",
+									"toggle",
+								)
+							}}
+						/>
+						<span className="chain-enable-switch" aria-hidden="true" />
+						<span>{enabled ? "On" : "Off"}</span>
+					</label>
+					{/* Off is what the switch already says. */}
+					{state === "disabled" ? null : (
+						<span className={`badge ${STATE_BADGE[state]}`}>{STATE_LABEL[state]}</span>
 					)}
-					{readOnly ? <p className="hint">Managed from the machine running Simplex.</p> : null}
+				</div>
+				{readOnly ? <p className="hint">Managed from the machine running Simplex.</p> : null}
 
-					{status.lastError ? (
-						<div className="operator-alert tunnel-alert">
-							<div>
-								<strong>Tunnel problem</strong>
-								<p>{status.lastError}</p>
-							</div>
+				{status.lastError ? (
+					<div className="operator-alert tunnel-alert">
+						<div>
+							<strong>Tunnel problem</strong>
+							<p>{status.lastError}</p>
 						</div>
-					) : null}
-				</section>
-			)}
+					</div>
+				) : null}
+			</section>
 
 			<section className="card tunnel-card">
 				<h2>
@@ -223,6 +215,12 @@ export function RemoteAccess() {
 									<small>
 										{device.connected ? (
 											<span className="tunnel-device-live">Connected</span>
+										) : null}
+										{device.canConnect === false ? (
+											<span className="tunnel-device-refused">
+												Cannot connect: its key is of a kind no longer accepted. Revoke it and
+												pair the device again.
+											</span>
 										) : null}
 										{device.addedAt ? <span>Paired {pairedOn(device.addedAt)}</span> : null}
 										<span className="mono" title={device.fingerprint}>
@@ -262,6 +260,7 @@ export function RemoteAccess() {
 				<section className="card tunnel-card">
 					<h2>Pair a device</h2>
 					<PillTabs options={PAIR_MODES} value={mode} onChange={setMode} ariaLabel="Pairing method" />
+					{status.pairingError ? <p className="error">{status.pairingError}</p> : null}
 					{mode === "device" ? (
 						<PairingCode status={status} reload={load} act={act} pending={isPending("pair")} />
 					) : (
@@ -282,6 +281,9 @@ export function RemoteAccess() {
 	)
 }
 
+/** Names the code to withdraw: another dashboard may have put one of its own in its place. */
+const withdrawalPath = (expiresAt: number) => `/api/tunnel/pairing?expiresAt=${expiresAt}`
+
 /**
  * The withdrawal `api.del` makes, marked to outlive the page that sends it: a
  * hidden page can be discarded, and one being closed is gone before an ordinary
@@ -289,8 +291,8 @@ export function RemoteAccess() {
  * the ones it sends, and the solver refuses a change that comes without
  * `X-Simplex-UI`.
  */
-function withdrawAsPageGoes(): Promise<Response> {
-	return fetch("/api/tunnel/pairing", {
+function withdrawAsPageGoes(expiresAt: number): Promise<Response> {
+	return fetch(withdrawalPath(expiresAt), {
 		method: "DELETE",
 		keepalive: true,
 		headers: { "Content-Type": "application/json", "X-Simplex-UI": "1" },
@@ -311,35 +313,42 @@ function withdrawAsPageGoes(): Promise<Response> {
  */
 function PairingCode(props: { status: TunnelStatusDto; reload: () => Promise<void>; act: Act; pending: boolean }) {
 	const { status, reload, act } = props
-	const [code, setCode] = useState<TunnelPairingCodeDto>()
+	// With when it arrived here: the solver's clock can differ from this one by more than a code lasts.
+	const [code, setCode] = useState<TunnelPairingCodeDto & { arrivedAt: number }>()
 	const [asked, setAsked] = useState(false)
 	const [qr, setQr] = useState<string>()
 	const [now, setNow] = useState(() => Date.now())
 	// Whether the operator can see the page. A code is asked for only while they can.
 	const [inFront, setInFront] = useState(() => document.visibilityState !== "hidden")
-	// Whether this tab has a code out to withdraw when it goes, or a request for one on its way.
-	const issued = useRef(false)
+	// The code this tab has out to withdraw when it goes, by when it lapses, and whether a request
+	// for one is on its way.
+	const issued = useRef<number>(undefined)
 	const asking = useRef(false)
 	// Whether the tab is open on a page the operator can see, for a request that is answered later.
 	const present = useRef(false)
 	// The withdrawals sent from here, and the answer to the last of them. The solver may take a
 	// withdrawal and a request for a code in either order, so a code is asked for only once the
-	// last withdrawal has been answered, and one that comes back after a later withdrawal went
-	// out is withdrawn again and not shown.
+	// last withdrawal has been answered. One still on its way when the operator leaves cannot be
+	// named yet: it counts as withdrawn, and is when it comes back, without being shown.
 	const withdrawals = useRef(0)
 	const withdrawn = useRef<Promise<unknown>>(Promise.resolve())
 	// A code names the port the relay leased, so there is none to show before then.
 	const connected = status.state === "connected"
 	// Gone from the status: used, lapsed, replaced by a newer code, or withdrawn
 	// because the tunnel dropped.
-	const shown = code && status.pairing?.expiresAt === code.expiresAt && now < code.expiresAt ? code : undefined
+	const leftMs = code ? code.expiresInMs - Math.max(0, now - code.arrivedAt) : 0
+	const shown = code && status.pairing?.expiresAt === code.expiresAt && leftMs > 0 ? code : undefined
 
 	// `leaving` is for a page that is hidden or going, where the request has to outlive it.
 	const withdraw = useCallback((leaving: boolean) => {
-		if (!issued.current && !asking.current) return
-		issued.current = false
+		const expiresAt = issued.current
+		if (expiresAt === undefined && !asking.current) return
 		withdrawals.current += 1
-		const sent: Promise<unknown> = leaving ? withdrawAsPageGoes() : api.del("/api/tunnel/pairing")
+		if (expiresAt === undefined) return
+		issued.current = undefined
+		const sent: Promise<unknown> = leaving
+			? withdrawAsPageGoes(expiresAt)
+			: api.del(withdrawalPath(expiresAt))
 		withdrawn.current = sent.catch(() => undefined)
 	}, [])
 	const show = useCallback(
@@ -356,16 +365,17 @@ function PairingCode(props: { status: TunnelStatusDto; reload: () => Promise<voi
 							await withdrawn.current
 							if (!stands()) continue
 							const next = await api.post<TunnelPairingCodeDto>("/api/tunnel/pairing")
-							issued.current = true
+							const arrivedAt = Date.now()
+							issued.current = next.expiresAt
 							// The status has to say the code is out before it is read against
 							// it, or the stale one would be taken to mean the code had lapsed.
 							if (stands()) await reload()
 							if (stands()) {
-								setCode(next)
+								setCode({ ...next, arrivedAt })
 								return
 							}
-							// A withdrawal that went out before the code came back may have missed it.
-							if (issued.current) withdraw(document.visibilityState === "hidden")
+							// The operator left before the code came back, so it has yet to be withdrawn.
+							if (issued.current !== undefined) withdraw(document.visibilityState === "hidden")
 						} while (present.current)
 					} finally {
 						asking.current = false
@@ -459,7 +469,7 @@ function PairingCode(props: { status: TunnelStatusDto; reload: () => Promise<voi
 			</PairPanel>
 		)
 	}
-	const left = Math.ceil((shown.expiresAt - now) / 1000)
+	const left = Math.ceil(leftMs / 1000)
 	return (
 		<PairPanel title="Scan to pair" qr={qr}>
 			<p className="hint">

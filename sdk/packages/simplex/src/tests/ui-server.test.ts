@@ -1208,18 +1208,24 @@ describe("UiServer (operator mode)", () => {
 			const { send } = await creating((request) => service.create(request))
 			const request = { ...CREATE_REQUEST, requestId: "request-0005" }
 
+			// Answered with the order that exists and why it is not on the book.
 			const first = await send(request)
-			expect(first.status).toBe(500)
-			expect(await store.list()).toHaveLength(1)
+			expect(first.status).toBe(202)
+			const answer = await first.json()
+			const [stored] = await store.list()
+			expect(answer).toEqual({
+				order: JSON.parse(JSON.stringify(stored)),
+				result: { kind: "failed", code: "REQUEST_FAILED", message: "the signer did not answer", retryable: true },
+			})
 
-			// The same failure again, and nothing new stored.
+			// The same answer again, and nothing new stored.
 			const again = await send(request)
-			expect(again.status).toBe(500)
-			expect(await again.json()).toEqual(await first.json())
+			expect(again.status).toBe(202)
+			expect(await again.json()).toEqual(answer)
 			expect(await store.list()).toHaveLength(1)
 
 			// Without the id there is nothing to tell the two apart, and each is stored.
-			expect((await send(CREATE_REQUEST)).status).toBe(500)
+			expect((await send(CREATE_REQUEST)).status).toBe(202)
 			expect(await store.list()).toHaveLength(2)
 		})
 
@@ -1251,19 +1257,38 @@ describe("UiServer (operator mode)", () => {
 			expect(await orderOf(request)).toBe("order-2")
 		})
 
-		it("remembers 256 creates and drops the oldest for the next", async () => {
-			const create = numbered()
-			const { orderOf } = await creating(create)
+		it("remembers every create still being handled or answered in the last ten minutes, however many follow", async () => {
+			let finish: (answer: unknown) => void = () => {}
+			const others = numbered()
+			const create = vi.fn((request: CreateLimitOrderRequest) =>
+				create.mock.calls.length === 1
+					? new Promise<unknown>((resolve) => {
+							finish = resolve
+						})
+					: others(request),
+			)
+			const { send, orderOf } = await creating(create)
+			const repeats = repeatsAnswered()
 			const named = (n: number) => ({ ...CREATE_REQUEST, requestId: `request-${String(n).padStart(4, "0")}` })
 
-			for (let n = 1; n <= 257; n++) expect(await orderOf(named(n))).toBe(`order-${n}`)
+			const slow = send(named(0))
+			await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(1))
+			for (let n = 1; n <= 300; n++) expect(await orderOf(named(n))).toBe(`order-${n}`)
 
-			// The newest 256 are answered from memory.
-			expect(await orderOf(named(2))).toBe("order-2")
-			expect(await orderOf(named(257))).toBe("order-257")
-			expect(create).toHaveBeenCalledTimes(257)
-			// The first was dropped to make room for the last, so it runs again.
-			expect(await orderOf(named(1))).toBe("order-258")
+			// The one that is stuck is waited for and not run a second time.
+			const again = send(named(0))
+			await repeats(1)
+			finish(posted("slow"))
+			for (const res of await Promise.all([slow, again])) expect(await res.json()).toEqual(posted("slow"))
+			expect(await orderOf(named(1))).toBe("order-1")
+			expect(await orderOf(named(300))).toBe("order-300")
+			expect(create).toHaveBeenCalledTimes(301)
+
+			// Once they have lapsed the next create clears them out.
+			const now = Date.now()
+			vi.spyOn(Date, "now").mockReturnValue(now + 10 * 60 * 1000)
+			expect(await orderOf(named(301))).toBe("order-301")
+			expect((server as unknown as { creates: Map<string, unknown> }).creates.size).toBe(1)
 		})
 	})
 

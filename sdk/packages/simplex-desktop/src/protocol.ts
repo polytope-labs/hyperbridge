@@ -142,8 +142,10 @@ export async function handleSimplexProtocol(
 		uiDistDir: string
 		desktopVersion?: string
 		onSolverStop?: () => void
-		/** True while the endpoint is known to be answered by something that is not this profile's solver. */
+		/** True unless the latest probe proved that this profile's solver is on the endpoint. */
 		solverUnproven?: () => boolean
+		/** Probes the endpoint afresh. Asked before each request that can change something or carry a secret. */
+		proveSolver?: () => Promise<boolean>
 		access?: { isUnlocked(): boolean; handle(request: Request): Promise<Response> }
 		update?: DesktopUpdateControl
 	},
@@ -159,7 +161,9 @@ export async function handleSimplexProtocol(
 		if (locked) return json({ error: "Unlock Simplex to continue" }, 423)
 		// Rejected like a socket that cannot be reached, and not answered with a status: an HTTP
 		// error closes an EventSource for good, while a failed request leaves Chromium retrying.
-		if (options.solverUnproven?.())
+		const reads = request.method === "GET" || request.method === "HEAD"
+		const proved = !reads && options.proveSolver ? await options.proveSolver() : !options.solverUnproven?.()
+		if (!proved)
 			throw new Error("The Simplex endpoint has not proved it is this profile's solver")
 		const response = await proxyToSimplex(request, options.socketPath, undefined, options.desktopVersion)
 		if (request.method === "POST" && url.pathname === "/api/stop" && response.ok) options.onSolverStop?.()

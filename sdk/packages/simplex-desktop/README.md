@@ -201,9 +201,8 @@ Desktop Simplex serves the dashboard only on its Unix socket or Windows named pi
 launch command never supplies `--ui`, so no configuration change can make the desktop solver open a
 TCP listener. The remote access tunnel opens none either: its connections are outbound and their
 authenticated channels are injected directly into the socket-backed UI server. Under the desktop app
-the tunnel is on from the first start, with no switch in its panel, and is off only when the saved
-config has `enabled = false` under `[simplex.tunnel]`; the panel then shows the switch that turns it
-back on.
+the tunnel is on from the first start, and is off only when the saved config has `enabled = false`
+under `[simplex.tunnel]`. The switch in its panel turns it off and back on.
 
 The renderer is sandboxed, has context isolation and web security enabled, and has no Node
 integration, preload bridge, IPC API, or webview support. Production builds disable DevTools. A
@@ -224,10 +223,11 @@ time. A solver from an older version sends no proof and is accepted only on a so
 current user owns. A Windows named pipe has no owner to check, so there it is refused, and the error
 says to end the old solver process. An endpoint that fails these checks is reported as occupied: the
 shell does not attach to it and starts nothing over it, and the status poll shows a running solver
-that stops passing them as unreachable. While the latest poll finds such an endpoint answering, the
-shell forwards none of the window's `/health` and `/api/*` requests to it, and they fail as they do
-when no solver is running. The checks run when the shell attaches and at each status poll, not on
-every request the window makes.
+that stops passing them as unreachable. Unless the latest probe passed the checks, the shell forwards
+none of the window's `/health` and `/api/*` requests, and they fail as they do when no solver is
+running; an endpoint that stalls or drops the probe has not passed. The checks run when the shell
+attaches, at each status poll, and again just before each request that is not a `GET` or `HEAD`. The
+request then goes over a connection of its own, so an endpoint replaced in between is not caught.
 
 Desktop encrypts `filler-config.toml` with AES-256-GCM using a random 256-bit key.
 Password profiles retain version 2 `desktop-vault.json` records with a scrypt password wrapper.

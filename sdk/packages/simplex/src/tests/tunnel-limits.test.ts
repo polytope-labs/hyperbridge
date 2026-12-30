@@ -269,8 +269,17 @@ describe("EmbeddedSshServer limits", { timeout: 30_000 }, () => {
 			"203.0.113.8",
 			"unknown",
 		])
-		// The connections that have not logged in, likewise.
-		expect(read(serve({ maxUnauthenticatedPerSource: 1 }))).toEqual(firstFromEachSource)
+		// The connections that have not logged in, likewise: one is left from each source.
+		const capped = serve({ maxUnauthenticatedPerSource: 1 })
+		expect(read(capped)).toEqual(addresses.map(() => true))
+		const { pendingBySource } = capped as unknown as { pendingBySource: Map<string, number> }
+		expect(Object.fromEntries(pendingBySource)).toEqual({
+			"2001:db8:0:1::/64": 1,
+			"2001:db8:0:2::/64": 1,
+			"203.0.113.7": 1,
+			"203.0.113.8": 1,
+			unknown: 1,
+		})
 
 		// Failed logins: one from an address puts its whole network over the
 		// limit, and leaves the network beside it alone.
@@ -284,7 +293,7 @@ describe("EmbeddedSshServer limits", { timeout: 30_000 }, () => {
 		expect(unhurried.serverSide.destroyed).toBe(false)
 	})
 
-	it("caps the connections that have not logged in, in total and for one source", async () => {
+	it("caps the connections that have not logged in, in total and for one source, giving up the oldest", async () => {
 		const device = generateKeyPair()
 		const fingerprint = fingerprintOfKeyText(device.public)
 		const server = serve({
@@ -297,26 +306,90 @@ describe("EmbeddedSshServer limits", { timeout: 30_000 }, () => {
 		const a2 = offer(server, "203.0.113.1")
 		expect(a1.unread()).toBe(false)
 		expect(a2.unread()).toBe(false)
-		// Two from one source are waiting to log in, which is that source's share.
-		expect(offer(server, "203.0.113.1").unread()).toBe(true)
+		const waiting = () => (server as unknown as { pending: Set<unknown> }).pending.size
+		// Two from one source are waiting to log in, which is that source's share, so
+		// its next takes the place of its own oldest.
+		const a3 = offer(server, "203.0.113.1")
+		expect([a1.unread(), a2.unread(), a3.unread()]).toEqual([true, false, false])
 		const b1 = offer(server, "203.0.113.2")
-		expect(b1.unread()).toBe(false)
-		// Three are waiting in all, so a source with none of its own is refused too.
-		expect(offer(server, "203.0.113.3").unread()).toBe(true)
+		expect([a2.unread(), b1.unread()]).toEqual([false, false])
+		// Three are waiting in all, so the oldest of them goes for a source with none.
+		const c1 = offer(server, "203.0.113.3")
+		expect([a2.unread(), a3.unread(), b1.unread(), c1.unread()]).toEqual([true, false, false, false])
+		expect(waiting()).toBe(3)
 
 		// A connection that closes gives its place back.
-		a1.clientSide.destroy()
-		await waitFor(() => a1.serverSide.destroyed)
-		await waitFor(() => !offer(server, "203.0.113.3").unread())
+		b1.clientSide.destroy()
+		a3.clientSide.destroy()
+		await waitFor(() => waiting() === 1)
 
 		// So does one that logs in: the cap is on strangers, not on sessions.
-		b1.clientSide.destroy()
-		a2.clientSide.destroy()
-		await waitFor(() => (server as unknown as { pending: Set<unknown> }).pending.size === 1)
 		const sessions = [dial(server, { privateKey: device.private }), dial(server, { privateKey: device.private })]
 		for (const session of sessions) expect(await session.ready).toBe(true)
-		expect((server as unknown as { pending: Set<unknown> }).pending.size).toBe(1)
+		expect(waiting()).toBe(1)
 		expect(offer(server, "203.0.113.4").unread()).toBe(false)
+		expect(c1.unread()).toBe(false)
+	})
+
+	it("lets a paired device in while strangers hold every place", async () => {
+		const device = generateKeyPair()
+		const fingerprint = fingerprintOfKeyText(device.public)
+		const server = serve({ isAuthorized: (fp) => fp === fingerprint })
+		const log = captureLog()
+		for (let i = 0; i < 64; i++) expect(offer(server, `203.0.113.${i % 8}`).unread()).toBe(false)
+		expect(await dial(server, { ip: "198.51.100.1", privateKey: device.private }).ready).toBe(true)
+		const dropping = "Too many tunnel connections have not logged in; dropping the oldest for newer ones"
+		expect(log.at("warn", dropping)).toMatchObject([{ source: "203.0.113.0", dropped: 1 }])
+	})
+
+	it("holds a source a device has logged in from to its own limits only, until it is forgotten", async () => {
+		let clock = 1_000_000
+		const device = generateKeyPair()
+		const fingerprint = fingerprintOfKeyText(device.public)
+		const server = serve({
+			isAuthorized: (fp) => fp === fingerprint,
+			maxUnauthenticated: 1,
+			streamBurst: 2,
+			streamsPerSecond: 0,
+			streamBurstPerSource: 3,
+			streamsPerSecondPerSource: 0,
+			maxTrustedSources: 1,
+			trustedSourceMs: 60_000,
+			now: () => clock,
+		})
+		const home = "198.51.100.1"
+		expect(await dial(server, { ip: home, privateKey: device.private }).ready).toBe(true)
+		const stranger = offer(server, "203.0.113.1")
+		expect(stranger.unread()).toBe(false)
+		// The pace and the places for everyone are used up.
+		expect(offer(server, "203.0.113.2").unread()).toBe(true)
+
+		const back = offer(server, home)
+		expect(back.unread()).toBe(false)
+		// It took nobody's place, and nobody's turn but its own, of which it has one left.
+		expect(stranger.unread()).toBe(false)
+		clock += 59_999
+		expect(offer(server, home).unread()).toBe(false)
+		expect(offer(server, home).unread()).toBe(true)
+
+		clock += 1
+		const table = server as unknown as { isTrusted(source: string): boolean; trust(source: string): void }
+		expect(table.isTrusted(home)).toBe(false)
+		// Only so many are remembered, the latest to log in first.
+		table.trust(home)
+		table.trust("198.51.100.2")
+		expect([table.isTrusted(home), table.isTrusted("198.51.100.2")]).toEqual([false, true])
+	})
+
+	it("gives a stream that never says it speaks SSH much less time than one that does", async () => {
+		const server = serve({ identTimeoutMs: 100, authTimeoutMs: 60_000 })
+		const silent = offer(server, "203.0.113.1")
+		const halfway = offer(server, "203.0.113.2")
+		halfway.clientSide.write("SSH-2.0-slow")
+		const { serverSide: introduced } = await connectionFrom(server, "203.0.113.3")
+		await waitFor(() => silent.unread() && halfway.unread(), 2000)
+		await settle(150)
+		expect(introduced.destroyed).toBe(false)
 	})
 
 	it("reads nothing while nobody could log in", async () => {

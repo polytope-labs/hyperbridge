@@ -26,15 +26,19 @@ Read from the source and exercised by `src/tests/tunnel.test.ts` and
    destroys it unread when:
    - streams arrive faster than the pace: a burst of 120 then 10 a second in all, a burst of 60
      then 1 a second from one source (an IPv4 address, or the first 64 bits of an IPv6 address);
-   - 64 connections, or 8 from that source, are open and have not logged in;
    - `TunnelService.reachable()` is false: no device is paired, no pairing code is out, and no
      device was revoked in the last ten minutes.
+
+   When 64 connections, or 8 from that source, are open and have not logged in, the oldest is closed
+   for the new one. A source a device logged in from in the last 24 hours skips the two limits on all
+   sources together.
 
    A stream that is read is wrapped in a `TunnelStream` and handed to `Server.injectSocket`. The
    wrapper carries `remoteAddress`/`remotePort` from the relay's originator fields, and this side
    can close it without waiting for the far side. No local port is ever opened.
-5. `EmbeddedSshServer` offers the same three key exchanges and no compression. A connection has 30s
-   to log in, and a second key exchange before login ends it. `authentication` in `onConnection`:
+5. `EmbeddedSshServer` offers the same three key exchanges and no compression. A connection has 5s
+   to send its identification line and 30s to log in, and a second key exchange before login ends
+   it. `authentication` in `onConnection`:
    - accepts only `publickey`, with a key a device may use (`deviceKeyRefusal`: ed25519, or ECDSA
      over nistp256, nistp384 or nistp521; never RSA or DSA);
    - looks the fingerprint up in `authorized_keys` on every attempt (so revocation is immediate)
@@ -44,8 +48,8 @@ Read from the source and exercised by `src/tests/tunnel.test.ts` and
      count;
    - considers a key that is not in `authorized_keys` only when its user name is `pair:<token>` or
      `pair:<token>:<name>` and `PairingCodes.accepts` the token. Once its signature verifies,
-     `redeem` spends the code, `TunnelKeyStore.addDevice` authorizes the key under the name the
-     device gave (`pairingLoginOf`: percent-decoded, one line, at most 64 characters, `unnamed
+     `TunnelKeyStore.addDevice` authorizes the key, then `redeem` spends the code. The name is the one
+     the device gave (`pairingLoginOf`: percent-decoded, one line, at most 64 characters, `unnamed
      device` when there is none; numbered when a paired device already has it), and the same
      login continues. A key that is already paired and presents the code withdraws it.
 
@@ -77,7 +81,7 @@ Read from the source and exercised by `src/tests/tunnel.test.ts` and
      the ten minutes of step 4, so its next login is refused and not dropped unread.
    - `POST /api/tunnel/pairing` calls `TunnelService.offerPairing`, which issues a one-time code
      (`PairingCodes`: in memory, five minutes, one outstanding) and returns the QR text from
-     `encodePairingCode`. `DELETE` withdraws it, as do the tunnel dropping and a paired device
+     `encodePairingCode`. `DELETE` withdraws the one its `expiresAt` names, as do the tunnel dropping and a paired device
      presenting it. `status().pairing` carries its expiry, never the token.
 
    `RemoteAccess.tsx` polls the status every 3s while the sheet is open, and every second while the

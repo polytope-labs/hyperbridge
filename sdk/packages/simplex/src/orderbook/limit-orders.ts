@@ -933,6 +933,8 @@ export class LimitOrderService {
 		for (const entry of entries) {
 			const owner = owners.get(entry.commitment.toLowerCase())
 			if (!owner) {
+				// The rows were read as the walk began, so an entry posted during it is not theirs yet.
+				if (await this.mayOwn(entry.commitment, now)) continue
 				this.logger.warn({ commitment: entry.commitment }, "Orderbook entry no limit order here owns; cancelling it")
 				await this.withdraw(entry.commitment)
 				report.cancelled++
@@ -970,10 +972,15 @@ export class LimitOrderService {
 			// entry behind one liability, which is worse than waiting a cycle.
 			if (sinceMs(order.updatedAt, now) < POST_GRACE_MS) continue
 
-			this.logger.warn({ id: order.id }, "Limit order has no entry on the orderbook; posting it again")
 			try {
+				// Read again: a repost during the walk leaves the entry that was listed gone and another up.
+				const current = await this.store.get(order.id)
+				if (!current || current.commitment !== order.commitment) continue
+				if (sinceMs(current.updatedAt, now) < POST_GRACE_MS) continue
+
+				this.logger.warn({ id: order.id }, "Limit order has no entry on the orderbook; posting it again")
 				// Without the cancel `repost` leads with: the entry is already gone.
-				const posted = await this.repost({ ...order, commitment: null })
+				const posted = await this.repost({ ...current, commitment: null })
 				// Counted on a posting that landed, not on the attempt: `repost` also
 				// retires an order that has expired and reports a refusal on the row.
 				if (posted?.commitment) report.reposted++
@@ -1226,6 +1233,18 @@ export class LimitOrderService {
 			this.store.list({ status: "resizing" }),
 		])
 		return [...open, ...resizing]
+	}
+
+	/**
+	 * Whether a live row holds `commitment` now, or has a posting in flight that may turn out to be
+	 * it: the orderbook lists an entry before its answer has been written to the row.
+	 */
+	private async mayOwn(commitment: HexString, now: Date): Promise<boolean> {
+		return (await this.live()).some((order) => {
+			if (order.commitment?.toLowerCase() === commitment.toLowerCase()) return true
+			const posting = !isLocal(order) && (!order.commitment || order.status === "resizing")
+			return posting && sinceMs(order.updatedAt, now) < POST_GRACE_MS
+		})
 	}
 
 	/** Every entry the orderbook holds for this solver, walked to the last page. */

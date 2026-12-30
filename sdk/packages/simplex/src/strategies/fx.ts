@@ -806,9 +806,16 @@ export class FXFiller implements FillerStrategy {
 					// limit order's rate is then taken as the operator's word that it pays.
 					let marginNetUsd: Decimal | null = null
 					if (partialFill || feesFallShort) {
+						// A `resizing` order is between two postings and still the operator's quote. Without
+						// it the nearest price can be missing, and the margin reads as unknown or generous.
+						// Both reads start together, so an order changing status is in one of them.
+						const live = await Promise.all([
+							this.limitOrders!.open(),
+							this.limitOrders!.list({ status: "resizing" }),
+						])
 						const margin = bookMargin({
 							order: candidate.order,
-							open: openOrders,
+							open: live.flat(),
 							input: toScaled(settlement.released, inputDecimals),
 							paid: toScaledUp(settlement.paid, outputDecimals),
 						})

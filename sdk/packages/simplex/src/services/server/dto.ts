@@ -320,6 +320,8 @@ export interface TunnelDeviceDto {
 	addedAt: number
 	/** Whether a session that logged in with this key is open right now. */
 	connected: boolean
+	/** False for a kind of key no device may log in with any more, such as RSA. Such a device can only be revoked. */
+	canConnect: boolean
 }
 
 /** GET /api/tunnel */
@@ -327,7 +329,7 @@ export interface TunnelStatusDto {
 	enabled: boolean
 	/**
 	 * True under the desktop app, where remote access is on unless the config
-	 * turns it off. The dashboard then offers no switch while it is on.
+	 * turns it off.
 	 */
 	enabledByDefault?: boolean
 	state: TunnelState
@@ -358,6 +360,11 @@ export interface TunnelStatusDto {
 	 * expired, or when the tunnel drops.
 	 */
 	pairing?: { expiresAt: number }
+	/**
+	 * Why the last device to present the pairing code could not be paired, when its
+	 * key could not be saved. The code still stands. Gone with the next code or device.
+	 */
+	pairingError?: string
 	/** True when this status was read through the tunnel, where remote access cannot be changed. */
 	readOnly?: boolean
 }
@@ -387,8 +394,10 @@ export interface TunnelNewDeviceDto {
  * key is typed or shown anywhere.
  */
 export interface TunnelPairingCodeDto {
-	/** Unix milliseconds after which the code pairs nothing. */
+	/** Unix milliseconds after which the code pairs nothing. Also what `DELETE` names the code by. */
 	expiresAt: number
+	/** How long the code had left when it was issued, for a countdown on a clock that is not the solver's. */
+	expiresInMs: number
 	/**
 	 * The text to show as a QR code: where the solver is reached, its host key
 	 * fingerprint, and a token that pairs one key, once. Returned here only.

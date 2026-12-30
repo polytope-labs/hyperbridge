@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import ssh2, { type ParsedKey } from "ssh2"
+import ssh2 from "ssh2"
 
 // ssh2 is CommonJS: named imports resolve under vitest's transform but not in
 // the ESM binary, where Node cannot see them statically.
@@ -87,7 +87,7 @@ export const ACCEPTED_DEVICE_KEYS = "ssh-ed25519, ecdsa-sha2-nistp256, ecdsa-sha
  * or ECDSA. ssh2 also reads RSA and DSA keys, and neither opens the dashboard,
  * whatever its length.
  */
-export function deviceKeyRefusal(key: ParsedKey): string | undefined {
+export function deviceKeyRefusal(key: { type: string }): string | undefined {
 	switch (key.type) {
 		case "ssh-ed25519":
 		case "ecdsa-sha2-nistp256":
@@ -111,6 +111,8 @@ export function deviceKeyRefusal(key: ParsedKey): string | undefined {
  */
 export class TunnelKeyStore {
 	readonly dir: string
+	/** The devices as last read, and the state of the file they were read from. */
+	private cached?: { version: string; devices: DeviceRecord[] }
 
 	constructor(dataDir: string) {
 		this.dir = join(dataDir, "tunnel")
@@ -127,25 +129,29 @@ export class TunnelKeyStore {
 		return this.loadOrCreate("host_key", "simplex host key")
 	}
 
-	devices(): DeviceRecord[] {
-		return this.readDevices()
-	}
-
 	/**
-	 * Whether any device is paired. Asked for every stream the tunnel hands
-	 * over, so it stops at the first key it can read.
+	 * The paired devices in file order. Asked for every stream, login attempt and
+	 * channel of the tunnel, on the event loop that fills orders, so the file is
+	 * read again only once it has changed, by this store or by hand.
 	 */
-	hasDevices(): boolean {
-		return this.readDevices(1).length > 0
+	devices(): readonly DeviceRecord[] {
+		const path = join(this.dir, "authorized_keys")
+		// Taken before the read: a change that lands between the two is read next time.
+		const stat = statSync(path, { bigint: true, throwIfNoEntry: false })
+		if (!stat) return []
+		const version = `${stat.ino}:${stat.size}:${stat.mtimeNs}`
+		if (this.cached?.version !== version) this.cached = { version, devices: this.readDevices(path) }
+		return this.cached.devices
 	}
 
-	/** The paired devices in file order, at most `limit` of them. */
-	private readDevices(limit = Number.POSITIVE_INFINITY): DeviceRecord[] {
-		const path = join(this.dir, "authorized_keys")
-		if (!existsSync(path)) return []
+	/** Whether any device is paired. */
+	hasDevices(): boolean {
+		return this.devices().length > 0
+	}
+
+	private readDevices(path: string): DeviceRecord[] {
 		const records: DeviceRecord[] = []
 		for (const raw of readFileSync(path, "utf8").split("\n")) {
-			if (records.length >= limit) break
 			const line = raw.trim()
 			if (!line || line.startsWith("#")) continue
 			const [type, blob, ...comment] = line.split(/\s+/)
@@ -247,6 +253,7 @@ export class TunnelKeyStore {
 		const tmp = `${path}.${process.pid}.tmp`
 		writeFileSync(tmp, content, { mode: 0o600 })
 		renameSync(tmp, path)
+		if (name === "authorized_keys") this.cached = undefined
 	}
 }
 

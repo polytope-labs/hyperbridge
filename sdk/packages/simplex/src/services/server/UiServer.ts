@@ -325,9 +325,6 @@ const CREATE_REQUEST_ID = /^[A-Za-z0-9_-]{8,64}$/
 /** How long a create that named itself is remembered once it has been answered. */
 const CREATE_MEMORY_MS = 10 * 60 * 1000
 
-/** How many such creates are remembered at once. The oldest is dropped first. */
-const CREATE_MEMORY_MAX = 256
-
 /** One limit-order create that named itself with a `requestId`. */
 interface RememberedCreate {
 	/** What the create came to, shared with every repeat. Pending while it is being handled. */
@@ -1378,8 +1375,15 @@ export class UiServer {
 			const tunnel = this.operator!.tunnel
 			if (!tunnel) return sendJson(res, 404, { error: "Remote access is not available in this filler" })
 			if (method === "DELETE") {
-				tunnel.cancelPairing()
-				return sendJson(res, 200, { cancelled: true })
+				// Another dashboard may have replaced the caller's code with one it is showing, so
+				// the request says which code it means, and any other is left standing.
+				const expiresAt = Number(
+					new URL(req.url ?? "/", "http://localhost").searchParams.get("expiresAt") ?? Number.NaN,
+				)
+				if (!Number.isSafeInteger(expiresAt)) {
+					return sendJson(res, 400, { error: "expiresAt must name the pairing code to withdraw" })
+				}
+				return sendJson(res, 200, { cancelled: tunnel.cancelPairing(expiresAt) })
 			}
 			if (method !== "POST") return sendJson(res, 405, { error: "Method not allowed" })
 			// A code names the port the relay leased, so there is none to give before
@@ -1499,7 +1503,8 @@ export class UiServer {
 	/**
 	 * Runs one limit-order operation and maps its failures onto status codes: an
 	 * operator mistake is a 400, an orderbook that could not be reached is a 502,
-	 * and an operation resolving null is a 404.
+	 * and an operation resolving null is a 404. A create that stored its order and then failed to
+	 * post it is a 202 with that order, which reconciliation posts later.
 	 */
 	private async handleLimitOrders(res: ServerResponse, run: () => Promise<unknown>): Promise<void> {
 		try {
@@ -1507,6 +1512,13 @@ export class UiServer {
 			if (payload === null || payload === undefined) return sendJson(res, 404, { error: "Not found" })
 			return sendJson(res, 200, payload)
 		} catch (err) {
+			const order = orderStoredBefore(err)
+			if (order) {
+				this.logger.warn({ id: order.id, err }, "Limit order stored, but it could not be posted yet")
+				const message = err instanceof Error ? err.message : String(err)
+				const result = { kind: "failed", code: "REQUEST_FAILED", message, retryable: true } as const
+				return sendJson(res, 202, { order, result } satisfies PostedLimitOrder)
+			}
 			if (err instanceof LimitOrderValidationError) return sendJson(res, 400, { error: err.message })
 			if (err instanceof OrderbookRequestError) return sendJson(res, 502, { error: err.message })
 			throw err
@@ -1559,15 +1571,14 @@ export class UiServer {
 			return earlier.outcome
 		}
 
+		// Only what has lapsed is dropped, however many there are: forgetting one sooner would let its
+		// repeat store a second order. Each stands for an order in the store, which holds far more.
+		for (const [held, { answeredAt }] of this.creates) {
+			if (answeredAt !== undefined && Date.now() - answeredAt >= CREATE_MEMORY_MS) this.creates.delete(held)
+		}
 		const outcome = this.operator!.limitOrders.create(order)
 		const remembered: RememberedCreate = { outcome }
-		// Deleted first so that the key moves to the newest end: entries are dropped from the oldest.
-		this.creates.delete(key)
 		this.creates.set(key, remembered)
-		if (this.creates.size > CREATE_MEMORY_MAX) {
-			const oldest = this.creates.keys().next().value
-			if (oldest !== undefined) this.creates.delete(oldest)
-		}
 		const answered = (stored: boolean) => {
 			remembered.answeredAt = Date.now()
 			if (!stored && this.creates.get(key) === remembered) this.creates.delete(key)

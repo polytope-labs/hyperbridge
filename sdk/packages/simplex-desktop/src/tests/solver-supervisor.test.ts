@@ -4,8 +4,9 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createServer as createNetServer } from "node:net"
 import { afterEach, describe, expect, it, vi } from "vitest"
-import type { SolverEndpoint } from "../daemon"
+import { probeHealth, type SolverEndpoint } from "../daemon"
 import { socketPathFor } from "../desktop-paths"
+import { handleSimplexProtocol } from "../protocol"
 import { routeOf, socketProver } from "./helpers/socket-proof"
 import {
 	depositsNeedConfirming,
@@ -156,8 +157,8 @@ describe("solver supervision", () => {
 			})
 			supervisor.setStatus({ state: "running" })
 			await expect(supervisor.pollNow()).resolves.toMatchObject({ state: "unreachable" })
-			// An answer that never arrived says nothing about who is answering.
-			expect(supervisor.endpointUnproven).toBe(false)
+			// A health answer that never arrived proves nothing. One that did still holds when the status fails.
+			expect(supervisor.endpointUnproven).toBe(brokenPath === "/health")
 			interrupt = false
 			await expect(supervisor.pollNow()).resolves.toMatchObject({ state: "running", version: "0.17.4" })
 		},
@@ -205,26 +206,76 @@ describe("solver supervision", () => {
 		expect(onChange).toHaveBeenLastCalledWith(unproven, expect.objectContaining({ state: "running" }))
 	})
 
-	it("holds an endpoint unproven only while the latest probe says so", async () => {
+	it("lets nothing through to an endpoint that stalls the probe instead of answering it", async () => {
+		const directory = mkdtempSync(join(tmpdir(), "simplex-impostor-"))
+		const socketPath = socketPathFor(directory)
+		const seen: string[] = []
+		const impostor = createServer((request, response) => {
+			seen.push(routeOf(request.url))
+			if (routeOf(request.url) !== "/health") response.end('{"mode":"init"}')
+		})
+		await listen(impostor, socketPath)
+		cleanups.push(async () => {
+			impostor.closeAllConnections()
+			await close(impostor)
+			rmSync(directory, { recursive: true, force: true })
+		})
+		const endpoint = { socketPath, dataDir: directory }
+		const supervisor = new SolverSupervisor({
+			endpoint,
+			onChange() {},
+			prove: () => probeHealth(endpoint, { timeoutMs: 50 }),
+		})
+		const send = (method: string) =>
+			handleSimplexProtocol(new Request("simplex://local/api/setup/save", { method }), {
+				socketPath,
+				uiDistDir: directory,
+				solverUnproven: () => supervisor.endpointUnproven,
+				proveSolver: () => supervisor.proveNow(),
+			})
+
+		await expect(send("GET")).rejects.toThrow(/has not proved/)
+		await expect(supervisor.pollNow()).resolves.toMatchObject({ state: "unreachable", unproven: true })
+		expect(supervisor.endpointUnproven).toBe(true)
+		await expect(send("GET")).rejects.toThrow(/has not proved/)
+		await expect(send("POST")).rejects.toThrow(/has not proved/)
+		expect(new Set(seen)).toEqual(new Set(["/health"]))
+	})
+
+	it("proves the endpoint afresh on request, whatever the last poll found", async () => {
+		const server = await fixture()
+		const supervisor = new SolverSupervisor({ endpoint: server.endpoint, onChange() {} })
+		await expect(supervisor.proveNow()).resolves.toBe(true)
+		expect(supervisor.endpointUnproven).toBe(false)
+
+		// Another listener has the address now: it does not hold the secret in the data directory.
+		socketProver(server.endpoint.dataDir)
+		await expect(supervisor.proveNow()).resolves.toBe(false)
+		expect(supervisor.endpointUnproven).toBe(true)
+	})
+
+	it("holds an endpoint unproven unless the latest probe proved it", async () => {
 		const answers: SolverStatus[] = [
 			{ state: "unreachable", detail: "not the solver", unproven: true },
-			{ state: "unreachable", detail: "no answer" },
-			{ state: "unreachable", detail: "not the solver", unproven: true },
+			{ state: "starting" },
 			{ state: "stopped", detail: "absent" },
-			{ state: "unreachable", detail: "not the solver", unproven: true },
 			{ state: "running" },
+			// Proved by its health answer, and slow with its status.
+			{ state: "unreachable", detail: "/api/status returned 500" },
+			{ state: "stopping" },
 		]
 		const supervisor = new SolverSupervisor({
 			endpoint: unused,
 			onChange() {},
 			probe: async () => answers.shift()!,
 		})
+		expect(supervisor.endpointUnproven).toBe(true)
 		const seen: boolean[] = []
 		while (answers.length > 0) {
 			await supervisor.pollNow()
 			seen.push(supervisor.endpointUnproven)
 		}
-		expect(seen).toEqual([true, false, true, false, true, false])
+		expect(seen).toEqual([true, false, true, false, false, false])
 	})
 
 	// A solver that sends no proof is taken on the socket file it created, which a pipe does not have.

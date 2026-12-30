@@ -768,7 +768,8 @@ async function prepareDesktop(): Promise<void> {
 			onSolverStop: () => {
 				intentionalStop = true
 			},
-			solverUnproven: () => supervisor?.endpointUnproven ?? false,
+			solverUnproven: () => supervisor?.endpointUnproven ?? true,
+			proveSolver: async () => (await supervisor?.proveNow()) ?? false,
 		}),
 	)
 	installSessionSecurity(session.defaultSession, rendererReportingOrigin())

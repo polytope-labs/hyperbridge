@@ -223,6 +223,33 @@ describe("balances held in vaults", () => {
 	})
 })
 
+describe("planned amounts", () => {
+	it("rounds each leg down to the cent, so what a wallet sends never adds up to more than it can", async () => {
+		// Each source can send 10.00: Optimism by what it holds over its base, Base by what its wallet has.
+		const service = balancedService({ 1: 0, 10: 110, 8453: 10, 42161: 0 }, { 8453: { position: 200 } }, 100)
+		const transfers = await service.planPortfolioRebalancing([
+			{ chain: "EVM-1", asset: "USDC", deficit: 7.125 },
+			{ chain: "EVM-42161", asset: "USDC", deficit: 5 },
+		])
+		expect(transfers).toEqual([
+			leg("EVM-10", "EVM-1", "7.12"),
+			leg("EVM-10", "EVM-42161", "2.88"),
+			leg("EVM-8453", "EVM-42161", "2.12"),
+		])
+	})
+
+	it("plans no leg for less than a cent, and does not fail over the cents rounding drops", async () => {
+		const service = balancedService({ 1: 0, 10: 101.005, 8453: 101.005 }, {}, 100)
+		const short = (deficit: number) => [{ chain: "EVM-1", asset: "USDC" as const, deficit }]
+		expect(await service.planPortfolioRebalancing(short(0.004))).toEqual([])
+		expect(await service.planPortfolioRebalancing(short(1.004))).toEqual([leg("EVM-10", "EVM-1", "1.00")])
+		expect(await service.planPortfolioRebalancing(short(2.005))).toEqual([
+			leg("EVM-10", "EVM-1", "1.00"),
+			leg("EVM-8453", "EVM-1", "1.00"),
+		])
+	})
+})
+
 describe("recipientAddress", () => {
 	const recipientAddress = "0x4444444444444444444444444444444444444444" as const
 

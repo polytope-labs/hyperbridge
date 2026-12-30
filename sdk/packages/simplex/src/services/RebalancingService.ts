@@ -102,6 +102,11 @@ function selectRoute(coin: "USDC" | "USDT", sourceChainId: number, destChainId: 
 	throw new Error(`No rebalancing route available for ${coin} from chainId ${sourceChainId} to ${destChainId}`)
 }
 
+/** `amount` in whole cents, rounded down. */
+function wholeCents(amount: number): number {
+	return new Decimal(amount).times(100).floor().toNumber()
+}
+
 /**
  * The chains a planned transfer sends transactions on from the filler's EOA. Every route sends
  * from the source. CCTP also mints on the destination: BridgeKit's `receiveMessage` goes out
@@ -396,19 +401,22 @@ export class RebalancingService {
 
 		// Greedy matching: sort deficits and surpluses in descending order
 		const sortedDeficits = [...deficits].sort((a, b) => b.deficit - a.deficit)
-		// Create mutable copies of surpluses for tracking remaining amounts
-		const workingSurpluses = surpluses.map((s) => ({ ...s })).sort((a, b) => b.surplus - a.surplus)
+		// Transfers are sent in whole cents, so both sides are matched in them, rounded down: legs
+		// then never add up to more than a wallet can send, and one under a cent is not planned.
+		const workingSurpluses = surpluses
+			.map((s) => ({ chain: s.chain, cents: wholeCents(s.surplus) }))
+			.sort((a, b) => b.cents - a.cents)
 
 		// Match deficits with surpluses
 		for (const deficitInfo of sortedDeficits) {
-			let remainingDeficit = deficitInfo.deficit
+			let remainingCents = wholeCents(deficitInfo.deficit)
 
 			for (const surplusInfo of workingSurpluses) {
-				if (remainingDeficit <= 0) {
+				if (remainingCents <= 0) {
 					break
 				}
 
-				if (surplusInfo.surplus <= 0) {
+				if (surplusInfo.cents <= 0) {
 					continue
 				}
 
@@ -417,22 +425,23 @@ export class RebalancingService {
 					continue
 				}
 
-				const transferAmount = Math.min(remainingDeficit, surplusInfo.surplus)
+				const cents = Math.min(remainingCents, surplusInfo.cents)
 				transfers.push({
 					sourceChain: surplusInfo.chain,
 					destChain: deficitInfo.chain,
 					coin: asset,
-					amount: transferAmount.toFixed(2),
+					amount: (cents / 100).toFixed(2),
 				})
 
-				remainingDeficit -= transferAmount
-				surplusInfo.surplus -= transferAmount
+				remainingCents -= cents
+				surplusInfo.cents -= cents
 			}
 
-			if (remainingDeficit > 0) {
+			// The surpluses cover the deficits, and rounding takes less than a cent off each of them.
+			if (remainingCents > workingSurpluses.length) {
 				throw new Error(
 					`Could not fully satisfy deficit for ${asset} on ${deficitInfo.chain}. ` +
-						`Remaining deficit: ${remainingDeficit}`,
+						`Remaining deficit: ${remainingCents / 100}`,
 				)
 			}
 		}

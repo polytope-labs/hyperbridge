@@ -897,6 +897,35 @@ describe("FXFiller profit gates (fees cover execution; spread independently posi
 			expect(feeCheckWaived(filler, o.id!)).toBe(false)
 		})
 
+		it("measures against an opposite order that is being posted again, and matches none that is", async () => {
+			// The ask at 1451 is between two postings. Alone it is still what the margin is; beside a
+			// farther open ask it is still the nearer price.
+			for (const farther of [false, true]) {
+				const limitOrders = await limitOrderStore([
+					{ base: "USDC", quote: "CNGN", side: "BID", fillChain: DST, price: "1450", size: "10000000", acceptedSources: [SRC] },
+					{ id: "near", base: "USDC", quote: "CNGN", side: "ASK", fillChain: DST, price: "1451", size: "10000", acceptedSources: [SRC] },
+					...(farther
+						? [{ base: "USDC", quote: "CNGN", side: "ASK" as const, fillChain: DST, price: "1600", size: "10000", acceptedSources: [SRC] }]
+						: []),
+				])
+				await limitOrders.setStatus("near", "resizing")
+				const filler = gateFiller(usdcOnBoth(), estimate, { limitOrders })
+				const o = swap(`resizing-${farther}`)
+
+				expect(await filler.calculateProfitability(o)).toBe(0)
+				expect(bidPlans(filler, o.id!)).toHaveLength(0)
+			}
+
+			// The bid itself, while it is being posted again, prices nothing.
+			const limitOrders = await twoSided("10000000", "1460")
+			const [bid] = (await limitOrders.list()).filter((held) => held.side === "BID")
+			await limitOrders.setStatus(bid.id, "resizing")
+			const filler = gateFiller(usdcOnBoth(), estimate, { limitOrders })
+			const o = swap("resizing-own")
+			await filler.calculateProfitability(o)
+			expect(bidPlans(filler, o.id!)).toHaveLength(0)
+		})
+
 		it("is not talked into a thin fill by a far-away ask with little left", async () => {
 			const limitOrders = await limitOrderStore([
 				{ base: "USDC", quote: "CNGN", side: "BID", fillChain: DST, price: "1450", size: "10000000", acceptedSources: [SRC] },

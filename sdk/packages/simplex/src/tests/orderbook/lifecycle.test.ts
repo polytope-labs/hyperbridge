@@ -529,6 +529,63 @@ describe("reconciliation", () => {
 		expect(client.submitted).toEqual([])
 	})
 
+	it("leaves an entry posted while it paged the orderbook to the order that posted it", async () => {
+		const client = countingClient([])
+		const { service, store } = makeService(client)
+		// The walk is under way when the order is created, and its last page lists the new entry.
+		client.myOrders = async () => {
+			await new Promise((resolve) => setTimeout(resolve, 0))
+			await service.create(REQUEST)
+			return { orders: [postedOrder()], status: "ACTIVE" }
+		}
+
+		expect(await service.reconcile()).toEqual({ cancelled: 0, reposted: 0, underFunded: 0 })
+		expect(client.cancelled).toEqual([])
+		expect((await store.list())[0]).toMatchObject({ status: "open", commitment: "0xabc" })
+	})
+
+	it("leaves an entry alone while the answer to the posting behind it is still on its way", async () => {
+		const client = countingClient([])
+		const { service, store } = makeService(client)
+		let answer = () => {}
+		client.submitOrder = () =>
+			new Promise((resolve) => {
+				answer = () => resolve({ kind: "accepted", order: postedOrder(), surfaced: true })
+				client.entries = [postedOrder()]
+			})
+		const creating = service.create(REQUEST)
+		await vi.waitFor(() => expect(client.entries).toHaveLength(1))
+
+		expect(await service.reconcile()).toEqual({ cancelled: 0, reposted: 0, underFunded: 0 })
+		answer()
+		await creating
+		expect(client.cancelled).toEqual([])
+		expect((await store.list())[0]).toMatchObject({ status: "open", commitment: "0xabc" })
+	})
+
+	it("does not post an order a second time when it was reposted while the orderbook was paged", async () => {
+		const client = countingClient([])
+		const { service, store } = makeService(client)
+		const { order } = await service.create(REQUEST)
+		client.myOrders = async () => {
+			await new Promise((resolve) => setTimeout(resolve, 0))
+			await store.setPosting(order.id, {
+				commitment: "0xdef" as HexString,
+				bookExpiresAt: null,
+				bookPrice: null,
+				orderNonce: "1",
+				entryPoint: null,
+				status: "open",
+				lastError: null,
+			})
+			return { orders: [postedOrder({ commitment: "0xdef" as HexString })], status: "ACTIVE" }
+		}
+
+		expect(await service.reconcile(later())).toEqual({ cancelled: 0, reposted: 0, underFunded: 0 })
+		expect(client.cancelled).toEqual([])
+		expect(client.submitted).toEqual(["0x00"])
+	})
+
 	it("does not put back a posting the operator cancelled while it paged the orderbook", async () => {
 		// The pass snapshots the row as open, then awaits the orderbook's entries. A
 		// cancel that lands inside that window owns the row; writing the snapshot back

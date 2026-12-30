@@ -7,7 +7,7 @@ import {
 	type Socket,
 } from "node:net"
 import { randomBytes } from "node:crypto"
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs"
 import { Duplex, PassThrough } from "node:stream"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -407,6 +407,38 @@ describe("TunnelKeyStore", () => {
 		expect(store.knownRelay("relay:443")).toEqual({ relay: "relay:443", fingerprint: "SHA256:abc" })
 	})
 
+	it("reads the paired devices again only when their file has changed, by hand included", () => {
+		const dir = mkdtempSync(join(tmpdir(), "simplex-tunnel-cache-"))
+		const store = new TunnelKeyStore(dir)
+		const path = join(dir, "tunnel", "authorized_keys")
+		expect(store.hasDevices()).toBe(false)
+		const first = store.addDevice("phone", generateKeyPair().public)
+		const read = store.devices()
+		expect(read).toEqual([first])
+		expect(store.isAuthorized(first.fingerprint)).toBe(true)
+		// The same list, and not another reading of the same file.
+		expect(store.devices()).toBe(read)
+
+		const byHand = generateKeyPair().public
+		const line = (key: string, label: string) => `${key.trim().split(/\s+/).slice(0, 2).join(" ")} ${label}\n`
+		writeFileSync(path, line(byHand, "laptop"))
+		expect(store.devices().map((device) => device.label)).toEqual(["laptop"])
+		expect(store.isAuthorized(first.fingerprint)).toBe(false)
+
+		// An edit that leaves the size as it was is told by its time.
+		const swapped = generateKeyPair().public
+		writeFileSync(path, line(swapped, "tablet"))
+		utimesSync(path, new Date(), new Date(Date.now() + 5_000))
+		expect(store.isAuthorized(fingerprintOfKeyText(swapped))).toBe(true)
+		expect(store.isAuthorized(fingerprintOfKeyText(byHand))).toBe(false)
+
+		expect(store.removeDevice(fingerprintOfKeyText(swapped))).toBe(true)
+		expect(store.hasDevices()).toBe(false)
+		store.addDevice("again", generateKeyPair().public)
+		rmSync(path)
+		expect(store.hasDevices()).toBe(false)
+	})
+
 	it("pins each relay address separately, so moving away and back keeps the old pin", () => {
 		const dir = mkdtempSync(join(tmpdir(), "simplex-tunnel-pins-"))
 		const store = new TunnelKeyStore(dir)
@@ -577,6 +609,11 @@ describe("PairingCodes", () => {
 		expect(pairingLoginOf("pair:abc:%20%20Pixel%0A9%09%20")?.name).toBe("Pixel 9")
 		expect(pairingLoginOf(`pair:abc:${"x".repeat(200)}`)?.name).toBe("x".repeat(64))
 		expect(pairingLoginOf(`pair:abc:${encodeURIComponent("😀".repeat(40))}`)?.name).toBe("😀".repeat(32))
+		// Nothing that draws nothing or turns the text around survives, or one device could be
+		// listed under what reads as another's name. Line separators become spaces.
+		expect(pairingLoginOf(`pair:abc:${encodeURIComponent("\u202eiPh\u200bone\u2066\ufeff")}`)?.name).toBe("iPhone")
+		expect(pairingLoginOf(`pair:abc:${encodeURIComponent("My\u2028old\u2029phone")}`)?.name).toBe("My old phone")
+		expect(pairingLoginOf(`pair:abc:${encodeURIComponent("\u200b\u202e")}`)?.name).toBe("unnamed device")
 		for (const unreadable of ["", "%20", "%0A", "%E2%80", "%zz"]) {
 			expect(pairingLoginOf(`pair:abc:${unreadable}`), unreadable).toEqual({
 				token: "abc",
@@ -847,6 +884,40 @@ describe("TunnelService", { timeout: 30_000 }, () => {
 			expect(service.status().lastError).toBeUndefined()
 		} finally {
 			silent.close()
+		}
+	})
+
+	it("shows no relay error when it is turned off while the relay is still shaking hands", async () => {
+		// A relay that takes the connection and never says a word.
+		const sockets: Socket[] = []
+		const mute = createTcpServer((socket) => {
+			socket.on("error", () => {})
+			socket.resume()
+			sockets.push(socket)
+		})
+		await new Promise<void>((resolve) => mute.listen(0, "127.0.0.1", resolve))
+		const lines: string[] = []
+		const removeSink = addLogSink({ write: (line) => void lines.push(line) })
+		try {
+			const service = new TunnelService({
+				dataDir: mkdtempSync(join(tmpdir(), "simplex-handshake-")),
+				config: { enabled: true, relay: `127.0.0.1:${(mute.address() as { port: number }).port}` },
+				uiTarget: () => ({ host: "127.0.0.1", port: ui.port }),
+				maxBackoffMs: 200,
+			})
+			tunnel = service
+			service.start()
+			await waitFor(() => sockets.length === 1)
+			await service.configure({ enabled: false })
+			await waitFor(() => sockets[0].destroyed)
+			await new Promise((resolve) => setTimeout(resolve, 50))
+			expect(service.status()).toMatchObject({ enabled: false, state: "disabled" })
+			expect(service.status().lastError).toBeUndefined()
+			expect(lines.filter((line) => line.includes('"Tunnel connection error"'))).toEqual([])
+		} finally {
+			removeSink()
+			for (const socket of sockets) socket.destroy()
+			mute.close()
 		}
 	})
 
@@ -1179,9 +1250,9 @@ describe("TunnelService", { timeout: 30_000 }, () => {
 		expect(await firstBytes(port)).toBe("")
 		expect(service.status().activeConnections).toBe(0)
 
-		service.offerPairing()
+		const { expiresAt } = service.offerPairing()
 		expect(await firstBytes(port)).toMatch(/^SSH-2\.0-/)
-		service.cancelPairing()
+		service.cancelPairing(expiresAt)
 		expect(await firstBytes(port)).toBe("")
 
 		const paired = pairOwnKey(service, "phone")
@@ -1444,7 +1515,7 @@ describe("TunnelService", { timeout: 30_000 }, () => {
 		await waitFor(() => service.status().state === "connected")
 
 		const fingerprint = fingerprintOfKeyText(rsa.public)
-		expect(service.status().devices).toMatchObject([{ fingerprint, label: "old tablet" }])
+		expect(service.status().devices).toMatchObject([{ fingerprint, label: "old tablet", canConnect: false }])
 		await expect(phoneConnect({ port: service.status().port!, privateKey: rsa.private })).rejects.toThrow()
 		// It cannot be paired afresh either, by pasting it or with a code.
 		expect(() => service.addDevice("old tablet", rsa.public)).toThrow(/That is an RSA key/)
@@ -1730,7 +1801,8 @@ describe("TunnelService", { timeout: 30_000 }, () => {
 		const { port, hostFingerprint } = service.status()
 
 		const offer = service.offerPairing()
-		expect(Object.keys(offer).sort()).toEqual(["code", "expiresAt"])
+		expect(Object.keys(offer).sort()).toEqual(["code", "expiresAt", "expiresInMs"])
+		expect(offer.expiresInMs).toBe(PAIRING_CODE_TTL_MS)
 		const code = JSON.parse(offer.code) as { token: string }
 		// Everything a device needs to reach this solver and recognise it.
 		expect(code).toEqual({
@@ -1759,7 +1831,7 @@ describe("TunnelService", { timeout: 30_000 }, () => {
 		expect(await httpThrough(phone, "127.0.0.1", ui.port)).toContain("ui ok")
 		const fingerprint = fingerprintOfKeyText(own.public)
 		expect(service.status().devices).toEqual([
-			{ fingerprint, label: "Seun’s iPhone", addedAt: expect.any(Number), connected: true },
+			{ fingerprint, label: "Seun’s iPhone", addedAt: expect.any(Number), connected: true, canConnect: true },
 		])
 		expect(service.status().pairing).toBeUndefined()
 
@@ -1782,6 +1854,36 @@ describe("TunnelService", { timeout: 30_000 }, () => {
 		const next = JSON.parse(service.offerPairing().code) as { token: string }
 		phones.push(await phoneConnect({ port: port!, privateKey: quiet.private, username: `pair:${next.token}` }))
 		expect(service.status().devices.map((d) => d.label)).toEqual(["unnamed device"])
+	})
+
+	it("keeps the pairing code when the key it was presented with cannot be stored, and says why", async () => {
+		relay = new FakeRelay()
+		await relay.start()
+		const service = startTunnel()
+		await waitFor(() => service.status().state === "connected")
+		const port = service.status().port!
+		const offer = service.offerPairing()
+		const { token } = JSON.parse(offer.code) as { token: string }
+		const keys = (service as unknown as { keys: TunnelKeyStore }).keys
+		const full = vi.spyOn(keys, "addDevice").mockImplementation(() => {
+			throw new Error("ENOSPC: no space left on device")
+		})
+		const own = generateKeyPair()
+		const login = { port, privateKey: own.private, username: `pair:${token}:phone` }
+
+		await expect(phoneConnect(login)).rejects.toThrow()
+		expect(service.status()).toMatchObject({ devices: [], pairing: { expiresAt: offer.expiresAt } })
+		expect(service.status().pairingError).toMatch(/could not be saved: ENOSPC/)
+		// Not a failed login: the device did nothing wrong.
+		const { server } = service as unknown as { server: { failuresBySource: Map<string, unknown> } }
+		expect(server.failuresBySource.size).toBe(0)
+
+		// With room on the disk again the same code pairs it.
+		full.mockRestore()
+		phones.push(await phoneConnect(login))
+		expect(service.status().devices.map((device) => device.label)).toEqual(["phone"])
+		expect(service.status().pairing).toBeUndefined()
+		expect(service.status().pairingError).toBeUndefined()
 	})
 
 	it("numbers the name of a device that pairs under one already in the list", async () => {
@@ -1853,7 +1955,10 @@ describe("TunnelService", { timeout: 30_000 }, () => {
 		// Wrong guesses do not use the code up.
 		expect(service.status().pairing).toEqual({ expiresAt: offer.expiresAt })
 
-		service.cancelPairing()
+		// Withdrawn by name, so a dashboard whose code was replaced leaves the newer one alone.
+		expect(service.cancelPairing(offer.expiresAt - 1)).toBe(false)
+		expect(service.status().pairing).toEqual({ expiresAt: offer.expiresAt })
+		expect(service.cancelPairing(offer.expiresAt)).toBe(true)
 		expect(service.status().pairing).toBeUndefined()
 		await expect(phoneConnect({ port, privateKey: stranger.private, username: `pair:${token}` })).rejects.toThrow()
 		expect(service.status().devices).toEqual([])

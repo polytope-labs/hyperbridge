@@ -173,6 +173,29 @@ describe("simplex protocol proxy", () => {
 		expect(requests).toBe(1)
 	})
 
+	it("proves the solver afresh before each request that is not a read, and not for one that is", async () => {
+		const forwarded: string[] = []
+		const socketPath = await listen((request, response) => {
+			forwarded.push(`${request.method} ${request.url}`)
+			response.end("{}")
+		})
+		let proved = true
+		const proveSolver = vi.fn(async () => proved)
+		const options = { socketPath, uiDistDir: uiFixture(), solverUnproven: () => false, proveSolver }
+		const call = (method: string) =>
+			handleSimplexProtocol(new Request("simplex://local/api/setup/save", { method }), options)
+
+		expect((await call("GET")).status).toBe(200)
+		expect(proveSolver).not.toHaveBeenCalled()
+		for (const method of ["POST", "PUT", "DELETE"]) expect((await call(method)).status).toBe(200)
+		expect(proveSolver).toHaveBeenCalledTimes(3)
+
+		// The last poll still says the endpoint is the solver, and it no longer is.
+		proved = false
+		await expect(call("POST")).rejects.toThrow(/has not proved/)
+		expect(forwarded).toHaveLength(4)
+	})
+
 	it("reports the update state and installs only for an unlocked dashboard request", async () => {
 		let unlocked = false
 		let outcome: Error | undefined

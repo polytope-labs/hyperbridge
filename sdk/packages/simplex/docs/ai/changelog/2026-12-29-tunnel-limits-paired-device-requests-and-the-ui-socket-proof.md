@@ -13,18 +13,28 @@ away is destroyed unread: no key exchange is done for it.
 | Streams read, all sources | a burst of 120, then 10 a second | `streamBurst`, `streamsPerSecond` |
 | Streams read, one source | a burst of 60, then 1 a second | `streamBurstPerSource`, `streamsPerSecondPerSource` |
 | Open and not logged in | 64 in all, 8 from one source | `maxUnauthenticated`, `maxUnauthenticatedPerSource` |
+| Time to send the SSH identification line | 5 seconds | `identTimeoutMs` |
 | Time to log in | 30 seconds | `authTimeoutMs` |
 | Failed logins on one connection | 3 | `maxAuthFailures` |
 | Failed logins from one source | 10 in ten minutes | `maxFailuresPerSource`, `sourceWindowMs` |
 
 - A source is an IPv4 address, or the first 64 bits of an IPv6 address (`sourceOf`).
+- A connection past an "open and not logged in" cap is read, and the oldest one waiting is closed for
+  it: the source's own oldest at the per-source cap. Counted in one warn line a minute at most,
+  `Too many tunnel connections have not logged in; dropping the oldest for newer ones`.
+- The last 32 sources that logged in are remembered for 24 hours, in memory (`maxTrustedSources`,
+  `trustedSourceMs`). The cap and the pace for all sources together do not apply to them; the
+  per-source ones do.
+- **The relay has to report each device's own address.** simplex-tunnel puts the peer it accepted in
+  `forwarded-tcpip`, or behind a proxy the source in the PROXY header, when `proxy_protocol_from`
+  trusts that proxy. A relay that reports a proxy's address makes every device one source.
 - A source at its failed-login limit is still read: each of its connections gets one attempt and
   10 seconds (`strictAuthTimeoutMs`). A login that succeeds clears its count.
 - A second key exchange before login ends the connection.
 - With no device paired, no pairing code out and no device revoked in the last ten minutes, every
   stream is dropped unread (`TunnelService.reachable`). For those ten minutes
   (`REVOKED_DEVICE_ANSWER_MS`) a revoked device's login is read and refused.
-- Streams dropped for the pace or a cap are counted in one warn line a minute at most,
+- Streams dropped for the pace are counted in one warn line a minute at most,
   `Dropping tunnel streams unread`. Refused logins are written at warn at most 20 times a minute
   from all sources together; the rest go to debug and are counted as `heldBack` on
   `Too many refused tunnel logins to say each at warn; the rest are at debug`.
@@ -35,7 +45,10 @@ away is destroyed unread: no key exchange is done for it.
   `ecdsa-sha2-nistp521` (`deviceKeyRefusal` in `services/tunnel/keys.ts`). RSA and DSA keys are
   refused whatever their length. The rule holds for a pasted key and at every login, so a line in
   `authorized_keys` with another kind of key, such as an RSA key that was paired before, is listed
-  and cannot log in.
+  and cannot log in. `TunnelDeviceDto.canConnect` is `false` for it, and the dashboard says to revoke
+  it. Each time such a device retries, it counts as a failed login from its source.
+- `TunnelKeyStore.devices` keeps the parsed list and reads `authorized_keys` again when the file's
+  inode, size or modification time changes, so a hand edit applies to the next login.
 - `[simplex.tunnel] enabled` is `true` or `false`. `validateConfig` refuses anything else, such as
   a quoted `"true"`: `simplex.tunnel.enabled must be true or false; got the string "true"`.
 
@@ -56,7 +69,11 @@ away is destroyed unread: no key exchange is done for it.
   `_` or `-`. A repeat with the same id and the same order fields gets the first answer and stores
   nothing, while the first is being handled and for ten minutes after it is answered. Every check
   that can refuse a create runs before the order is stored, and a create that stored nothing is not
-  remembered, so a corrected request can reuse the id. At most 256 are remembered, in memory only.
+  remembered, so a corrected request can reuse the id. They are held in memory only, with no cap on
+  their number: dropping one early would let its repeat store a second order. Lapsed ones are swept
+  on the next create that carries an id.
+- **A create stored but not posted** answers `202` with `{ order, result }`, where `result` is
+  `failed` with the error. Reconciliation posts the order.
 - **One read at a time.** `GET /api/balances?refresh=1` (`BalanceProvider.refresh`) and the trigger
   check behind `GET /api/rebalancing` (`RebalancingService.checkRebalanceTriggers`) each run one at
   a time. Callers that arrive during a run share a single run queued behind it.
@@ -74,6 +91,11 @@ A socket path or pipe name says where a solver listens, not which process answer
   nonce, keyed with those bytes. A TCP or tunnelled request gets no `proof`.
 - The desktop shell sends a fresh nonce with every probe and attaches only to an endpoint whose
   proof matches the file. An answer with no `proof` is accepted only on a socket file the current
-  user owns, and never on a Windows pipe. Any other endpoint that answers counts as occupied: the
-  shell starts no solver over it, and while a status poll finds it so, the window's `/health` and
-  `/api/*` requests are rejected.
+  user owns, and never on a Windows pipe. Any other endpoint that answers counts as occupied, and the
+  shell starts no solver over it.
+- The window's `/health` and `/api/*` requests are rejected unless the latest probe proved the
+  endpoint. One that stalls, fails or has not run yet proves nothing. A request that is not a `GET`
+  or `HEAD` is sent only after a new probe of its own (`SolverSupervisor.proveNow`).
+- The probe and the request are separate connections, so a listener that takes the address between
+  the two is not caught. Node cannot set a security descriptor on a named pipe, so on Windows the
+  pipe keeps the system's default access rules.

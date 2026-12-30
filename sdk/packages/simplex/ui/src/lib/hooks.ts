@@ -1,9 +1,17 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react"
 
-/** Wraps a mutating API call with the shared message/error surface. */
+/** The key a panel polls under. */
+const POLL_KEY = "poll"
+
+/**
+ * Wraps a mutating API call with the shared message/error surface.
+ *
+ * A run keyed "poll" is the panel's own and not something the operator did, so it leaves what their
+ * last action came to on show: it clears only an error of its own, and does not replace another.
+ */
 export function useAction() {
 	const [message, setMessage] = useState<string>()
-	const [error, setError] = useState<string>()
+	const [failure, setFailure] = useState<{ text: string; polled: boolean }>()
 	const [pendingKeys, setPendingKeys] = useState<Set<string>>(() => new Set())
 	const pendingKeysRef = useRef(new Set<string>())
 	const run = useCallback(async (fn: () => Promise<unknown>, done?: string, key = "default") => {
@@ -12,13 +20,18 @@ export function useAction() {
 		if (pendingKeysRef.current.has(key)) return
 		pendingKeysRef.current.add(key)
 		setPendingKeys(new Set(pendingKeysRef.current))
-		setMessage(undefined)
-		setError(undefined)
+		const polled = key === POLL_KEY
+		if (!polled) {
+			setMessage(undefined)
+			setFailure(undefined)
+		}
 		try {
 			await fn()
 			if (done) setMessage(done)
+			if (polled) setFailure((shown) => (shown?.polled ? undefined : shown))
 		} catch (err) {
-			setError(err instanceof Error ? err.message : String(err))
+			const text = err instanceof Error ? err.message : String(err)
+			setFailure((shown) => (polled && shown && !shown.polled ? shown : { text, polled }))
 		} finally {
 			pendingKeysRef.current.delete(key)
 			setPendingKeys(new Set(pendingKeysRef.current))
@@ -26,7 +39,7 @@ export function useAction() {
 	}, [])
 	const clear = useCallback(() => {
 		setMessage(undefined)
-		setError(undefined)
+		setFailure(undefined)
 	}, [])
 	return {
 		run,
@@ -34,7 +47,7 @@ export function useAction() {
 		pending: pendingKeys.size > 0,
 		isPending: (key = "default") => pendingKeys.has(key),
 		message,
-		error,
+		error: failure?.text,
 	}
 }
 

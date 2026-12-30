@@ -12,6 +12,10 @@ EntryPoint already was. A row in `resizing` is left to the repost holding it unt
 untouched for `POST_GRACE_MS`; an under-funded entry is not marked on such a row, since the write
 would restart that wait. With no EntryPoint configured for the chain, the entry is left up. An entry that still will not come down is tried again on the next pass.
 
+The rows are read as the walk over the orderbook begins. An entry no row owned then is checked against
+the store again before it is withdrawn, and left alone while a posting that may be its own is in
+flight. A row whose entry is missing is read again before it is reposted.
+
 ## Rebalancing counts vault balances
 
 `RebalancingService` takes the vault venue and compares a chain's base balance with the wallet plus
@@ -24,6 +28,9 @@ from the existing paymaster configuration, so a chain with no vault still keeps 
 gas-token headroom. Nothing is withdrawn from a vault to fund a transfer: when the surplus is all
 in vaults, planning fails with `Insufficient wallet surplus`.
 
+Legs are planned in whole cents, rounded down, so together they never exceed what a wallet can send.
+A leg under one cent is not planned.
+
 `rebalance()` and `estimate()` pass `recipientAddress` to the CCTP and USDT0 routes. The CEX route
 ignores it, as `RebalanceOptions` documents.
 
@@ -35,7 +42,7 @@ where the operator's own book shows it (`bookMargin` in `src/orderbook/margin.ts
 unless the margin is above the execution cost the fees leave uncovered:
 
 - A same-asset fill keeps what it takes in less what it pays.
-- Any other fill is valued by selling its input into the open orders on the opposite side of the
+- Any other fill is valued by selling its input into the `open` and `resizing` orders on the opposite side of the
   same book that fill on the same chain, nearest price first, each for no more than its `remaining`.
   Prices can differ by chain. Input beyond their total depth counts as earning nothing, or as a loss
   when the nearest price is one, so an opposite order with little left does not vouch for a larger fill.

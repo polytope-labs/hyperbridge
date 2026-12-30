@@ -23,11 +23,12 @@ Read from the source and exercised by `src/tests/tunnel.test.ts` and
 4. Each `tcp connection` event is a device. The handler rejects it unless it arrives on the current
    relay connection while remote access is on, with an originator that is an IP address without a
    zone. Otherwise `accept()` yields a duplex channel for `EmbeddedSshServer.inject`, which
-   destroys it unread when:
-   - streams arrive faster than the pace: a burst of 120 then 10 a second in all, a burst of 60
-     then 1 a second from one source (an IPv4 address, or the first 64 bits of an IPv6 address);
+   destroys it unread when, asked in this order:
    - `TunnelService.reachable()` is false: no device is paired, no pairing code is out, and no
-     device was revoked in the last ten minutes.
+     device was revoked in the last ten minutes. A stream dropped for this takes no turn from the
+     pace;
+   - streams arrive faster than the pace: a burst of 120 then 10 a second in all, a burst of 60
+     then 1 a second from one source (an IPv4 address, or the first 64 bits of an IPv6 address).
 
    When 24 connections, or 3 from that source, are open, logged in or not, one that has not logged in
    is closed for the new one (`makeRoom`). Both are below what the relay allows, 32 and 4 by default,

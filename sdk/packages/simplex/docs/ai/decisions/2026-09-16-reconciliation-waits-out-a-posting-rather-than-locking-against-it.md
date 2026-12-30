@@ -27,6 +27,18 @@ Rejected: a `reposting` flag on the row. That is the same information `updatedAt
 with a second write in front of every repost and a new way for a crash to leave a row lying about
 what it is doing.
 
+## 2026-12-30: a posting under way in this process is known for certain
+
+The grace period cannot tell a posting that is slow from one that died. A remote signer has no
+deadline, and a resize that stalled in signing for more than two minutes was taken over while it
+was still running, so both posted.
+
+`LimitOrderService` now registers each posting under way by order id (`posting`), and
+reconciliation leaves a registered order alone however long its posting takes. This is not the
+mutex rejected above. Reconciliation never waits on it, and it lives in memory only, so the grace
+period still decides for a row a dead process left behind. Only a fill's resize waits for the
+posting under way, so that it replaces that posting and does not post beside it.
+
 
 ## The same lesson, applied to expiry
 

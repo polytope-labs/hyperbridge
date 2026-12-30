@@ -176,6 +176,9 @@ export class FXFiller implements FillerStrategy {
 	 *   anything above it between the swapper and the protocol.
 	 * - Treat a payout below the ask as a partial fill, which only orders
 	 *   without output calldata and without an earlier partial fill allow.
+	 * - Settle each bid as the gateway will (`settleLeg`), against what earlier
+	 *   fills have already credited its leg: a bid that covers the ask of a
+	 *   partly filled leg releases only the escrow that is left.
 	 * - Cap each payout by the filler's balance plus funding-venue withdrawals,
 	 *   then gate it on fees (full fills of orders below `minOrderSizeUsd`), the
 	 *   same-asset spread and, where fees leave cost uncovered, the margin the
@@ -222,22 +225,39 @@ export class FXFiller implements FillerStrategy {
 			// Each limit order's tally on the fill chain, read once per evaluation. Null
 			// when it could not be read.
 			const spentOn = new Map<string, bigint | null>()
-			// `order.fees` are held to the execution cost only on an order below the
-			// operator's minimum size. At or above it, the margin in the limit order
-			// that prices the fill pays for the gas. An order nothing can put a dollar
-			// figure on is treated as below it. Priced once, and only when a bid's fees
-			// fall short.
-			let atOrAboveMinSize: boolean | undefined
+			// What earlier fills, anyone's, have credited each leg on the fill chain. Read once
+			// per evaluation, by the first bid that gets as far as needing it. Null when it
+			// could not be read.
+			let creditsRead: Promise<bigint[] | null> | undefined
+			const legCredits = () => (creditsRead ??= this.legCredits(order, destChain))
+			// The input this evaluation's bids were already counted as selling into each limit
+			// order on the opposite side of their book, at 1e18, when gate 3 measured their
+			// margin. The partials of a ladder can all land, and so can bids on two legs that
+			// take the same input, so depth that vouched for one cannot vouch for the next.
+			// Like `venuePlanned` it lives for this evaluation only, and is not a hold.
+			const depthDrawn = new Map<string, bigint>()
 			// Shared with the partial-fill floor below: both price the order, and
 			// `getOrderUsdValue` walks every open limit order. Cached once per evaluation.
 			let orderUsd: Promise<{ inputUsd: Decimal } | null> | undefined
 			const orderUsdValue = () => (orderUsd ??= this.getOrderUsdValue(order))
-			const feeCheckWaived = async (): Promise<boolean> => {
-				if (atOrAboveMinSize === undefined) {
-					const usd = await orderUsdValue()
-					atOrAboveMinSize = usd !== null && usd.inputUsd.gte(this.configService.getMinOrderSizeUsd())
-				}
-				return atOrAboveMinSize
+			// `order.fees` are held to the execution cost only on an order below the
+			// operator's minimum size. At or above it, the margin in the limit order
+			// that prices the fill pays for the gas. An order nothing can put a dollar
+			// figure on is treated as below it. Priced only when a bid's fees fall short.
+			//
+			// The size is what the order still has open. Earlier fills took their share of
+			// the escrow with them, and the margin on it, while the gas of filling the rest
+			// stays what it was: a $1,000 order with $10 left is a $10 order to whoever
+			// completes it. Only a single-leg order is ever filled without a partial, so
+			// the order's value scales to the escrow its one leg has left.
+			const feeCheckWaived = async (openInput: bigint, wholeInput: bigint): Promise<boolean> => {
+				const usd = await orderUsdValue()
+				if (usd === null) return false
+				const openUsd =
+					openInput === wholeInput
+						? usd.inputUsd
+						: usd.inputUsd.mul(openInput.toString()).div(wholeInput.toString())
+				return openUsd.gte(this.configService.getMinOrderSizeUsd())
 			}
 			// Whether any bid planned here got through on that waiver.
 			let feesWaived = false
@@ -258,6 +278,10 @@ export class FXFiller implements FillerStrategy {
 					this.logger.info({ orderId: order.id, leg }, "Skipping a leg: no limit order matches it")
 					continue
 				}
+				// Every bid below needs the legs' credits before it is settled. Started here, the
+				// read is on its way while the balances and the venues are read, so it adds no
+				// round trip of its own to the time a bid takes.
+				void legCredits()
 
 				const outputToken = bytes32ToBytes20(output.token) as HexString
 				const outputDecimals = await this.contractService.getTokenDecimals(outputToken, destChain)
@@ -332,18 +356,16 @@ export class FXFiller implements FillerStrategy {
 					//  - An order carrying output calldata reverts (`PartialFillNotAllowed`):
 					//    the attached call runs only on a full fill, so the gateway will not
 					//    release escrow without it. That holds on both paths.
-					//  - An order already partially filled has had its escrow drawn down,
-					//    while the P&L below reads the leg's escrowed input as if it were
-					//    intact. Refuse rather than mis-price it.
+					//  - An order already partially filled is left to bids that cover its ask.
+					//    An under-fill is sized, and its floor judged, against the whole leg,
+					//    and whether it would be the fill that completes the order, and so
+					//    collects its fees, is not worked out. Refuse rather than mis-price it.
 					const partialEligibleCheap = (order.output.call ?? "0x").length <= 2
-					// The prior-partial probe is a contract read, and most orders fill fully
-					// and never consult it — so it runs only once an under-fill is actually on
-					// the table, and at most once per evaluation.
-					let noPriorPartial: boolean | undefined
+					// Any leg with a credit rules an under-fill out, and so does a read that
+					// failed: an order that cannot be priced confidently is left alone.
 					const hasNoPriorPartial = async (): Promise<boolean> => {
 						if (!partialEligibleCheap) return false
-						if (noPriorPartial === undefined) noPriorPartial = !(await this.hasExistingPartialFill(order, destChain))
-						return noPriorPartial
+						return (await legCredits())?.every((credit) => credit === 0n) ?? false
 					}
 					// A cross-chain partial also releases escrow on the source chain, so its
 					// gateway must confirm it can (`sourceReleasesPartially`; read once per chain).
@@ -606,11 +628,26 @@ export class FXFiller implements FillerStrategy {
 						continue
 					}
 
-					// What the gateway makes of that quote on an order nobody has filled yet. A
-					// refusal here is a revert on chain.
+					// What earlier fills have already credited this leg. An under-fill has been
+					// ruled out on such an order by now, but a bid that covers the ask has not:
+					// the gateway caps it at what the leg still needs and releases only the escrow
+					// that is left, while its gas stays what a whole fill costs. The gates below
+					// are measured on that settlement, not on what the bid signs.
+					const previousCredit = (await legCredits())?.[leg]
+					if (previousCredit === undefined) {
+						this.logger.info(
+							{ orderId: order.id, leg, limitOrder: candidate.order.id },
+							"Skipping a bid: what the leg has already been filled with could not be read",
+						)
+						continue
+					}
+
+					// What the gateway makes of that quote on the leg as it stands. A refusal
+					// here is a revert on chain.
 					const settlement = settleLeg({
 						escrowInput: input.amount,
 						requiredOutput: output.amount,
+						previousCredit,
 						quotedInput: releasedInput,
 						offeredOutput: finalOutputAmount,
 					})
@@ -621,6 +658,7 @@ export class FXFiller implements FillerStrategy {
 								limitOrder: candidate.order.id,
 								payout: finalOutputAmount.toString(),
 								take: releasedInput.toString(),
+								alreadyCredited: previousCredit.toString(),
 							},
 							"Skipping a bid: the gateway would refuse its rate or release no escrow for it",
 						)
@@ -766,9 +804,10 @@ export class FXFiller implements FillerStrategy {
 					//
 					// Orders below `minOrderSizeUsd` only. A larger order may be filled with fees
 					// that fall short, if gate 3 finds nothing against it, and the caller exempts
-					// it from the profit floor.
+					// it from the profit floor. An order is as large as the escrow this fill
+					// releases, which is all of it unless earlier fills have taken part.
 					if (feesFallShort) {
-						if (!(await feeCheckWaived())) {
+						if (!(await feeCheckWaived(settlement.released, input.amount))) {
 							this.logger.info(
 								{
 									orderId: order.id,
@@ -802,11 +841,16 @@ export class FXFiller implements FillerStrategy {
 					// fill let past gate 1. The caller exempts both from the profit floor because
 					// the margin in the limit order pays for them, so when the operator's own book
 					// can say what that margin is, it has to. The book cannot when nothing quotes
-					// the opposite side, or nothing gives the payout token a dollar value; the
-					// limit order's rate is then taken as the operator's word that it pays. The
-					// same goes for a fill larger than the opposite orders have left, unless their
-					// nearest price is itself too thin to pay for it.
+					// the opposite side, or when the margin is above nothing and the payout token
+					// has no dollar value to say by how much; the limit order's rate is then
+					// taken as the operator's word that it pays. The same goes for a fill larger
+					// than the opposite orders have left, unless their nearest price is itself too
+					// thin to pay for it. What they have left is less what this evaluation's
+					// earlier bids were already counted as selling them.
 					let marginNetUsd: Decimal | null = null
+					// What this bid is counted as selling into each opposite order, added to
+					// `depthDrawn` only once it becomes a plan.
+					let depthDraws: [string, bigint][] = []
 					if (partialFill || feesFallShort) {
 						// A `resizing` order is between two postings and still the operator's quote. Without
 						// it the nearest price can be missing, or the one that gives the payout token a dollar
@@ -823,6 +867,7 @@ export class FXFiller implements FillerStrategy {
 							open: live,
 							input: toScaled(settlement.released, inputDecimals),
 							paid: toScaledUp(settlement.paid, outputDecimals),
+							drawn: depthDrawn,
 						})
 						const marginUsd =
 							margin === null
@@ -834,13 +879,16 @@ export class FXFiller implements FillerStrategy {
 									)
 						const uncovered = partialFill ? executionCost : executionCost - order.fees
 						const netUsd = marginUsd?.minus(formatUnits(uncovered, feeTokenDecimals)) ?? null
-						if (netUsd?.lte(0)) {
+						// A margin of nothing or less pays for no cost, and it takes no dollar value
+						// to see that: a payout token nothing prices must not hide it.
+						if ((margin !== null && margin.amount <= 0n) || netUsd?.lte(0)) {
 							this.logger.info(
 								{
 									orderId: order.id,
 									leg,
 									limitOrder: candidate.order.id,
 									partialFill,
+									margin: margin ? formatUnits(margin.amount, 18) : undefined,
 									marginUsd: marginUsd?.toString(),
 									uncoveredCost: formatUnits(uncovered, feeTokenDecimals),
 								},
@@ -850,6 +898,7 @@ export class FXFiller implements FillerStrategy {
 						}
 						// A margin the opposite orders are too small to back can refuse a bid, not score it.
 						if (margin?.backed) marginNetUsd = netUsd
+						depthDraws = margin?.draws ?? []
 					}
 
 					// Every gate passed → the order is not known to lose. This number is only the
@@ -909,6 +958,7 @@ export class FXFiller implements FillerStrategy {
 					// release leaves its wallet share and its vault draw to later candidates.
 					balanceCache.set(tokenAddress, walletRemaining)
 					for (const [key, amount] of venueDraws) venuePlanned.set(key, (venuePlanned.get(key) ?? 0n) + amount)
+					for (const [id, amount] of depthDraws) depthDrawn.set(id, (depthDrawn.get(id) ?? 0n) + amount)
 					if (feesFallShort) feesWaived = true
 					plans.push({
 						limitOrderId: candidate.order.id,
@@ -1076,21 +1126,22 @@ export class FXFiller implements FillerStrategy {
 	// =========================================================================
 
 	/**
-	 * Whether any solver has already delivered output against this order.
+	 * What every solver's fills have credited each leg of this order so far, in the output
+	 * token's own units: the gateway's `_partialFills` on the chain the order is filled on.
 	 *
-	 * Fails closed: a read that errors returns true, so an order we cannot price
-	 * confidently is left alone rather than bid on with stale escrow assumptions.
+	 * Null when the read fails. The caller fails closed on it: a leg already credited releases
+	 * less escrow than it was given, so an order whose progress is unknown cannot be priced
+	 * and is left alone rather than bid on with stale escrow assumptions.
 	 */
-	private async hasExistingPartialFill(order: Order, chain: string): Promise<boolean> {
+	private async legCredits(order: Order, chain: string): Promise<bigint[] | null> {
 		try {
-			const filled = await this.contractService.partialFillsFor(order, chain)
-			return filled.some((amount) => amount > 0n)
+			return await this.contractService.partialFillsFor(order, chain)
 		} catch (err) {
 			this.logger.warn(
 				{ orderId: order.id, chain, err },
-				"Could not read existing partial fills; treating the order as already touched",
+				"Could not read what the order has already been filled with; not bidding on it",
 			)
-			return true
+			return null
 		}
 	}
 

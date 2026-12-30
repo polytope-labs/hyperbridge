@@ -365,6 +365,8 @@ describe("FXFiller profit gates (fees cover execution; spread independently posi
 			minOrderSizeUsd?: number
 			/** `simplex.minPartialFillUsd`. The default when omitted. */
 			minPartialFillUsd?: number
+			/** What earlier fills have already credited each leg, or the error reading it throws. Nothing when omitted. */
+			filled?: bigint[] | Error
 		},
 	) {
 		const cache = new Map<string, unknown>()
@@ -389,7 +391,10 @@ describe("FXFiller profit gates (fees cover execution; spread independently posi
 			},
 			getFeeTokenWithDecimals: async () => ({ decimals: 6, address: USDC }),
 			getTokenDecimals: async (token: string) => decimalsByAddr[token.toLowerCase()] ?? 18,
-			partialFillsFor: async (o: Order) => o.output.assets.map(() => 0n),
+			partialFillsFor: async (o: Order) => {
+				if (options?.filled instanceof Error) throw options.filled
+				return options?.filled ?? o.output.assets.map(() => 0n)
+			},
 			limitOrderSpent: async () => 0n,
 			estimateGasFillPost: async () => ({
 				totalCostInSourceFeeToken: estimate.fillGas,
@@ -1087,6 +1092,186 @@ describe("FXFiller profit gates (fees cover execution; spread independently posi
 				await filler.calculateProfitability(o)
 				expect(bidPlans(filler, o.id!), o.id).toHaveLength(bids)
 			}
+		})
+
+		describe("two bids of one evaluation do not count the same depth", () => {
+			/** Two orders with 700,000 CNGN left each, buying USDC at 1500 and at 1490, beside `asks`. */
+			const ladder = (...asks: [price: string, left: string][]) => {
+				const bid = { base: "USDC", quote: "CNGN", side: "BID" as const, fillChain: DST, size: "700000", acceptedSources: [SRC] }
+				return limitOrderStore([
+					{ ...bid, id: "first", price: "1500" },
+					{ ...bid, id: "second", price: "1490" },
+					...asks.map(([price, size]) => ({ ...bid, side: "ASK" as const, price, size })),
+				])
+			}
+
+			it("does not score a bid on depth an earlier one already sold into", async () => {
+				// The two partials take about 467 and 470 USDC. The ask at 1520 has 500 left: room for the
+				// first, which earns about $6.22 against $5, and then 33 USDC of room for the second.
+				const filler = gateFiller(usdcOnBoth(), estimate, { limitOrders: await ladder(["1520", "500"]) })
+				const o = swap("ladder")
+
+				expect(await filler.calculateProfitability(o)).toBeCloseTo(1.22, 2)
+				// The second still goes out on the ask's price, as a bid whose margin is unknown.
+				expect(bidPlans(filler, o.id!)).toMatchObject([
+					{ limitOrderId: "first", partialFill: true },
+					{ limitOrderId: "second", partialFill: true, profit: 0 },
+				])
+			})
+
+			it("refuses a bid once earlier ones have used the depth that paid for it", async () => {
+				// A thin ask at 1501 with 10 USDC left stands in front of the one at 1520. The first partial
+				// takes those 10 and about 457 of the 500, and earns about $6.10. That leaves the second 43
+				// USDC at 1520 and the rest at 1501, the nearest price: about $3.99 against $5.
+				const filler = gateFiller(usdcOnBoth(), estimate, {
+					limitOrders: await ladder(["1501", "10"], ["1520", "500"]),
+				})
+				const o = swap("ladder-thin")
+
+				expect(await filler.calculateProfitability(o)).toBeCloseTo(1.1, 1)
+				expect(bidPlans(filler, o.id!)).toMatchObject([{ limitOrderId: "first" }])
+			})
+
+			it("starts the next evaluation from the whole depth again", async () => {
+				const filler = gateFiller(usdcOnBoth(), estimate, { limitOrders: await ladder(["1520", "500"]) })
+
+				for (const id of ["ladder-once", "ladder-again"]) {
+					await filler.calculateProfitability(swap(id))
+					expect((bidPlans(filler, id)[0] as { profit: number }).profit, id).toBeCloseTo(1.22, 2)
+				}
+			})
+		})
+
+		it("refuses a bid the book shows to earn nothing, when nothing prices the payout token", async () => {
+			// 9,500 CNGN takes 100 ZARP. Sold back at 94 they lose 100 CNGN and at 95 they earn none, and
+			// it takes no dollar value to see that neither pays for the gas. The 100 CNGN they earn at 96
+			// have no dollar value, so that bid goes out on the operator's rate.
+			const cases: [ask: string, bids: number][] = [
+				["94", 0],
+				["95", 0],
+				["96", 1],
+			]
+			for (const [ask, bids] of cases) {
+				const limitOrders = await limitOrderStore([
+					{ base: "ZARP", quote: "CNGN", side: "BID", fillChain: DST, price: "95", size: "9500", acceptedSources: [SRC] },
+					{ base: "ZARP", quote: "CNGN", side: "ASK", fillChain: DST, price: ask, size: "10000", acceptedSources: [SRC] },
+				])
+				const filler = gateFiller(zarpCngnRegistry(), estimate, { limitOrders, minPartialFillUsd: 0 })
+				const o = order(
+					`unpriced-margin-${ask}`,
+					{ token: bytes20ToBytes32(ZARP), amount: parseUnits("1000", 18) },
+					{ token: bytes20ToBytes32(CNGN), amount: parseUnits("90000", 18) },
+					parseUnits("4", 6),
+				)
+
+				expect(await filler.calculateProfitability(o), ask).toBe(0)
+				expect(bidPlans(filler, o.id!), ask).toHaveLength(bids)
+			}
+		})
+	})
+
+	describe("a bid for the whole of a leg another solver has partly filled", () => {
+		// Execution costs $1 and the order carries $0.10 of fees.
+		const estimate = { fillGas: parseUnits("0.4", 6), relayer: parseUnits("0.6", 6) }
+		/** Buys USDC at 1505, and sells it at `ask` when given. */
+		const book = (ask?: string) => {
+			const bid = { base: "USDC", quote: "CNGN", side: "BID" as const, fillChain: DST, price: "1505", size: "10000000", acceptedSources: [SRC] }
+			return limitOrderStore(ask ? [bid, { ...bid, side: "ASK" as const, price: ask, size: "10000" }] : [bid])
+		}
+		/** 1000 USDC in, asking 1.5M CNGN. */
+		const swap = (id: string) =>
+			order(
+				id,
+				{ token: bytes20ToBytes32(USDC), amount: parseUnits("1000", 6) },
+				{ token: bytes20ToBytes32(CNGN), amount: parseUnits("1500000", 18) },
+				parseUnits("0.1", 6),
+			)
+		/** A filler that finds `credited` CNGN of the ask already delivered. */
+		const fx = async (credited: string, ask?: string) =>
+			gateFiller(usdcOnBoth(), estimate, { limitOrders: await book(ask), filled: [parseUnits(credited, 18)] })
+
+		it("is held to the margin on the escrow that is left", async () => {
+			// Whole, the fill sells 1000 USDC back at 1510 for 5,000 CNGN more than it paid: about $3.32
+			// against $0.90 short.
+			const whole = await fx("0", "1510")
+			expect(await whole.calculateProfitability(swap("untouched"))).toBeCloseTo(2.42, 2)
+			expect(bidPlans(whole, "untouched")).toHaveLength(1)
+
+			// With 90% delivered the gateway releases 100 USDC for 150,500 CNGN, which earns 500 CNGN:
+			// about $0.33 against the same $0.90.
+			const filler = await fx("1350000", "1510")
+			const o = swap("mostly-filled")
+			expect(await filler.calculateProfitability(o)).toBe(0)
+			expect(bidPlans(filler, o.id!)).toHaveLength(0)
+			expect(feeCheckWaived(filler, o.id!)).toBe(false)
+		})
+
+		it("scores the margin on the escrow that is left", async () => {
+			// Half delivered: 500 USDC for 752,500 CNGN sells back at 1600 for 47,500 more, about $31.56.
+			const filler = await fx("750000", "1600")
+			const o = swap("half-filled")
+
+			expect(await filler.calculateProfitability(o)).toBeCloseTo(30.66, 2)
+			expect(bidPlans(filler, o.id!)).toHaveLength(1)
+			expect(partialFill(filler, o.id!)).toBe(false)
+		})
+
+		it("holds what is still open to `minOrderSizeUsd`, not the order it was", async () => {
+			// Nothing quotes the other side, so only the fee check stands between these and a bid.
+			const cases: [credited: string, openUsd: number, bids: number][] = [
+				["1350000", 100, 1],
+				["1470000", 20, 1],
+				["1485000", 10, 0],
+			]
+			for (const [credited, openUsd, bids] of cases) {
+				const filler = await fx(credited)
+				const o = swap(`open-${openUsd}`)
+
+				// A bid let through scores what its fees fall short by.
+				expect(await filler.calculateProfitability(o), o.id).toBeCloseTo(bids ? -0.9 : 0, 6)
+				expect(bidPlans(filler, o.id!), o.id).toHaveLength(bids)
+				expect(feeCheckWaived(filler, o.id!), o.id).toBe(bids > 0)
+			}
+		})
+
+		it("holds a same-asset fill to the spread on the escrow that is left", async () => {
+			// 0.1% of $10,000 is $10 against $5 of cost. With 80% delivered it is $2.
+			const cases: [credited: string, bids: number][] = [
+				["0", 1],
+				["7992", 0],
+			]
+			for (const [credited, bids] of cases) {
+				const filler = gateFiller(
+					new AssetRegistry(cfg),
+					{ fillGas: parseUnits("2", 6), relayer: parseUnits("3", 6) },
+					{
+						limitOrders: await limitOrderStore([
+							{ base: "USDC", quote: "USDC", side: "BID", fillChain: DST, price: "0.999", size: "100000", acceptedSources: [SRC] },
+						]),
+						filled: [parseUnits(credited, 6)],
+					},
+				)
+				const o = order(
+					`same-asset-credited-${credited}`,
+					{ token: bytes20ToBytes32(USDC), amount: parseUnits("10000", 6) },
+					{ token: bytes20ToBytes32(USDC), amount: parseUnits("9990", 6) },
+					0n,
+				)
+
+				await filler.calculateProfitability(o)
+				expect(bidPlans(filler, o.id!), o.id).toHaveLength(bids)
+			}
+		})
+
+		it("is not made when what the leg has been credited cannot be read", async () => {
+			const filler = gateFiller(usdcOnBoth(), estimate, {
+				limitOrders: await book("1600"),
+				filled: new Error("the fill chain did not answer"),
+			})
+			const o = swap("unreadable")
+
+			expect(await filler.calculateProfitability(o)).toBe(0)
+			expect(bidPlans(filler, o.id!)).toHaveLength(0)
 		})
 	})
 

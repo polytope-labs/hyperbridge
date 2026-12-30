@@ -56,9 +56,10 @@ export interface EmbeddedSshServerOptions {
 	deviceLabel?: (fingerprint: string) => string | undefined
 	/**
 	 * Whether any key could log in right now. Asked once for each inbound
-	 * stream, so it has to be cheap. While it is false a stream is destroyed
-	 * unread, which keeps a server nobody has paired with from doing a key
-	 * exchange for whoever finds its port. Left out, every stream is read.
+	 * stream, ahead of the pace, so it has to be cheap. While it is false a
+	 * stream is destroyed unread, which keeps a server nobody has paired with
+	 * from doing a key exchange for whoever finds its port. Left out, every
+	 * stream is read.
 	 */
 	reachable?: () => boolean
 	/** Milliseconds a connection may spend unauthenticated. */
@@ -526,10 +527,18 @@ export class EmbeddedSshServer {
 		this.server.injectSocket(socket as unknown as Socket)
 	}
 
-	/** Why the next stream from `source` will not be read, if it will not. Asking spends that stream's place in the pace. */
+	/**
+	 * Why the next stream from `source` will not be read, if it will not. Asking
+	 * spends that stream's place in the pace, unless nobody could log in over
+	 * it. The pace bounds the key exchanges done, and none is done for a stream
+	 * dropped unread, so whether anyone could log in is asked first. Asked
+	 * second, the strangers who find the port while nothing is paired would use
+	 * the turns up, and the first device to scan a code would be dropped for the
+	 * pace.
+	 */
 	private refusalFor(source: string): Refusal | undefined {
-		if (!this.takeTurn(source)) return "pace"
 		if (this.opts.reachable !== undefined && !this.opts.reachable()) return "unreachable"
+		if (!this.takeTurn(source)) return "pace"
 		return undefined
 	}
 

@@ -143,6 +143,8 @@ export class LoggerContext {
 	private readonly sinks = new Set<LogSink>()
 	private base: pino.Logger | undefined
 	private readonly children = new Map<string, pino.Logger>()
+	/** The children the level does not apply to, by module. */
+	private readonly auditChildren = new Map<string, pino.Logger>()
 
 	constructor(options: { level?: LogLevel; sink?: LogSink } = {}) {
 		// Checked here rather than at the first log: pino throws on an unknown level,
@@ -165,6 +167,7 @@ export class LoggerContext {
 	private invalidate(): void {
 		this.base = undefined
 		this.children.clear()
+		this.auditChildren.clear()
 	}
 
 	private baseLogger(): pino.Logger {
@@ -206,6 +209,18 @@ export class LoggerContext {
 		return child
 	}
 
+	private auditChildFor(module: string): pino.Logger {
+		let child = this.auditChildren.get(module)
+		if (!child) {
+			// A child has a level of its own and the base logger's sinks and
+			// serializers. With no sink it stays silent: there is nowhere to write.
+			const level = this.sinks.size === 0 ? "silent" : "trace"
+			child = this.baseLogger().child(module ? { moduleTag: `[${module}]` } : {}, { level })
+			this.auditChildren.set(module, child)
+		}
+		return child
+	}
+
 	/** Registers a destination and returns a function that removes it. */
 	addSink(sink: LogSink): () => void {
 		this.sinks.add(sink)
@@ -230,9 +245,19 @@ export class LoggerContext {
 		return new ModuleLogger(this, module)
 	}
 
+	/**
+	 * A logger tagged with `module` whose records are written whatever the level
+	 * is, to the same sinks as every other record. For the few lines that say who
+	 * changed what: the level is one of the things that can be changed, and
+	 * turning it down must not be a way to stop those lines.
+	 */
+	audit(module: string): Logger {
+		return new ModuleLogger(this, module, true)
+	}
+
 	/** @internal — used by {@link ModuleLogger} to resolve per call. */
-	resolve(module?: string): pino.Logger {
-		return this.childFor(module)
+	resolve(module?: string, audit = false): pino.Logger {
+		return audit ? this.auditChildFor(module ?? "") : this.childFor(module)
 	}
 }
 
@@ -241,11 +266,12 @@ class ModuleLogger implements Logger {
 	constructor(
 		private readonly context: LoggerContext,
 		private readonly module?: string,
+		private readonly audit = false,
 	) {}
 
 	private forward(method: keyof Logger): LogFn {
 		// biome-ignore lint/suspicious/noExplicitAny: pino's LogFn overloads don't survive a generic forward
-		return (...args: any[]) => (this.context.resolve(this.module)[method] as (...a: any[]) => void)(...args)
+		return (...args: any[]) => (this.context.resolve(this.module, this.audit)[method] as (...a: any[]) => void)(...args)
 	}
 
 	trace = this.forward("trace")
@@ -287,6 +313,11 @@ export function getLogger(moduleOrOptions?: string | LoggerOptions): Logger {
 	const options: LoggerOptions =
 		typeof moduleOrOptions === "string" ? { module: moduleOrOptions } : moduleOrOptions || {}
 	return processContext.get(options.module)
+}
+
+/** A logger on the process-wide context whose records are written whatever its level is: see {@link LoggerContext.audit}. */
+export function getAuditLogger(module: string): Logger {
+	return processContext.audit(module)
 }
 
 /** The fallback context, for constructors that were given none. */

@@ -71,8 +71,8 @@ function makeEvalContractService(
 			relayerFeeInSourceFeeToken: 0n,
 			dispatchFee: 0n,
 		}),
-		// No prior partial fills on-chain: an under-fill stays eligible.
-		partialFillsFor: async () => [0n],
+		// No prior partial fills on-chain, on any leg: an under-fill stays eligible.
+		partialFillsFor: async (order: Order) => order.output.assets.map(() => 0n),
 		limitOrderSpent: async (_chain: string, budgetId: HexString) => {
 			spentReads.push(budgetId)
 			return spent(budgetId)

@@ -43,7 +43,7 @@ import { isProfitPeriod } from "@/orderbook/profitability"
 import type { LimitOrderController } from "@/simplex"
 import type { BalanceProvider } from "../BalanceProvider"
 import type { BridgeTopUp, TopUpPayToken } from "../BridgeTopUp"
-import { getLogger, type LogLevel } from "../Logger"
+import { getAuditLogger, getLogger, type LogLevel } from "../Logger"
 import { PendingOpOnNonceError, SubmittedUnconfirmedError } from "../submission"
 import { DEFAULT_TUNNEL_RELAY, parseRelayAddress, relayKey, type TunnelControls } from "../tunnel/TunnelService"
 import {
@@ -395,6 +395,13 @@ function assertSocketPathFits(path: string): void {
 export class UiServer {
 	private server: Server
 	private logger = getLogger("ui")
+	/**
+	 * For the lines the log level must not hide: what a paired device asked for,
+	 * and a change of the level itself. A device can change the level like any
+	 * other setting, and these are the lines that say what was done from a phone
+	 * its owner no longer holds.
+	 */
+	private audit = getAuditLogger("ui")
 	private mode: UiMode
 	private operator?: OperatorContext
 	private setup?: SetupContext
@@ -902,11 +909,12 @@ export class UiServer {
 		// how it was answered. Never the body or a header, which carry keys and
 		// recipients. Registered ahead of the guards so a refused request is logged
 		// too, and on `close`, which fires once whether the answer went out or the
-		// channel dropped first (there is no status then).
+		// channel dropped first (there is no status then). Written whatever the log
+		// level is: the level is one of the things a device can change.
 		if (provenance === "tunnel" && method !== "GET" && method !== "HEAD") {
 			const device = deviceOf(req.socket)
 			res.once("close", () => {
-				this.logger.info(
+				this.audit.info(
 					{ device, method, path, status: res.headersSent ? res.statusCode : undefined },
 					"Change requested from a paired device",
 				)
@@ -1867,10 +1875,13 @@ export class UiServer {
 		if (!level || !(LOG_LEVELS as readonly string[]).includes(level)) {
 			return sendJson(res, 400, { error: `level must be one of ${LOG_LEVELS.join(", ")}` })
 		}
+		// Said before the level moves, and whatever it is or is about to be: under
+		// either this could be one of the lines left out, and it is the one that
+		// says why the log goes quiet from here on.
+		this.audit.warn({ level, device: deviceOf(req.socket) }, "Log level changed from the UI")
 		this.operator!.setLogLevel(level as LogLevel)
 		this.operator!.config.simplex.logging = level
 		const persisted = this.persistConfig()
-		this.logger.warn({ level, device: deviceOf(req.socket) }, "Log level changed from the UI")
 		return sendJson(res, 200, { level, persisted })
 	}
 

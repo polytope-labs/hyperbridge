@@ -46,6 +46,17 @@ it("bounds health responses as well as status responses", async () => {
 	})
 })
 
+it("tells a health probe that got no answer in time from one whose answer was cut off", async () => {
+	const stalled = await listen(() => {})
+	await expect(probeHealth({ socketPath: stalled, dataDir: "unused" }, { timeoutMs: 50 })).resolves.toEqual({
+		state: "unavailable",
+		detail: "ETIMEDOUT: Simplex /health request timed out",
+		timedOut: true,
+	})
+	const flooded = await listen((_req, res) => res.end("x".repeat(65_537)))
+	expect(await probeHealth({ socketPath: flooded, dataDir: "unused" })).not.toHaveProperty("timedOut")
+}, 1_000)
+
 it("names the route without its query when a request fails, so a nonce does not make each failure read differently", async () => {
 	const path = await listen((_req, res) => res.end("x".repeat(65_537)))
 	await expect(socketRequest(path, "/health?nonce=a-one-time-value", "GET")).rejects.toThrow(

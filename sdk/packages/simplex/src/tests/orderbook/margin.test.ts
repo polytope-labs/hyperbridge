@@ -19,8 +19,10 @@ const resting = async (...orders: Partial<TestLimitOrder>[]): Promise<LimitOrder
 		)
 	).open()
 
-/** A margin on input the opposite orders have room for all of. */
-const backed = (amount: bigint) => ({ amount, backed: true })
+/** A margin on input the opposite orders have room for all of, whatever it drew on each. */
+const backed = (amount: bigint) => expect.objectContaining({ amount, backed: true })
+/** A margin on more input than they have room for. */
+const unbacked = (amount: bigint) => expect.objectContaining({ amount, backed: false })
 
 describe("bookMargin", () => {
 	it("prices a bid's input at the nearest ask", async () => {
@@ -85,10 +87,10 @@ describe("bookMargin", () => {
 			return bookMargin({ order: open[0], open, input: 100n * ONE, paid: 145_000n * ONE })
 		}
 		// Little left takes nothing away from a good price, or from a losing one.
-		expect(await against(["1500", "1"])).toEqual({ amount: 5_000n * ONE, backed: false })
-		expect(await against(["1440", "10"])).toEqual({ amount: -1_000n * ONE, backed: false })
+		expect(await against(["1500", "1"])).toEqual(unbacked(5_000n * ONE))
+		expect(await against(["1440", "10"])).toEqual(unbacked(-1_000n * ONE))
 		// 10 USDC at 1451 earns 10 cNGN and 40 at 1500 earns 2,000. The other 50 earn 50 at 1451.
-		expect(await against(["1500", "40"], ["1451", "10"])).toEqual({ amount: 2_060n * ONE, backed: false })
+		expect(await against(["1500", "40"], ["1451", "10"])).toEqual(unbacked(2_060n * ONE))
 		// Room for exactly the input is room enough.
 		expect(await against(["1500", "90"], ["1451", "10"])).toEqual(backed(4_510n * ONE))
 	})
@@ -100,10 +102,87 @@ describe("bookMargin", () => {
 			{ price: "1000", size: "1000" },
 		)
 		// 1,000 cNGN buys back 1 USDC at 1000, and the other 149,000 buy back 119.2 at 1250.
-		expect(bookMargin({ order: open[0], open, input: 150_000n * ONE, paid: 100n * ONE })).toEqual({
-			amount: (202n * ONE) / 10n,
-			backed: false,
+		expect(bookMargin({ order: open[0], open, input: 150_000n * ONE, paid: 100n * ONE })).toEqual(
+			unbacked((202n * ONE) / 10n),
+		)
+	})
+
+	it("says what it counted on each opposite order to take", async () => {
+		const open = await resting(
+			{},
+			{ id: "far", side: "ASK", price: "1500", size: "1000" },
+			{ id: "near", side: "ASK", price: "1451", size: "10" },
+		)
+		const fill = { order: open[0], open, paid: 145_000n * ONE }
+		expect(bookMargin({ ...fill, input: 100n * ONE })?.draws).toEqual([
+			["near", 10n * ONE],
+			["far", 90n * ONE],
+		])
+		// An order it never reached is not drawn on.
+		expect(bookMargin({ ...fill, input: 4n * ONE })?.draws).toEqual([["near", 4n * ONE]])
+
+		const sameAsset = await resting({ quote: "USDC", price: "0.999" })
+		expect(bookMargin({ order: sameAsset[0], open: sameAsset, input: 1000n * ONE, paid: 999n * ONE })?.draws).toEqual([])
+	})
+
+	it("takes what earlier fills were counted as selling into an order off its depth", async () => {
+		const open = await resting({}, { id: "ask", side: "ASK", price: "1500", size: "100" })
+		/** 60 USDC bought for 87,000 cNGN: 3,000 cNGN at 1500. */
+		const fill = { order: open[0], open, input: 60n * ONE, paid: 87_000n * ONE }
+
+		const first = bookMargin(fill)
+		expect(first).toEqual(backed(3_000n * ONE))
+		// The 40 USDC of room the first left is not room for a second 60.
+		const second = bookMargin({ ...fill, drawn: new Map(first?.draws) })
+		expect(second).toEqual(unbacked(3_000n * ONE))
+		expect(second?.draws).toEqual([["ask", 40n * ONE]])
+
+		// More counted than the order has left is no room, not room below zero.
+		const none = bookMargin({ ...fill, drawn: new Map([["ask", 500n * ONE]]) })
+		expect(none).toEqual(unbacked(3_000n * ONE))
+		expect(none?.draws).toEqual([])
+	})
+
+	it("still prices input beyond the depth at the nearest order once earlier fills have used it up", async () => {
+		const open = await resting(
+			{},
+			{ id: "far", side: "ASK", price: "1500", size: "90" },
+			{ id: "near", side: "ASK", price: "1451", size: "10" },
+		)
+		/** 100 USDC bought for 145,000 cNGN. */
+		const fill = { order: open[0], open, input: 100n * ONE, paid: 145_000n * ONE }
+		expect(bookMargin(fill)).toEqual(backed(4_510n * ONE))
+
+		// With 50 of the far ask's 90 and all of the near one's 10 spoken for, 40 USDC earn 2,000 cNGN
+		// at 1500 and the other 60 earn 60 at 1451: the near ask is still the least the book gives.
+		const later = bookMargin({
+			...fill,
+			drawn: new Map([
+				["near", 10n * ONE],
+				["far", 50n * ONE],
+			]),
 		})
+		expect(later).toEqual(unbacked(2_060n * ONE))
+		expect(later?.draws).toEqual([["far", 40n * ONE]])
+	})
+
+	it("is not raised by earlier fills using up the depth at a thinner price", async () => {
+		const open = await resting(
+			{},
+			{ id: "far", side: "ASK", price: "1500", size: "1000" },
+			{ id: "near", side: "ASK", price: "1451", size: "10" },
+		)
+		// Beside a fill that took the near ask's 10 USDC, all 100 sell at 1500 for 5,000 cNGN. Should
+		// that fill not land, 10 of them sell at 1451, and the margin is the 4,510 it is without it.
+		const later = bookMargin({
+			order: open[0],
+			open,
+			input: 100n * ONE,
+			paid: 145_000n * ONE,
+			drawn: new Map([["near", 10n * ONE]]),
+		})
+		expect(later).toEqual(backed(4_510n * ONE))
+		expect(later?.draws).toEqual([["far", 100n * ONE]])
 	})
 
 	it("ignores an opposite order with nothing left", async () => {

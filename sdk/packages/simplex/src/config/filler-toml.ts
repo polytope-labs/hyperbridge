@@ -424,6 +424,17 @@ export function validateConfig(config: FillerTomlConfig, cliWatchOnly = false): 
 		}
 	}
 
+	// `tunnel = false` under [simplex] is a value where the [simplex.tunnel] table
+	// belongs. It would be read as a table with nothing set in it, which leaves
+	// remote access to its default without a word: on under the desktop app, and
+	// off under the CLI for `tunnel = true`.
+	const tunnel: unknown = config.simplex.tunnel
+	if (tunnel !== undefined && (typeof tunnel !== "object" || tunnel === null || Array.isArray(tunnel))) {
+		throw new Error(
+			`simplex.tunnel must be a table, written as [simplex.tunnel] with enabled = true or false under it; got ${Array.isArray(tunnel) ? "an array" : describeValue(tunnel)}`,
+		)
+	}
+
 	// Remote access is on only for a real `true`, so a quoted "true" would
 	// otherwise leave it off without a word.
 	const tunnelEnabled: unknown = config.simplex.tunnel?.enabled

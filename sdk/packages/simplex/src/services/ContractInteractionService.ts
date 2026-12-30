@@ -859,10 +859,11 @@ export class ContractInteractionService {
 	 * A partially filled order has had its escrow drawn down, so the pro-rata
 	 * release a later filler receives is computed against the *residual*, not
 	 * against `order.inputs[i].amount`. A strategy that prices off the original
-	 * inputs would overstate its take, which is why the partial-fill path refuses
-	 * any order this reports as already touched.
+	 * inputs would overstate its take, so every bid is settled against what this
+	 * reports, and an under-fill is refused on any order it reports as touched.
 	 *
-	 * Same-chain concept only — the cross-chain path has no partial-fill state.
+	 * Read on `chain`, the chain the order is filled on: that gateway keeps the
+	 * progress for same-chain and cross-chain orders alike.
 	 */
 	async partialFillsFor(order: Order, chain: string): Promise<bigint[]> {
 		const client = this.clientManager.getPublicClient(chain)

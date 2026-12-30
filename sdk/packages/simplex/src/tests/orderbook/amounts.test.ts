@@ -279,4 +279,34 @@ describe("settleLeg", () => {
 		expect(settleLeg({ escrowInput: 1000n, requiredOutput: 10n, quotedInput: 50n, offeredOutput: 1n })).toBeNull()
 		expect(settleLeg({ escrowInput: 100n, requiredOutput: 100n, quotedInput: 0n, offeredOutput: 1n })).toBeNull()
 	})
+
+	it("caps a bid at what a partly filled leg still needs, and releases only the escrow that is left", () => {
+		// `RateFillMathTest.testRate_CappedQuotePaysLaterSurplus`: with 60 of 100 already credited, a bid
+		// for the whole leg is credited 40, releases 400 of the 1,000 and pays its own rate on those.
+		const leg = { escrowInput: 1000n, requiredOutput: 100n, quotedInput: 1000n, offeredOutput: 120n }
+		expect(settleLeg({ ...leg, previousCredit: 60n })).toEqual({ released: 400n, paid: 48n })
+		// Nothing credited is the leg nobody has filled.
+		expect(settleLeg({ ...leg, previousCredit: 0n })).toEqual({ released: 1000n, paid: 120n })
+
+		// `testRate_MaximumAmountsCappedCompletion`.
+		const max = 2n ** 256n - 1n
+		expect(
+			settleLeg({ escrowInput: max, requiredOutput: max - 1n, previousCredit: max - 2n, quotedInput: max, offeredOutput: max }),
+		).toEqual({ released: 2n, paid: 2n })
+	})
+
+	it("releases what earlier fills left of the escrow, whatever their releases rounded away", () => {
+		// 499 of 997 credited released 500 of the 1,000 (500.50, rounded down).
+		const leg = { escrowInput: 1000n, requiredOutput: 997n, previousCredit: 499n }
+		// The fill that completes the leg is credited the other 498 and gets the other 500.
+		expect(settleLeg({ ...leg, quotedInput: 1000n, offeredOutput: 1000n })).toEqual({ released: 500n, paid: 500n })
+		// A partial takes the credit to 798, which has released 800 (800.40) in all.
+		expect(settleLeg({ ...leg, quotedInput: 300n, offeredOutput: 300n })).toEqual({ released: 300n, paid: 300n })
+	})
+
+	it("answers null for a leg with nothing left to fill", () => {
+		const leg = { escrowInput: 1000n, requiredOutput: 100n, quotedInput: 1000n, offeredOutput: 120n }
+		expect(settleLeg({ ...leg, previousCredit: 100n })).toBeNull()
+		expect(settleLeg({ ...leg, previousCredit: 101n })).toBeNull()
+	})
 })

@@ -7,9 +7,19 @@ import type { TunnelStatusDto } from "../types"
 import { RemoteAccess } from "./RemoteAccess"
 
 // jsdom draws nothing, so the QR is stood in for by a URL that names the code it would encode.
-vi.mock("qrcode", () => ({ default: { toDataURL: async (text: string) => `data:text/plain,${text}` } }))
+// A test can hold the drawing, to have a code on show before its picture is made.
+const drawing = vi.hoisted(() => ({ held: undefined as Promise<void> | undefined }))
+vi.mock("qrcode", () => ({
+	default: {
+		toDataURL: async (text: string) => {
+			await drawing.held
+			return `data:text/plain,${text}`
+		},
+	},
+}))
 
 const PAIRING = "/api/tunnel/pairing"
+const NOT_CONNECTED = "Remote access is not connected yet. Turn it on and wait for it to connect."
 
 /** One request to the pairing route, as the solver receives it. */
 interface PairingRequest {
@@ -22,6 +32,10 @@ let root: Root
 let element: HTMLDivElement
 /** The stand-in solver: its tunnel, its one outstanding code, and what was asked of it. */
 let tunnel: TunnelStatusDto["state"]
+/** When its connection to the relay began. */
+let since: number
+/** Whether turning the switch gets as far as the config file. */
+let persisted: boolean
 let outstanding: { expiresAt: number; expiresInMs: number; code: string } | undefined
 /** What a test has the status say beyond the tunnel and its code. */
 let extra: Partial<TunnelStatusDto>
@@ -46,6 +60,7 @@ function status(): TunnelStatusDto {
 		state: tunnel,
 		relay: "relay.example:22",
 		port: connection.port,
+		...(tunnel === "connected" ? { connectedAt: since } : {}),
 		hostFingerprint: connection.hostFingerprint,
 		operatorFingerprint: "SHA256:operator",
 		devices: [],
@@ -61,6 +76,18 @@ async function whileHeld(method: string) {
 	if (waiting !== -1) await held.splice(waiting, 1)[0].released
 }
 
+/** The relay connection goes, and with it the code that named its port. */
+function drop() {
+	tunnel = "reconnecting"
+	outstanding = undefined
+}
+
+/** The solver reaches the relay again, on a connection that begins now. */
+function reconnect() {
+	tunnel = "connected"
+	since += 5000
+}
+
 async function solver(path: string, init?: RequestInit): Promise<Response> {
 	const method = init?.method ?? "GET"
 	asked += 1
@@ -73,13 +100,30 @@ async function solver(path: string, init?: RequestInit): Promise<Response> {
 	if (path === "/api/tunnel" && method === "PUT") {
 		const { enabled } = JSON.parse(String(init?.body)) as { enabled: boolean }
 		extra = { ...extra, enabled }
-		tunnel = enabled ? "connected" : "disabled"
-		return Response.json({ ...status(), persisted: true })
+		if (enabled) reconnect()
+		else {
+			drop()
+			tunnel = "disabled"
+		}
+		return Response.json({ ...status(), persisted })
 	}
 	if (path === "/api/tunnel/devices/revoke") {
 		if (!extra.devices?.length) return Response.json({ error: "No device with that fingerprint" }, { status: 404 })
 		extra = { ...extra, devices: [] }
 		return Response.json({ removed: true })
+	}
+	if (path === "/api/tunnel/devices") {
+		await whileHeld(method)
+		const { label } = JSON.parse(String(init?.body)) as { label: string }
+		const device = {
+			fingerprint: `SHA256:${label}`,
+			label,
+			addedAt: Date.now(),
+			connected: false,
+			canConnect: true,
+		}
+		extra = { ...extra, devices: [...(extra.devices ?? []), device] }
+		return Response.json({ device }, { status: 201 })
 	}
 	const [route, query] = path.split("?")
 	if (route !== PAIRING) throw new Error(`Unexpected request: ${method} ${path}`)
@@ -96,6 +140,8 @@ async function solver(path: string, init?: RequestInit): Promise<Response> {
 		if (cancelled) outstanding = undefined
 		return Response.json({ cancelled })
 	}
+	// A code names the port the relay leased, so there is none to give without a connection.
+	if (tunnel !== "connected") return Response.json({ error: NOT_CONNECTED }, { status: 409 })
 	// The panel tells its code from another by when it lapses. The clock here stands still, so
 	// each code is given a lapse of its own, as codes issued a moment apart have.
 	outstanding = {
@@ -125,6 +171,19 @@ function hold(method: "GET" | "POST" | "DELETE"): () => Promise<void> {
 	})
 	held.push({ method, released })
 	return async () => {
+		release()
+		await settle()
+	}
+}
+
+/** Holds the drawing of QR pictures. The function it returns lets them be drawn. */
+function holdDrawing(): () => Promise<void> {
+	let release!: () => void
+	drawing.held = new Promise<void>((resolve) => {
+		release = resolve
+	})
+	return async () => {
+		drawing.held = undefined
 		release()
 		await settle()
 	}
@@ -166,10 +225,21 @@ async function click(label: string) {
 	await settle()
 }
 
+/** Types into one of the SSH client tab's fields. */
+async function enter(selector: string, value: string) {
+	const field = element.querySelector<HTMLInputElement | HTMLTextAreaElement>(selector)
+	if (!field) throw new Error(`Missing ${selector}`)
+	await act(async () => {
+		Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), "value")?.set?.call(field, value)
+		field.dispatchEvent(new Event("input", { bubbles: true }))
+	})
+}
+
 /** The code whose QR is on the screen. */
 const onShow = () =>
 	element.querySelector(".tunnel-pair-code img")?.getAttribute("src")?.replace("data:text/plain,", "")
 const title = () => element.querySelector(".tunnel-pair h3")?.textContent
+const toggle = () => element.querySelector<HTMLInputElement>('input[aria-label="Remote access"]')
 const mints = () => requests.filter((request) => request.method === "POST").length
 const withdrawals = () => requests.filter((request) => request.method === "DELETE")
 
@@ -179,6 +249,9 @@ beforeEach(() => {
 	// real, for `settle`.
 	vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] })
 	tunnel = "connected"
+	since = 1_790_000_000_000
+	persisted = true
+	drawing.held = undefined
 	outstanding = undefined
 	extra = {}
 	behindMs = 0
@@ -380,6 +453,117 @@ describe("the pairing code", () => {
 		expect(onShow()).toBe("code-2")
 	})
 
+	it("is asked for again when the relay drops and connects again", async () => {
+		await open()
+		drop()
+		await wait(1000)
+		expect(title()).toBe("Waiting for the relay")
+		expect(onShow()).toBeUndefined()
+
+		reconnect()
+		await wait(1000)
+		expect(onShow()).toBe("code-2")
+		expect(outstanding?.code).toBe("code-2")
+	})
+
+	it("is asked for again on a connection made between two reads of the status", async () => {
+		await open()
+		drop()
+		reconnect()
+		await wait(1000)
+		expect(onShow()).toBe("code-2")
+		expect(outstanding?.code).toBe("code-2")
+	})
+
+	it("is asked for again when the switch is turned off and on", async () => {
+		await open()
+		await act(async () => toggle()?.click())
+		await settle()
+		expect(title()).toBe("Waiting for the relay")
+		expect(mints()).toBe(1)
+
+		await act(async () => toggle()?.click())
+		await settle()
+		expect(onShow()).toBe("code-2")
+	})
+
+	it("is asked for again once the relay connects when its request met a relay that had just dropped", async () => {
+		const arrive = hold("POST")
+		await open()
+		drop()
+		await arrive()
+		expect(element.querySelector("p.error")?.textContent).toBe(NOT_CONNECTED)
+
+		await wait(3000)
+		expect(title()).toBe("Waiting for the relay")
+		reconnect()
+		await wait(1000)
+		expect(onShow()).toBe("code-2")
+		// What the refused request said is no longer so.
+		expect(element.querySelector("p.error")).toBeNull()
+	})
+
+	it("stands when it was issued on a connection the status had yet to tell of", async () => {
+		await open()
+		await see("hidden")
+		// The relay dropped and connected again with the page hidden, and no status was read since.
+		since += 5000
+		await see("visible")
+		expect(onShow()).toBe("code-2")
+		expect(mints()).toBe(2)
+	})
+
+	it("is asked for by a tab opened again while the request of the one before it is on its way", async () => {
+		const arrive = hold("POST")
+		await open()
+		await click("SSH client")
+		await click("Pair device")
+		expect(title()).toBe("Scan to pair")
+		expect(mints()).toBe(1)
+
+		// The first tab's code is withdrawn as it arrives, and the tab now open asks for its own.
+		await arrive()
+		expect(onShow()).toBe("code-2")
+		expect(outstanding?.code).toBe("code-2")
+		expect(withdrawals()).toHaveLength(1)
+	})
+
+	it("is asked for by a tab opened while the SSH client tab is pairing a key", async () => {
+		await open()
+		await click("SSH client")
+		await enter(".tunnel-steps input", "Work laptop")
+		await enter(".tunnel-steps textarea", "ssh-ed25519 AAAA")
+		const answer = hold("POST")
+		await act(async () => element.querySelector<HTMLButtonElement>(".tunnel-actions button")?.click())
+		await click("Pair device")
+		expect(title()).toBe("Scan to pair")
+		expect(mints()).toBe(1)
+
+		await answer()
+		expect(element.textContent).toContain("Work laptop")
+		expect(onShow()).toBe("code-2")
+		// Asking for the code was the tab's doing, so what the operator did is still on show.
+		expect(element.textContent).toContain("Device paired")
+	})
+
+	it("is never drawn as the picture of the code before it", async () => {
+		await open()
+		expect(onShow()).toBe("code-1")
+		// A device presents the code, which spends it.
+		outstanding = undefined
+		await wait(1000)
+		expect(onShow()).toBeUndefined()
+
+		const draw = holdDrawing()
+		await click("Show a new code")
+		// The new code is out and counting down, and its picture has yet to be made.
+		expect(element.querySelector(".tunnel-pair-expiry")?.textContent).toBe("Expires in 5:00")
+		expect(onShow()).toBeUndefined()
+
+		await draw()
+		expect(onShow()).toBe("code-2")
+	})
+
 	it("leaves the code another dashboard has issued since standing", async () => {
 		await open()
 		outstanding = { expiresAt: Date.now() + 300_000, expiresInMs: 300_000, code: "theirs" }
@@ -457,7 +641,6 @@ describe("the panel", () => {
 		connected: false,
 		canConnect: true,
 	}
-	const toggle = () => element.querySelector<HTMLInputElement>('input[aria-label="Remote access"]')
 
 	it("offers the switch under the desktop app, to turn remote access off and on again", async () => {
 		extra = { enabledByDefault: true }
@@ -494,6 +677,42 @@ describe("the panel", () => {
 		expect(element.querySelector("p.error")?.textContent).toBe("No device with that fingerprint")
 		await wait(5000)
 		expect(element.querySelector("p.error")?.textContent).toBe("No device with that fingerprint")
+	})
+
+	it("keeps the warning that the switch was not saved on show when the code arrives", async () => {
+		tunnel = "disabled"
+		extra = { enabled: false }
+		persisted = false
+		await open()
+		await act(async () => toggle()?.click())
+		await settle()
+		expect(onShow()).toBe("code-1")
+		expect(element.querySelector("p.error")?.textContent).toContain("on for this run only")
+	})
+
+	it("keeps what an action came to on show when the page is seen again and a new code is asked for", async () => {
+		vi.spyOn(window, "confirm").mockReturnValue(true)
+		extra = { devices: [phone] }
+		await open()
+		await click("Revoke")
+		await see("hidden")
+		await see("visible")
+		expect(onShow()).toBe("code-2")
+		expect(element.textContent).toContain("Device revoked")
+	})
+
+	it("clears what the last action came to when the operator asks for a code", async () => {
+		vi.spyOn(window, "confirm").mockReturnValue(true)
+		extra = { devices: [phone] }
+		await open()
+		await click("Revoke")
+		outstanding = undefined
+		await wait(1000)
+		expect(element.textContent).toContain("Device revoked")
+
+		await click("Show a new code")
+		expect(onShow()).toBe("code-2")
+		expect(element.textContent).not.toContain("Device revoked")
 	})
 
 	it("clears an error of the polling's own once a poll succeeds", async () => {

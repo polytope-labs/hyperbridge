@@ -4,7 +4,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createServer as createNetServer } from "node:net"
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { probeHealth, type SolverEndpoint } from "../daemon"
+import { probeHealth, type HealthProbe, type SolverEndpoint } from "../daemon"
 import { socketPathFor } from "../desktop-paths"
 import { handleSimplexProtocol } from "../protocol"
 import { routeOf, socketProver } from "./helpers/socket-proof"
@@ -248,12 +248,111 @@ describe("solver supervision", () => {
 				proveSolver: () => supervisor.proveNow(),
 			})
 
-		await expect(send("GET")).rejects.toThrow(/has not proved/)
+		await expect(send("GET")).rejects.toThrow(/did not answer in time/)
 		await expect(supervisor.pollNow()).resolves.toMatchObject({ state: "unreachable", unproven: true })
 		expect(supervisor.endpointUnproven).toBe(true)
-		await expect(send("GET")).rejects.toThrow(/has not proved/)
-		await expect(send("POST")).rejects.toThrow(/has not proved/)
+		await expect(send("GET")).rejects.toThrow(/did not answer in time/)
+		// No answer in time is all a busy solver gives too, so a change is told that and is not sent.
+		const change = await send("POST")
+		expect(change.status).toBe(503)
+		expect(await change.json()).toEqual({ error: expect.stringMatching(/busy/) })
+		await expect(supervisor.proveNow()).rejects.toMatchObject({ code: "ETIMEDOUT" })
+		expect(supervisor.endpointUnproven).toBe(true)
 		expect(new Set(seen)).toEqual(new Set(["/health"]))
+	})
+
+	it("proves a solver again for the next read after one slow answer left it unproven", async () => {
+		const server = await fixture()
+		let pollWaits = 2_500
+		const supervisor = new SolverSupervisor({
+			endpoint: server.endpoint,
+			onChange() {},
+			probe: () => probeSolverStatus(server.endpoint, pollWaits),
+		})
+		const read = () =>
+			handleSimplexProtocol(new Request("simplex://local/api/status"), {
+				socketPath: server.socketPath,
+				uiDistDir: server.endpoint.dataDir,
+				solverUnproven: () => supervisor.endpointUnproven,
+				proveSolver: () => supervisor.proveNow(),
+			})
+		await expect(supervisor.pollNow()).resolves.toMatchObject({ state: "running" })
+		expect(supervisor.endpointUnproven).toBe(false)
+
+		// The solver is busy for longer than the poll waits for it, and it is still the solver.
+		server.setHealthDelay(150)
+		pollWaits = 50
+		await expect(supervisor.pollNow()).resolves.toMatchObject({ state: "running" })
+		expect(supervisor.endpointUnproven).toBe(true)
+		const response = await read()
+		expect(response.status).toBe(200)
+		expect(await response.json()).toMatchObject({ paused: false })
+		expect(supervisor.endpointUnproven).toBe(false)
+	})
+
+	it("keeps the verdict of the probe sent last, whichever probe ends last", async () => {
+		const polls: Array<(status: SolverStatus) => void> = []
+		const proofs: Array<(health: HealthProbe) => void> = []
+		const supervisor = new SolverSupervisor({
+			endpoint: unused,
+			onChange() {},
+			probe: () => new Promise((resolve) => polls.push(resolve)),
+			prove: () => new Promise((resolve) => proofs.push(resolve)),
+		})
+		const ready: HealthProbe = { state: "ready", mode: "operator" }
+		const occupied: HealthProbe = { state: "occupied", detail: "not the solver" }
+
+		// The poll's health answer proved the solver. Its status request is still out when the solver
+		// frees the address, another listener takes it, and a change the operator asks for finds that.
+		const stale = supervisor.pollNow()
+		const change = supervisor.proveNow()
+		proofs[0](occupied)
+		await expect(change).resolves.toBe(false)
+		polls[0]({ state: "running" })
+		await expect(stale).resolves.toEqual({ state: "running" })
+		expect(supervisor.endpointUnproven).toBe(true)
+
+		// Two proofs at once: the one sent first ends last, and what it proved is no longer there.
+		const first = supervisor.proveNow()
+		const second = supervisor.proveNow()
+		proofs[2](occupied)
+		await expect(second).resolves.toBe(false)
+		proofs[1](ready)
+		await expect(first).resolves.toBe(false)
+		expect(supervisor.endpointUnproven).toBe(true)
+
+		// The other way round: a poll that got no proof ends after a later probe was given one.
+		const slow = supervisor.pollNow()
+		const later = supervisor.proveNow()
+		proofs[3](ready)
+		await expect(later).resolves.toBe(true)
+		polls[1]({ state: "unreachable", detail: "ETIMEDOUT: Simplex /health request timed out", unproven: true })
+		await slow
+		expect(supervisor.endpointUnproven).toBe(false)
+
+		// The same for a proof that got no answer in time: the later one speaks for the endpoint.
+		const unanswered = supervisor.proveNow()
+		const answered = supervisor.proveNow()
+		proofs[5](ready)
+		await expect(answered).resolves.toBe(true)
+		proofs[4]({ state: "unavailable", detail: "ETIMEDOUT: Simplex /health request timed out", timedOut: true })
+		await expect(unanswered).resolves.toBe(true)
+	})
+
+	it("holds the endpoint unproven after a poll that throws, whatever was proved before it", async () => {
+		const supervisor = new SolverSupervisor({
+			endpoint: unused,
+			onChange() {},
+			probe: async () => {
+				throw new Error("the probe broke")
+			},
+			prove: async () => ({ state: "ready", mode: "operator" }),
+		})
+		await expect(supervisor.proveNow()).resolves.toBe(true)
+		supervisor.start()
+		supervisor.stop()
+		await vi.waitFor(() => expect(supervisor.endpointUnproven).toBe(true))
+		expect(supervisor.status).toEqual({ state: "unreachable", detail: "the probe broke", unproven: true })
 	})
 
 	it("proves the endpoint afresh on request, whatever the last poll found", async () => {

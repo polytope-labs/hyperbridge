@@ -26,8 +26,11 @@ const STATE_BADGE: Record<TunnelStatusDto["state"], string> = {
 
 type PairMode = "device" | "ssh"
 
-/** Runs one of the panel's requests: its failure shows at the foot of the panel, and a second click waits for the first. */
-type Act = (fn: () => Promise<unknown>, done?: string, key?: string) => Promise<void>
+/**
+ * Runs one of the panel's requests: its failure shows at the foot of the panel, and a second click waits for the first.
+ * One made in the `background` is the panel's own, and leaves what the operator's last action came to on show.
+ */
+type Act = (fn: () => Promise<unknown>, done?: string, key?: string, background?: boolean) => Promise<void>
 
 /** The fields an operator types into their SSH app, ready to copy one at a time. */
 function ConnectionFields(props: { connection: TunnelConnectionDto; enabled: boolean }) {
@@ -303,8 +306,10 @@ function withdrawAsPageGoes(expiresAt: number): Promise<Response> {
  * The pairing code as a QR, on screen for as long as this tab is. The app makes
  * its own key, says what it is called and pairs by presenting the code, so
  * there is nothing to fill in, and a device that pairs joins the list above.
- * A code is asked for once, when the tab opens: one that was used or has
- * lapsed is replaced only on request, and leaving the tab withdraws it.
+ * A code is asked for once, when the tab opens, and once more each time the
+ * relay connects again, since the solver cancels a code with the connection it
+ * was issued on. Until then one that was used or has lapsed is replaced only on
+ * request, and leaving the tab withdraws it.
  *
  * The first device to present the code is paired, so it is out only while the
  * operator can see it. Hiding the page or leaving it withdraws the code as
@@ -312,11 +317,12 @@ function withdrawAsPageGoes(expiresAt: number): Promise<Response> {
  * a new one when the page is seen again.
  */
 function PairingCode(props: { status: TunnelStatusDto; reload: () => Promise<void>; act: Act; pending: boolean }) {
-	const { status, reload, act } = props
+	const { status, reload, act, pending } = props
 	// With when it arrived here: the solver's clock can differ from this one by more than a code lasts.
 	const [code, setCode] = useState<TunnelPairingCodeDto & { arrivedAt: number }>()
 	const [asked, setAsked] = useState(false)
-	const [qr, setQr] = useState<string>()
+	// The picture, with the code it is of: a device that scanned one of any other code would be refused.
+	const [qr, setQr] = useState<{ of: string; url: string }>()
 	const [now, setNow] = useState(() => Date.now())
 	// Whether the operator can see the page. A code is asked for only while they can.
 	const [inFront, setInFront] = useState(() => document.visibilityState !== "hidden")
@@ -334,6 +340,10 @@ function PairingCode(props: { status: TunnelStatusDto; reload: () => Promise<voi
 	const withdrawn = useRef<Promise<unknown>>(Promise.resolve())
 	// A code names the port the relay leased, so there is none to show before then.
 	const connected = status.state === "connected"
+	// The connection a code would be for. When it began tells it from the one before, for a drop
+	// that no status read here fell in.
+	const connection = connected ? (status.connectedAt ?? 0) : undefined
+	const lastConnection = useRef(connection)
 	// Gone from the status: used, lapsed, replaced by a newer code, or withdrawn
 	// because the tunnel dropped.
 	const leftMs = code ? code.expiresInMs - Math.max(0, now - code.arrivedAt) : 0
@@ -351,8 +361,10 @@ function PairingCode(props: { status: TunnelStatusDto; reload: () => Promise<voi
 			: api.del(withdrawalPath(expiresAt))
 		withdrawn.current = sent.catch(() => undefined)
 	}, [])
+	// `background` is for a code the tab asks for of its own accord, which leaves what the
+	// operator's last action came to on show.
 	const show = useCallback(
-		() =>
+		(background: boolean) =>
 			act(
 				async () => {
 					asking.current = true
@@ -383,14 +395,27 @@ function PairingCode(props: { status: TunnelStatusDto; reload: () => Promise<voi
 				},
 				undefined,
 				"pair",
+				background,
 			),
 		[act, reload, withdraw],
 	)
+	// The solver cancels a code when the connection it was issued on drops, so the next connection
+	// is asked for one of its own. A code still standing was issued on that connection already, to
+	// a request made before the status here said the relay had connected again.
+	useEffect(() => {
+		if (lastConnection.current === connection) return
+		lastConnection.current = connection
+		if (!shown) setAsked(false)
+	}, [connection, shown])
 	useEffect(() => {
 		if (!connected || asked || !inFront) return
+		// `act` drops a request made while another under its key is out. This tab's own is the one
+		// that brings the code. Behind the SSH client tab's, or the one this tab made before the
+		// operator switched away and back, the code is asked for once that one is answered.
+		if (pending && !asking.current) return
 		setAsked(true)
-		void show()
-	}, [connected, asked, inFront, show])
+		void show(true)
+	}, [connected, asked, inFront, pending, show])
 	useEffect(() => {
 		present.current = document.visibilityState !== "hidden"
 		return () => {
@@ -428,17 +453,22 @@ function PairingCode(props: { status: TunnelStatusDto; reload: () => Promise<voi
 		}
 	}, [shown, withdraw])
 	useEffect(() => {
-		if (!code) return
+		if (!shown) return
+		const of = shown.code
 		let cancelled = false
-		QRCode.toDataURL(code.code, { errorCorrectionLevel: "M", margin: 0, width: 480 })
+		QRCode.toDataURL(of, { errorCorrectionLevel: "M", margin: 0, width: 480 })
 			.then((url) => {
-				if (!cancelled) setQr(url)
+				if (!cancelled) setQr({ of, url })
 			})
-			.catch(() => setQr(undefined))
+			.catch(() => {
+				if (!cancelled) setQr(undefined)
+			})
+		// The picture goes with its code: once that is replaced, used or lapsed, none is kept.
 		return () => {
 			cancelled = true
+			setQr(undefined)
 		}
-	}, [code])
+	}, [shown])
 	useEffect(() => {
 		const timer = setInterval(() => setNow(Date.now()), 1000)
 		return () => clearInterval(timer)
@@ -454,7 +484,7 @@ function PairingCode(props: { status: TunnelStatusDto; reload: () => Promise<voi
 		)
 	}
 	if (!shown) {
-		return props.pending ? (
+		return pending ? (
 			<PairPanel title="Scan to pair">
 				<p className="hint">Getting a code…</p>
 			</PairPanel>
@@ -462,7 +492,7 @@ function PairingCode(props: { status: TunnelStatusDto; reload: () => Promise<voi
 			<PairPanel title="No code showing">
 				<p className="hint">A code pairs one device and lasts five minutes.</p>
 				<div className="tunnel-pair-foot">
-					<button type="button" className="primary" onClick={() => void show()}>
+					<button type="button" className="primary" onClick={() => void show(false)}>
 						Show a new code
 					</button>
 				</div>
@@ -471,7 +501,7 @@ function PairingCode(props: { status: TunnelStatusDto; reload: () => Promise<voi
 	}
 	const left = Math.ceil(leftMs / 1000)
 	return (
-		<PairPanel title="Scan to pair" qr={qr}>
+		<PairPanel title="Scan to pair" qr={qr?.of === shown.code ? qr.url : undefined}>
 			<p className="hint">
 				Scan this with the app. The first device to scan it is paired and can use this whole dashboard.
 			</p>

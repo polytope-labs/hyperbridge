@@ -88,6 +88,13 @@ under "SSH client" keeps the label the operator typed. The name never decides wh
   device that pairs appears in "Paired devices". A code that was used or has lapsed is replaced
   only by "Show a new code", and leaving the tab or the sheet, hiding the page or closing it
   withdraws the code; a code taken off the screen by hiding is replaced when the page is seen again.
+  The solver cancels a code with the relay connection it was issued on, so the tab asks for one
+  again each time the relay connects, going by `connectedAt`.
+- The QR is drawn only for the code on show. It is cleared when that code is replaced, used or
+  lapses, so the picture is never of another code.
+- A code the tab asks for by itself is a background request (`useAction`'s `background` argument):
+  it leaves the last action's message or error on show, and waits for a "pair" request that is
+  already out instead of being dropped behind it.
 - **SSH client** holds the device name and public key fields, the `ssh` command, and the connection
   details (host, port, username, host key fingerprint, local port forward).
 
@@ -97,14 +104,18 @@ The desktop app starts the solver with `--remote-access-default-on`, a hidden `r
 can be paired without a setting to turn on first.
 
 - `TunnelServiceOptions.enabledByDefault` is what `[simplex.tunnel] enabled` means when the config
-  leaves it out. An `enabled = false` already in the config keeps the tunnel off.
+  leaves it out. An `enabled = false` already in the config keeps the tunnel off. A `tunnel = false`
+  written under `[simplex]` is not that setting: `validateConfig` refuses it and the solver does not
+  start, because read as an empty table it would leave the tunnel on here.
 - `GET /api/tunnel` then carries `enabledByDefault: true`.
 - `RemoteAccess.tsx` shows the same switch as under the CLI, so the tunnel can be turned off there.
 - Under the CLI the tunnel is off unless `enabled = true`.
 
 ## Constraints
 
-- A paired key opens the whole dashboard, however it was paired.
+- A paired key opens the whole dashboard, however it was paired. That includes the log level. What
+  a device asks for is logged whatever the level is: see
+  `2026-12-29-tunnel-limits-paired-device-requests-and-the-ui-socket-proof.md`.
 - Whoever scans the code first is paired. The tab says so beside the code.
 - A code is live while the "Pair device" tab is open, connected and on a page the operator can see,
   up to five minutes.

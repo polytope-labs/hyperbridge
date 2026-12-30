@@ -1052,6 +1052,35 @@ describe("reposting when the old entry will not come down", () => {
 		expect(client.submitted).toEqual(["0x00"])
 	})
 
+	it("leaves an order to a posting of it that is already under way", async () => {
+		const client = fakeClient([
+			{ kind: "accepted", order: postedOrder({ commitment: "0xa1" }), surfaced: true },
+			{ kind: "accepted", order: postedOrder({ commitment: "0xa2" }), surfaced: true },
+		])
+		const { service, store } = makeService(client)
+		const { order } = await service.create(REQUEST)
+
+		// A fill's resize has the old entry down and is waiting on the orderbook to take the new one.
+		const submit = client.submitOrder
+		let asked = false
+		let answer = () => {}
+		client.submitOrder = (userOp) =>
+			new Promise((resolve) => {
+				client.submitOrder = submit
+				asked = true
+				answer = () => resolve(submit(userOp))
+			})
+		const resizing = settleFill(service, order.id, 500_000n * ONE)
+		await vi.waitFor(() => expect(asked).toBe(true))
+
+		// A second repost alongside it would put up an entry of its own.
+		expect(await service.repost(order)).toMatchObject({ status: "resizing", commitment: "0xa1" })
+		answer()
+		await resizing
+		expect(client.submitted).toEqual(["0x00", "0x01"])
+		expect(await store.get(order.id)).toMatchObject({ status: "open", commitment: "0xa2" })
+	})
+
 	it.each(["filled", "cancelled", "expired", "rejected"] as const)(
 		"leaves a row that went %s while the old entry was coming down",
 		async (status) => {
@@ -1168,6 +1197,44 @@ describe("reposting when the old entry will not come down", () => {
 			} finally {
 				vi.useRealTimers()
 			}
+		})
+
+		it("is left to a resize still signing its withdrawal, however long that takes", async () => {
+			// A remote signer has no deadline, so a resize can hold the row long past the grace
+			// period and still go on to post. Taken over meanwhile, the order would end up with
+			// two entries and a row that records one of them.
+			const first = postedOrder({ commitment: "0xa1", quotedAmount: (1_500_000n * ONE).toString() })
+			const second = postedOrder({ commitment: "0xa2", quotedAmount: (1_000_000n * ONE).toString() })
+			const client = fakeClient([
+				{ kind: "accepted", order: first, surfaced: true },
+				{ kind: "accepted", order: second, surfaced: true },
+			])
+			const { service, store } = makeService(client)
+			const { order } = await service.create(REQUEST)
+			client.entries = [first]
+
+			// The next signature, which is the one on the resize's withdrawal, waits to be released.
+			const signer = (service as any).signer
+			const signTypedData = signer.signTypedData
+			let signing = false
+			let sign = () => {}
+			signer.signTypedData = (payload: unknown) =>
+				new Promise((resolve) => {
+					signer.signTypedData = signTypedData
+					signing = true
+					sign = () => resolve(signTypedData(payload))
+				})
+			const resizing = settleFill(service, order.id, 500_000n * ONE)
+			await vi.waitFor(() => expect(signing).toBe(true))
+
+			const later = new Date(Date.now() + 10 * 60 * 1000)
+			expect(await service.reconcile(later)).toEqual({ cancelled: 0, reposted: 0, underFunded: 0 })
+			expect(client.submitted).toEqual(["0x00"])
+
+			sign()
+			await resizing
+			expect(client.submitted).toEqual(["0x00", "0x01"])
+			expect(await store.get(order.id)).toMatchObject({ status: "open", commitment: "0xa2", orderNonce: "1" })
 		})
 
 		it("is left up while the chain has no EntryPoint to sign a new one for", async () => {

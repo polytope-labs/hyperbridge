@@ -1768,7 +1768,7 @@ describe("UiServer (operator mode)", () => {
 			// same way handleLogLevel does and assert the record survives parsing.
 			const processLike = new LoggerContext({ level: "info" })
 			processLike.addSink(logs.sink())
-			processLike.get("ui").warn({ level: "debug" }, "Log level changed from the UI")
+			processLike.audit("ui").warn({ level: "debug" }, "Log level changed from the UI")
 
 			const dto = await (await fetch(`${base}/api/logs?q=Log+level+changed`)).json()
 			expect(dto.records).toHaveLength(1)

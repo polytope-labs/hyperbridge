@@ -196,6 +196,66 @@ describe("simplex protocol proxy", () => {
 		expect(forwarded).toHaveLength(4)
 	})
 
+	it("proves the solver once for the reads that find it unproven, and refuses them only if that fails", async () => {
+		const forwarded: string[] = []
+		const socketPath = await listen((request, response) => {
+			forwarded.push(`${request.method} ${request.url}`)
+			response.end("{}")
+		})
+		const proofs: Array<(proved: boolean) => void> = []
+		const proveSolver = vi.fn(() => new Promise<boolean>((resolve) => proofs.push(resolve)))
+		const options = { socketPath, uiDistDir: uiFixture(), solverUnproven: () => true, proveSolver }
+		const read = (path: string) => handleSimplexProtocol(new Request(`simplex://local${path}`), options)
+
+		// One slow probe has left a live solver unproven. What the dashboard reads next waits for a proof.
+		const reads = [read("/api/status"), read("/api/events"), read("/health")]
+		await new Promise((resolve) => setTimeout(resolve, 20))
+		expect(proveSolver).toHaveBeenCalledTimes(1)
+		expect(forwarded).toEqual([])
+		proofs[0](true)
+		for (const response of await Promise.all(reads)) expect(response.status).toBe(200)
+		expect(proveSolver).toHaveBeenCalledTimes(1)
+		expect(forwarded).toHaveLength(3)
+
+		// Another listener has the address: the next proof fails, and nothing is sent to it.
+		const refused = [read("/api/status"), read("/api/events")]
+		proofs[1](false)
+		for (const outcome of await Promise.allSettled(refused)) {
+			expect(outcome).toMatchObject({
+				status: "rejected",
+				reason: { message: expect.stringMatching(/has not proved/) },
+			})
+		}
+		expect(proveSolver).toHaveBeenCalledTimes(2)
+		expect(forwarded).toHaveLength(3)
+	})
+
+	it("tells a change that the solver is busy when the proof gets no answer in time, and still rejects a read", async () => {
+		let requests = 0
+		const socketPath = await listen((_request, response) => {
+			requests++
+			response.end("{}")
+		})
+		const timedOut = Object.assign(new Error("The solver did not answer in time"), { code: "ETIMEDOUT" })
+		const options = {
+			socketPath,
+			uiDistDir: uiFixture(),
+			solverUnproven: () => true,
+			proveSolver: async (): Promise<boolean> => {
+				throw timedOut
+			},
+		}
+		const call = (method: string) =>
+			handleSimplexProtocol(new Request("simplex://local/api/pause", { method }), options)
+
+		// An answer the dashboard can show beside the button. It is never the answer to an EventSource.
+		const answer = await call("POST")
+		expect(answer.status).toBe(503)
+		expect(await answer.json()).toEqual({ error: expect.stringMatching(/busy/) })
+		await expect(call("GET")).rejects.toBe(timedOut)
+		expect(requests).toBe(0)
+	})
+
 	it("reports the update state and installs only for an unlocked dashboard request", async () => {
 		let unlocked = false
 		let outcome: Error | undefined

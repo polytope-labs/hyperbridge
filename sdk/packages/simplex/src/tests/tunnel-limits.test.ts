@@ -563,6 +563,37 @@ describe("EmbeddedSshServer limits", { timeout: 30_000 }, () => {
 		expect(asked).toBe(2)
 	})
 
+	it("takes no turn out of the pace for a stream it drops while nobody could log in", async () => {
+		let reachable = false
+		const server = serve({
+			streamBurst: 2,
+			streamsPerSecond: 0,
+			streamBurstPerSource: 1,
+			streamsPerSecondPerSource: 0,
+			now: () => 1_000_000,
+			reachable: () => reachable,
+		})
+		const log = captureLog()
+		// More than either burst allows, from the address a device will come from
+		// and from others: what a port anyone can find hears while nothing is paired.
+		for (let i = 0; i < 5; i++) expect(offer(server, "203.0.113.1").unread()).toBe(true)
+		for (let i = 2; i < 7; i++) expect(offer(server, `203.0.113.${i}`).unread()).toBe(true)
+		// Every one went for there being nobody to let in and none for the pace,
+		// which is said at warn, and no source is remembered for them.
+		expect(log.count("debug", "Dropped a tunnel stream unread")).toBe(10)
+		expect(log.loud()).toEqual([])
+		expect((server as unknown as { paceBySource: Map<string, unknown> }).paceBySource.size).toBe(0)
+
+		// A code is shown. The device's first stream is read, from the busiest of
+		// those addresses, and the pace for every source together is still whole.
+		reachable = true
+		const device = offer(server, "203.0.113.1")
+		expect(device.unread()).toBe(false)
+		await device.greeted()
+		expect(offer(server, "203.0.113.2").unread()).toBe(false)
+		expect(offer(server, "203.0.113.3").unread()).toBe(true)
+	})
+
 	it("hangs up on a peer that exchanges keys a second time before it has logged in", async () => {
 		const device = generateKeyPair()
 		const fingerprint = fingerprintOfKeyText(device.public)

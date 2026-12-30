@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import type { HexString } from "@hyperbridge/sdk"
 import { OrderbookRequestError } from "@/orderbook/client"
 import { LimitOrderLifecycle } from "@/orderbook/lifecycle"
-import type { MessageRejectionCode, SubmitOrderResult } from "@/orderbook/types"
+import type { CancelOrderResult, MessageRejectionCode, SubmitOrderResult } from "@/orderbook/types"
 import {
 	CREATE_REQUEST as REQUEST,
 	fakeClient,
@@ -418,6 +418,27 @@ describe("the operator's own expiry", () => {
 describe("reconciliation", () => {
 	afterEach(() => vi.useRealTimers())
 
+	const accepted = (commitment: HexString): SubmitOrderResult => ({
+		kind: "accepted",
+		order: postedOrder({ commitment }),
+		surfaced: true,
+	})
+
+	/** Holds the next op at its signature until released, as a remote signer with no deadline can. */
+	const signingHeld = (service: ReturnType<typeof makeService>["service"]) => {
+		// The contract service is private.
+		const contracts = (service as any).contractService
+		const prepare = contracts.prepareLimitOrderUserOp
+		const held = { reached: false, release: () => {} }
+		contracts.prepareLimitOrderUserOp = (params: unknown) =>
+			new Promise((resolve) => {
+				contracts.prepareLimitOrderUserOp = prepare
+				held.reached = true
+				held.release = () => resolve(prepare(params))
+			})
+		return held
+	}
+
 	it("cancels an orderbook entry no limit order here owns", async () => {
 		// Orphaned by a crash, or by a local cancel whose request never landed.
 		const client = countingClient([])
@@ -565,15 +586,10 @@ describe("reconciliation", () => {
 		expect((await store.list())[0]).toMatchObject({ status: "open", commitment: "0xabc" })
 	})
 
-	it("posts nothing again in a pass that left an entry up for a posting still in flight", async () => {
+	it("leaves up only the entry a posting on its way sent, and puts right the rest of the pass", async () => {
 		vi.useFakeTimers({ toFake: ["Date"] })
 		const client = countingClient([])
 		const { service, store } = makeService(client)
-		const accepted = (commitment: HexString): SubmitOrderResult => ({
-			kind: "accepted",
-			order: postedOrder({ commitment }),
-			surfaced: true,
-		})
 		let answer = () => {}
 		const answers: Array<() => Promise<SubmitOrderResult>> = [
 			// Taken, and the answer lost on its way back: the row does not say what is up.
@@ -581,10 +597,11 @@ describe("reconciliation", () => {
 				client.entries = [postedOrder({ commitment: "0xa1" })]
 				throw new OrderbookRequestError("socket hang up")
 			},
-			// Still on its way when the pass runs.
+			// Still on its way when the pass runs, and listed already. `0xabc` is what the op hashed to.
 			() =>
 				new Promise((resolve) => {
-					answer = () => resolve(accepted("0xb1"))
+					client.entries.push(postedOrder())
+					answer = () => resolve(accepted("0xabc"))
 				}),
 			async () => accepted("0xa2"),
 		]
@@ -592,23 +609,109 @@ describe("reconciliation", () => {
 		const { order: lost } = await service.create({ ...REQUEST, ttlSecs: 3600 })
 		expect(await store.get(lost.id)).toMatchObject({ status: "open", commitment: null })
 
-		// The entry may be the second order's, so it stays up. It is the first's, which
-		// would have two if this pass went on to post it again.
+		// The first order's entry is not the one the second order's posting sent, so it is
+		// nobody's: it comes down, and the first order goes up once, in the same pass.
 		vi.setSystemTime(later())
 		const creating = service.create(REQUEST)
 		await vi.waitFor(() => expect(answers).toHaveLength(1))
-		expect(await service.reconcile()).toEqual({ cancelled: 0, reposted: 0, underFunded: 0 })
-		expect(client.cancelled).toEqual([])
-		expect(answers).toHaveLength(1)
-
-		// Nothing is on its way by the next pass, so the entry comes down and the order goes up once.
-		answer()
-		await creating
-		client.entries.push(postedOrder({ commitment: "0xb1" }))
-		vi.setSystemTime(later())
 		expect(await service.reconcile()).toEqual({ cancelled: 1, reposted: 1, underFunded: 0 })
 		expect(client.cancelled).toEqual(["0xa1"])
 		expect(await store.get(lost.id)).toMatchObject({ status: "open", commitment: "0xa2" })
+
+		answer()
+		expect((await creating).order).toMatchObject({ status: "open", commitment: "0xabc" })
+		expect(client.cancelled).toEqual(["0xa1"])
+	})
+
+	it("withdraws an entry a cancelled order kept in every pass, and holds no other order back for it", async () => {
+		const unanswered: CancelOrderResult = { kind: "failed", message: "socket hang up" }
+		const client = countingClient(
+			[
+				accepted("0xa1"),
+				accepted("0xb1"),
+				{ kind: "failed", code: "REQUEST_FAILED", message: "socket hang up", retryable: true },
+				accepted("0xb2"),
+			],
+			// The operator's cancel, the fill's withdrawal of its old entry, then each pass's try.
+			[unanswered, { kind: "cancelled", commitment: "0xb1" }, unanswered, unanswered],
+		)
+		const { service, store } = makeService(client)
+		const { order: withdrawn } = await service.create(REQUEST)
+		const { order: filled } = await service.create(REQUEST)
+		// The operator's cancel gets no answer, so the row keeps the entry, and the entry is still up.
+		await service.cancel(withdrawn.id)
+		client.entries = [postedOrder({ commitment: "0xa1" })]
+		expect(await store.get(withdrawn.id)).toMatchObject({ status: "cancelled", commitment: "0xa1" })
+		// A fill's repost of the other order then fails on its way in: a live row with nothing posted.
+		await settleFill(service, filled.id, 500_000n * ONE)
+		expect(await store.get(filled.id)).toMatchObject({ status: "open", commitment: null })
+		client.cancelled.length = 0
+
+		// The kept entry went up before the cancel, so it is no posting still to come.
+		expect(await service.reconcile()).toMatchObject({ reposted: 0 })
+		expect(client.cancelled).toEqual(["0xa1"])
+
+		// It still will not come down, and it is the cancelled order's, so the other goes up.
+		expect(await service.reconcile(later())).toMatchObject({ reposted: 1 })
+		expect(client.cancelled).toEqual(["0xa1", "0xa1"])
+		expect(await store.get(filled.id)).toMatchObject({ status: "open", commitment: "0xb2" })
+	})
+
+	it("holds back an order whose answer was lost while an entry that may be its own will not come down", async () => {
+		const client = countingClient([], [{ kind: "failed", message: "socket hang up" }])
+		const { service, store } = makeService(client)
+		// Taken, and the answer lost on its way back: the row does not say what is up.
+		const submit = client.submitOrder
+		client.submitOrder = async () => {
+			client.submitOrder = submit
+			client.entries = [postedOrder({ commitment: "0xa1" })]
+			throw new OrderbookRequestError("socket hang up")
+		}
+		const { order } = await service.create(REQUEST)
+		expect(order).toMatchObject({ status: "open", commitment: null })
+
+		// Posted again now, the order would have two entries until the first came down.
+		expect(await service.reconcile(later())).toMatchObject({ reposted: 0 })
+		expect(client.submitted).toEqual([])
+
+		expect(await service.reconcile(later())).toMatchObject({ reposted: 1 })
+		expect(client.cancelled).toEqual(["0xa1", "0xa1"])
+		expect(await store.get(order.id)).toMatchObject({ status: "open", commitment: "0xabc" })
+	})
+
+	it("does not post an order a second time while its first posting is still being signed", async () => {
+		const client = countingClient([])
+		const { service } = makeService(client)
+		const signature = signingHeld(service)
+		const creating = service.create(REQUEST)
+		await vi.waitFor(() => expect(signature.reached).toBe(true))
+
+		// Long enough for the row to read as stranded, were its posting not still under way.
+		expect(await service.reconcile(later())).toEqual({ cancelled: 0, reposted: 0, underFunded: 0 })
+		expect(client.submitted).toEqual([])
+
+		signature.release()
+		expect((await creating).order).toMatchObject({ status: "open", commitment: "0xabc", orderNonce: "0" })
+		expect(client.submitted).toEqual(["0x00"])
+	})
+
+	it("does not post an order again while a fill's repost of it is still being signed", async () => {
+		const client = countingClient([accepted("0xa1"), accepted("0xa2")])
+		const { service, store } = makeService(client)
+		const { order } = await service.create(REQUEST)
+		// The old entry is down by then, so the orderbook lists nothing for the order.
+		const signature = signingHeld(service)
+		const resizing = settleFill(service, order.id, 500_000n * ONE)
+		await vi.waitFor(() => expect(signature.reached).toBe(true))
+		expect(client.cancelled).toEqual(["0xa1"])
+
+		expect(await service.reconcile(later())).toEqual({ cancelled: 0, reposted: 0, underFunded: 0 })
+		expect(client.submitted).toEqual(["0x00"])
+
+		signature.release()
+		await resizing
+		expect(client.submitted).toEqual(["0x00", "0x01"])
+		expect(await store.get(order.id)).toMatchObject({ status: "open", commitment: "0xa2", orderNonce: "1" })
 	})
 
 	it("still posts an order again in a pass that found the owner of an entry posted meanwhile", async () => {
@@ -722,6 +825,46 @@ describe("a posting through a fill and a reconciliation", () => {
 		expect(await service.reconcile()).toEqual({ cancelled: 0, reposted: 0, underFunded: 0 })
 		expect(client.submitted).toHaveLength(2)
 		expect((await store.get(order.id))?.status).toBe("open")
+	})
+
+	it("has the fill wait for a reconciliation's repost of the order rather than post alongside it", async () => {
+		const client = countingClient([
+			{ kind: "accepted", order: postedOrder({ commitment: "0xa1" }), surfaced: true },
+			{ kind: "accepted", order: postedOrder({ commitment: "0xa2" }), surfaced: true },
+			{ kind: "accepted", order: postedOrder({ commitment: "0xa3" }), surfaced: true },
+		])
+		const { service } = makeService(client)
+		const { order } = await service.create(REQUEST)
+
+		// The entry has gone, and the repost putting it back is waiting on the orderbook's answer.
+		const submit = client.submitOrder
+		let asked = false
+		let answer = () => {}
+		client.submitOrder = (userOp) =>
+			new Promise((resolve) => {
+				client.submitOrder = submit
+				asked = true
+				answer = () => resolve(submit(userOp))
+			})
+		const reconciling = service.reconcile(later())
+		await vi.waitFor(() => expect(asked).toBe(true))
+
+		// A fill lands meanwhile. Reposting now would put a second entry up beside the first.
+		const filling = settleFill(service, order.id, 500_000n * ONE)
+		await new Promise((resolve) => setTimeout(resolve, 0))
+		expect(client.cancelled).toEqual([])
+		expect(client.submitted).toEqual(["0x00"])
+
+		answer()
+		expect(await reconciling).toMatchObject({ reposted: 1 })
+		// The repost's entry went up alone, and the fill took it down before posting its own.
+		expect(await filling).toMatchObject({
+			status: "open",
+			commitment: "0xa3",
+			remaining: (1_000_000n * ONE).toString(),
+		})
+		expect(client.submitted).toEqual(["0x00", "0x01", "0x02"])
+		expect(client.cancelled).toEqual(["0xa2"])
 	})
 })
 

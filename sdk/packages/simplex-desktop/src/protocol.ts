@@ -126,6 +126,24 @@ async function handleUpdateRequest(request: Request, update: DesktopUpdateContro
 	}
 }
 
+/** What a change is told when the proof ahead of it got no answer in time. The change was not sent. */
+const SOLVER_BUSY = "The solver is busy and did not answer in time. Nothing was changed. Try again."
+
+/**
+ * The proof under way for the reads of each socket. The dashboard reads several things at once,
+ * and one probe answers for every read that finds the endpoint unproven while it is out.
+ */
+const readProofs = new Map<string, Promise<boolean>>()
+
+function proveForRead(socketPath: string, prove: () => Promise<boolean>): Promise<boolean> {
+	let proof = readProofs.get(socketPath)
+	if (!proof) {
+		proof = prove().finally(() => readProofs.delete(socketPath))
+		readProofs.set(socketPath, proof)
+	}
+	return proof
+}
+
 async function regularFile(path: string): Promise<boolean> {
 	try {
 		return (await stat(path)).isFile()
@@ -144,7 +162,11 @@ export async function handleSimplexProtocol(
 		onSolverStop?: () => void
 		/** True unless the latest probe proved that this profile's solver is on the endpoint. */
 		solverUnproven?: () => boolean
-		/** Probes the endpoint afresh. Asked before each request that can change something or carry a secret. */
+		/**
+		 * Probes the endpoint afresh. Asked before each request that can change something or carry a
+		 * secret, and once for the reads that find the endpoint unproven. It rejects with the code
+		 * `ETIMEDOUT` when the endpoint gave no answer in time.
+		 */
 		proveSolver?: () => Promise<boolean>
 		access?: { isUnlocked(): boolean; handle(request: Request): Promise<Response> }
 		update?: DesktopUpdateControl
@@ -159,10 +181,24 @@ export async function handleSimplexProtocol(
 	if (options.access && url.pathname.startsWith("/api/desktop/")) return options.access.handle(request)
 	if (url.pathname === "/health" || url.pathname.startsWith("/api/")) {
 		if (locked) return json({ error: "Unlock Simplex to continue" }, 423)
+		const reads = request.method === "GET" || request.method === "HEAD"
+		const prove = options.proveSolver
+		let proved: boolean
+		try {
+			// A change is sent only behind a probe of its own. A read rides the latest probe while that
+			// stands. One late answer from a busy solver fails a probe too, so a read that finds the
+			// endpoint unproven waits for a new probe and is refused only if that one fails.
+			if (prove && !reads) proved = await prove()
+			else if (!options.solverUnproven?.()) proved = true
+			else proved = prove ? await proveForRead(options.socketPath, prove) : false
+		} catch (error) {
+			// A change is not an EventSource, so it can be answered, and the dashboard shows the answer.
+			const timedOut = (error as NodeJS.ErrnoException).code === "ETIMEDOUT"
+			if (timedOut && !reads) return json({ error: SOLVER_BUSY }, 503)
+			throw error
+		}
 		// Rejected like a socket that cannot be reached, and not answered with a status: an HTTP
 		// error closes an EventSource for good, while a failed request leaves Chromium retrying.
-		const reads = request.method === "GET" || request.method === "HEAD"
-		const proved = !reads && options.proveSolver ? await options.proveSolver() : !options.solverUnproven?.()
 		if (!proved)
 			throw new Error("The Simplex endpoint has not proved it is this profile's solver")
 		const response = await proxyToSimplex(request, options.socketPath, undefined, options.desktopVersion)

@@ -12,8 +12,13 @@ Removed from the dashboard and its server:
 - the `applyAllowlist` hook on `OperatorContext`.
 
 The allowlist itself is unchanged: the `[allowlist]` config section, the filler's check on each
-order, the `simplex init` step and `Simplex.setAllowlist` all work as before. An operator now sets it
-in the config file, and a change takes a restart.
+order, the `simplex init` step and `Simplex.setAllowlist` all work as before. Under the CLI an
+operator sets it in the config file, and a change takes a restart.
+
+Simplex Desktop keeps its config encrypted, so there the file cannot be edited and the allowlist can
+no longer be seen or changed. An allowlist saved by an earlier version stays in force: every
+dashboard save writes it back, the orders it skips are logged at `debug` only, and Reset
+configuration is the one thing that removes it.
 
 ## Notifications
 

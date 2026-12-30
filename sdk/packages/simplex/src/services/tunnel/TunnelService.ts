@@ -498,6 +498,11 @@ export class TunnelService implements TunnelControls {
 		}
 		this.state = this.attempt === 0 ? "connecting" : "reconnecting"
 		this.pinMismatch = false
+		// What the last handshake saw belongs to that handshake. One that never
+		// came up proved nothing, and a key left over from it would be pinned
+		// under whichever relay came up next.
+		this.pendingPin = undefined
+		this.relayFingerprint = undefined
 		const client = new SshClient()
 		this.client = client
 		const relay = this.relay
@@ -654,6 +659,9 @@ export class TunnelService implements TunnelControls {
 		this.client = undefined
 		this.port = undefined
 		this.connectedAt = undefined
+		// The key a relay showed is this connection's. Without one, status goes by
+		// the pin held for the configured relay, which may now be another relay.
+		this.relayFingerprint = undefined
 		// A pairing code names the port this connection leased. Once that is gone
 		// the code leads nowhere, and the next connection may be to another relay.
 		this.pairingCodes.cancel()

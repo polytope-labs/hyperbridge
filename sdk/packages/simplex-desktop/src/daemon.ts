@@ -14,7 +14,8 @@ export type HealthProbe =
 	| { state: "stopping"; mode: SimplexMode; pid?: number; configEncrypted?: boolean }
 	| { state: "spawnable"; reason: "absent" | "stale" }
 	| { state: "occupied"; detail: string }
-	| { state: "unavailable"; detail: string }
+	/** `timedOut`: no answer came in time, which is all a busy solver gives too. */
+	| { state: "unavailable"; detail: string; timedOut?: true }
 
 /** A `/health` answer with the shape a Simplex solver gives. */
 type SolverHealth = Extract<HealthProbe, { mode: SimplexMode }>
@@ -116,7 +117,11 @@ export async function probeHealth(endpoint: SolverEndpoint, options: HealthProbe
 		const failure = error as NodeJS.ErrnoException
 		if (failure.code === "ENOENT") return { state: "spawnable", reason: "absent" }
 		if (failure.code === "ECONNREFUSED") return { state: "spawnable", reason: "stale" }
-		return { state: "unavailable", detail: `${failure.code ?? "ERROR"}: ${failure.message}` }
+		return {
+			state: "unavailable",
+			detail: `${failure.code ?? "ERROR"}: ${failure.message}`,
+			...(failure.code === "ETIMEDOUT" ? { timedOut: true } : {}),
+		}
 	}
 	let answer: { health: SolverHealth; proof: unknown } | undefined
 	try {

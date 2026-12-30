@@ -15,9 +15,9 @@ export type SolverStatus =
 export type SolverAction = "pause" | "resume" | "stop"
 
 /**
- * How long the status poll waits for the endpoint to prove itself. One that does not is held unproven,
- * and the dashboard reads nothing, until a later poll. A solver busy filling can take over a second to
- * answer, so it is given most of the three seconds between polls.
+ * How long the status poll waits for the endpoint to prove itself. One that does not is held unproven
+ * until a later probe is given the proof, and the dashboard's next read asks for one. A solver busy
+ * filling can take over a second to answer, so it is given most of the three seconds between polls.
  */
 const POLL_PROOF_TIMEOUT_MS = 2_500
 
@@ -221,7 +221,10 @@ function sameStatus(left: SolverStatus, right: SolverStatus): boolean {
 	)
 }
 
-/** How long a solver busy filling is given to prove itself ahead of a change the operator asked for. */
+/**
+ * How long a solver busy filling is given to prove itself ahead of a change the operator asked for,
+ * or of a read that found it unproven.
+ */
 const PROVE_TIMEOUT_MS = 5_000
 
 export class SolverSupervisor {
@@ -230,6 +233,10 @@ export class SolverSupervisor {
 	private current: SolverStatus = { state: "starting" }
 	private consecutiveFailures = 0
 	private unproven = true
+	/** How many probes have been sent. Each takes the next number as its `/health` request goes out. */
+	private probesSent = 0
+	/** The number of the probe whose verdict `unproven` holds. */
+	private verdictOf = 0
 
 	constructor(
 		private readonly options: {
@@ -249,20 +256,41 @@ export class SolverSupervisor {
 
 	/**
 	 * Whether the latest probe ended without proof that this profile's solver is on the endpoint,
-	 * which is also how it stands before the first one. It follows every probe, so it is already true
-	 * on the failed probe that `status` rides out for a live solver.
+	 * which is also how it stands before the first one. The latest is the one sent last of those that
+	 * have ended. It follows every probe, so it is already true on the failed probe that `status`
+	 * rides out for a live solver.
 	 */
 	get endpointUnproven(): boolean {
 		return this.unproven
 	}
 
 	/**
-	 * Asks the endpoint for a proof now, with a nonce of its own. The status poll is up to one
-	 * interval old, and a solver that stopped since has left its address for anyone to take.
+	 * Takes a probe's verdict on the endpoint, unless a probe sent after it has already given one.
+	 * The poll and `proveNow` overlap, and a probe that was given the proof can end after a later one
+	 * found another listener at the address.
+	 */
+	private applyVerdict(sequence: number, unproven: boolean): void {
+		if (sequence <= this.verdictOf) return
+		this.verdictOf = sequence
+		this.unproven = unproven
+	}
+
+	/**
+	 * Asks the endpoint for a proof now, with a nonce of its own, and says whether the endpoint
+	 * stands proven once the answer is in. The status poll is up to one interval old, and a solver
+	 * that stopped since has left its address for anyone to take.
+	 *
+	 * Rejects with the code `ETIMEDOUT` when no answer came in time and the endpoint stands unproven:
+	 * a busy solver gives none either, so the caller can say that and not that the solver is gone.
 	 */
 	async proveNow(): Promise<boolean> {
+		const sequence = ++this.probesSent
 		const health = await (this.options.prove ?? probeHealth)(this.options.endpoint, { timeoutMs: PROVE_TIMEOUT_MS })
-		this.unproven = !("mode" in health)
+		this.applyVerdict(sequence, !("mode" in health))
+		if (this.unproven && health.state === "unavailable" && health.timedOut) {
+			const message = "The Simplex endpoint did not answer in time to prove it is this profile's solver"
+			throw Object.assign(new Error(message), { code: "ETIMEDOUT" })
+		}
 		return !this.unproven
 	}
 
@@ -275,17 +303,20 @@ export class SolverSupervisor {
 
 	async pollNow(): Promise<SolverStatus> {
 		if (this.polling) return this.polling
+		// The poll's verdict comes from its health request, the first thing the probe sends.
+		const sequence = ++this.probesSent
 		this.polling = (this.options.probe ?? probeSolverStatus)(this.options.endpoint)
 		try {
 			const next = await this.polling
-			return this.applyProbe(next)
+			return this.applyProbe(next, sequence)
 		} finally {
 			this.polling = undefined
 		}
 	}
 
-	private applyProbe(next: SolverStatus): SolverStatus {
-		this.unproven = next.state === "stopped" || (next.state === "unreachable" && next.unproven === true)
+	private applyProbe(next: SolverStatus, sequence: number): SolverStatus {
+		const unproven = next.state === "stopped" || (next.state === "unreachable" && next.unproven === true)
+		this.applyVerdict(sequence, unproven)
 		const wasLive = this.current.state === "running" || this.current.state === "paused"
 		const failed = next.state === "stopped" || next.state === "unreachable"
 		if (wasLive && failed) {
@@ -302,11 +333,15 @@ export class SolverSupervisor {
 		if (this.timer) return
 		const poll = () =>
 			void this.pollNow().catch((error) =>
-				this.applyProbe({
-					state: "unreachable",
-					detail: error instanceof Error ? error.message : String(error),
-					unproven: true,
-				}),
+				// A poll that threw proved nothing. It counts as the newest probe, so none sent before now clears it.
+				this.applyProbe(
+					{
+						state: "unreachable",
+						detail: error instanceof Error ? error.message : String(error),
+						unproven: true,
+					},
+					++this.probesSent,
+				),
 			)
 		poll()
 		this.timer = setInterval(poll, this.options.intervalMs ?? 3_000)

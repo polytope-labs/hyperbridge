@@ -231,28 +231,47 @@ export interface LegSettlement {
 }
 
 /**
- * How the gateway settles a bid on a leg nobody has filled yet: `IntentsBase._priceLeg`, with
- * its roundings. The credit and the escrow it releases are both rounded down and the charge is
- * rounded up, so a partial fill can release less than the take it signed for the whole of what
- * it offered. Null for a bid the gateway refuses (`RateBelowOrder`, `RateFillTooSmall`).
+ * How the gateway settles a bid on a leg: `IntentsBase._priceLeg`, with its roundings. The
+ * credit and the escrow it releases are both rounded down and the charge is rounded up, so a
+ * partial fill can release less than the take it signed for the whole of what it offered.
+ *
+ * The credit is capped at what the leg still needs. On a leg other fills have already credited,
+ * a bid for the whole of it is credited only the rest, releases only the escrow that is left
+ * and is charged for that much at its own rate. Null for a bid the gateway refuses
+ * (`RateBelowOrder`, `RateFillTooSmall`), as it does one on a leg with nothing left to fill.
  */
 export function settleLeg(params: {
 	/** The leg's whole input and the whole output it asks for. */
 	escrowInput: bigint
 	requiredOutput: bigint
+	/** What earlier fills have credited the leg: `_partialFills` on the fill chain. Nothing when omitted. */
+	previousCredit?: bigint
 	/** The take and the output the bid signs. */
 	quotedInput: bigint
 	offeredOutput: bigint
 }): LegSettlement | null {
-	const { escrowInput, requiredOutput, quotedInput, offeredOutput } = params
+	const { escrowInput, requiredOutput, previousCredit = 0n, quotedInput, offeredOutput } = params
 	if (escrowInput <= 0n || requiredOutput <= 0n || quotedInput <= 0n || offeredOutput <= 0n) return null
+	if (previousCredit < 0n || previousCredit >= requiredOutput) return null
 	if (divCeil(quotedInput * requiredOutput, escrowInput) > offeredOutput) return null
 
 	const quotedCredit = (quotedInput * requiredOutput) / escrowInput
-	const credited = quotedCredit < requiredOutput ? quotedCredit : requiredOutput
-	const released = credited === requiredOutput ? escrowInput : (escrowInput * credited) / requiredOutput
+	const stillNeeded = requiredOutput - previousCredit
+	const credited = quotedCredit < stillNeeded ? quotedCredit : stillNeeded
+	const released =
+		cumulativeReleased(escrowInput, previousCredit + credited, requiredOutput) -
+		cumulativeReleased(escrowInput, previousCredit, requiredOutput)
 	if (credited === 0n || released === 0n) return null
 
 	const atRate = divCeil(offeredOutput * released, quotedInput)
 	return { released, paid: atRate > credited ? atRate : credited }
+}
+
+/**
+ * The escrow released once `credited` of `requiredOutput` has been delivered:
+ * `IntentsBase._cumulativeReleased`. Rounded down until the leg completes, so the releases of
+ * all its fills add up to the whole escrow.
+ */
+function cumulativeReleased(escrowInput: bigint, credited: bigint, requiredOutput: bigint): bigint {
+	return credited >= requiredOutput ? escrowInput : (escrowInput * credited) / requiredOutput
 }

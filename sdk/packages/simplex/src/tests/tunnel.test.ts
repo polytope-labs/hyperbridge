@@ -62,6 +62,8 @@ class FakeRelay {
 	constructor(
 		private readonly acceptForward = true,
 		algorithms?: Algorithms,
+		/** False for a relay that exchanges keys and then refuses the operator's key. */
+		private readonly acceptLogin = true,
 	) {
 		this.server = new SshServer({ hostKeys: [this.hostKey.private], algorithms }, (conn) => this.onConnection(conn))
 	}
@@ -90,7 +92,9 @@ class FakeRelay {
 		conn.on("handshake", (negotiated) => {
 			this.negotiated = negotiated as unknown as FakeRelay["negotiated"]
 		})
-		conn.on("authentication", (ctx) => (ctx.method === "publickey" ? ctx.accept() : ctx.reject(["publickey"])))
+		conn.on("authentication", (ctx) =>
+			this.acceptLogin && ctx.method === "publickey" ? ctx.accept() : ctx.reject(["publickey"]),
+		)
 		conn.on("request", (accept, reject, name, info) => {
 			if (name !== "tcpip-forward" || !this.acceptForward) return reject?.()
 			const { bindAddr } = info as { bindAddr: string; bindPort: number }
@@ -1661,6 +1665,78 @@ describe("TunnelService", { timeout: 30_000 }, () => {
 			relay: `127.0.0.1:${relay.port}`,
 			fingerprint: relay.hostFingerprint,
 		})
+	})
+
+	it("pins nothing a relay showed in a handshake that failed, under that relay or the next", async () => {
+		relay = new FakeRelay()
+		await relay.start()
+		// Exchanges keys, which shows its host key, and then refuses the operator's.
+		const refusing = new FakeRelay(true, undefined, false)
+		await refusing.start()
+		const dir = mkdtempSync(join(tmpdir(), "simplex-pin-carry-"))
+		const home = `127.0.0.1:${relay.port}`
+		const away = `127.0.0.1:${refusing.port}`
+		try {
+			const service = new TunnelService({
+				dataDir: dir,
+				config: { enabled: true, relay: home },
+				uiTarget: () => ({ host: "127.0.0.1", port: ui.port }),
+				maxBackoffMs: 200,
+			})
+			tunnel = service
+			service.start()
+			await waitFor(() => service.status().state === "connected")
+			const pinned = { relay: home, fingerprint: relay.hostFingerprint }
+			expect(new TunnelKeyStore(dir).knownRelay(home)).toEqual(pinned)
+
+			await service.configure({ relay: away })
+			await waitFor(() => refusing.negotiated !== undefined && service.status().lastError !== undefined)
+			expect(service.status().lastError).toMatch(/authentication/i)
+			expect(service.status().state).not.toBe("connected")
+
+			// Back on the first relay, whose pin is still the one its own handshake earned.
+			await service.configure({ relay: home })
+			await waitFor(() => service.status().state === "connected")
+			expect(new TunnelKeyStore(dir).knownRelay(home)).toEqual(pinned)
+			expect(new TunnelKeyStore(dir).knownRelay(away)).toBeUndefined()
+
+			// So the next connection to it is not refused for a key it never had.
+			await service.configure({ enabled: false })
+			await waitFor(() => relay.sessions === 0)
+			await service.configure({ enabled: true })
+			await waitFor(() => service.status().state === "connected" || service.status().lastError !== undefined)
+			expect(service.status().lastError).toBeUndefined()
+			expect(service.status().state).toBe("connected")
+		} finally {
+			refusing.stop()
+		}
+	})
+
+	it("shows a relay's own host key, never the one the relay before it showed", async () => {
+		relay = new FakeRelay()
+		await relay.start()
+		const other = new FakeRelay()
+		await other.start()
+		try {
+			const service = startTunnel()
+			await waitFor(() => service.status().state === "connected")
+			expect(service.status().relayFingerprint).toBe(relay.hostFingerprint)
+
+			// Asked before the other relay can have answered: nothing is known of it yet.
+			await service.configure({ relay: `127.0.0.1:${other.port}` })
+			expect(service.status().relayFingerprint).toBeUndefined()
+			await waitFor(() => service.status().state === "connected")
+			expect(service.status().relayFingerprint).toBe(other.hostFingerprint)
+
+			// Turned off, nothing connects, so there is only what was pinned to go by.
+			await service.configure({ enabled: false })
+			await service.configure({ relay: `127.0.0.1:${relay.port}` })
+			expect(service.status().relayFingerprint).toBe(relay.hostFingerprint)
+			await service.configure({ relay: "relay.example:443" })
+			expect(service.status().relayFingerprint).toBeUndefined()
+		} finally {
+			other.stop()
+		}
 	})
 
 	it("drops a configured host key pin when the relay changes", async () => {

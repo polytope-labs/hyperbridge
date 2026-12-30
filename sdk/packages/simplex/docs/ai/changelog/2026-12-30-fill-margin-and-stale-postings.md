@@ -8,15 +8,23 @@ order's on-chain budget has left, so a fill on it reverts `LimitOrderExceeded`.
 
 `LimitOrderService.reconcile` compares each entry's `quotedAmount` with its order's `remaining`. An
 entry quoting more is withdrawn and posted again at the present size, as an entry signed for an old
-EntryPoint already was. A row in `resizing` is left to the repost holding it until it has been
-untouched for `POST_GRACE_MS`; an under-funded entry is not marked on such a row, since the write
-would restart that wait. With no EntryPoint configured for the chain, the entry is left up. An entry that still will not come down is tried again on the next pass.
+EntryPoint already was. With no EntryPoint configured for the chain, the entry is left up. An entry
+that still will not come down is tried again on the next pass.
 
-The rows are read as the walk over the orderbook begins. An entry no row owned then is checked against
-the store again before it is withdrawn, and left alone while a posting that may be its own is in
-flight. A pass that leaves one alone for that reason posts no missing entry: the one left up can
-belong to an order whose earlier answer was lost, and that order would then have two. A row whose
-entry is missing is read again before it is reposted.
+A posting under way in this process (a create's first posting, a fill's resize, a repost) is
+registered by order id until it finishes (`posting`). Reconciliation neither takes its row over nor
+posts its order again, however long it takes, and a fill's resize waits for it. A posting that never
+returns therefore keeps its order until the process restarts. A `resizing` row with no such posting
+was left by a process that died, and is taken over once it has been untouched for `POST_GRACE_MS`;
+an under-funded entry is not marked on such a row, since the write would restart that wait.
+
+The rows are read as the walk over the orderbook begins. An entry no row owned then is left alone
+only when a live row holds it by now, or when it is the commitment of a posting this process has
+sent and not yet written to its row (`unanswered`). Any other is withdrawn in that pass, whatever
+else is being posted, including an entry a cancelled order kept because its withdrawal got no
+answer. When an entry that no row records will not come down, orders whose last posting was never
+answered (no commitment, or `resizing`) are not posted again in that pass: the entry can be their
+own, and they would then have two. A row whose entry is missing is read again before it is reposted.
 
 ## Rebalancing counts vault balances
 
@@ -50,19 +58,47 @@ unless the margin is above the execution cost the fees leave uncovered:
   Prices can differ by chain. Input beyond their total depth is valued at the nearest price, so an
   opposite order with little left refuses a larger fill only when its own price is too thin.
 
+Depth decides whether a margin is vouched for, never whether a bid is refused. An ask with 0.01 USDC
+left at a generous price therefore lets a large fill through, unscored, as an empty opposite side
+does.
+
+The bids of one evaluation do not count the same depth twice. Each planned bid records what it was
+counted as selling into every opposite order (`draws`), and a later bid of the same evaluation, on
+that leg or another, is measured against what is left (`drawn`). Its margin is the lesser of what it
+earns beside the earlier bids and on its own, so depth already counted can refuse a bid or leave it
+unscored, and never carries one past a thin price. An order the tally has emptied still sets the
+nearest price. The tally lasts for one evaluation and holds nothing.
+
 A bid the check refuses leaves its wallet share to the order's other bids.
 
 The margin's dollar value comes from the rates of the same `open` and `resizing` orders. A bid measured
-this way scores its margin net of cost, unless the opposite orders have less left than it takes in. They
+this way scores its margin net of cost, unless the opposite orders have less left than it takes in,
+after what the evaluation's earlier bids were counted as selling them. They
 cannot vouch for it then (`backed` is false), and it scores as one whose margin is unknown. The check
 applies when `minOrderSizeUsd` or `minPartialFillUsd` is 0 too.
 
-**The margin is unknown when nothing with size left quotes the opposite side on that chain, or the payout token
-has no dollar value.** Those bids go out as before, on the operator's rate alone.
+A margin of zero or less refuses the bid whether or not the payout token has a dollar value. **The
+margin is unknown when nothing with size left quotes the opposite side on that chain, or when it is
+above zero and the payout token has no dollar value.** Those bids go out as before, on the
+operator's rate alone.
+
+## A bid for a partly filled leg is priced on what is left
+
+`FXFiller` reads the gateway's `_partialFills` for every bid, once per evaluation, not only for
+under-fills. A bid that covers the ask of a leg earlier fills have partly credited is settled as the
+gateway will settle it: credited what the leg still needs, releasing the escrow that is left, and
+charged for that escrow at the bid's rate. The same-asset spread check and the margin check read
+that settlement, and `minOrderSizeUsd` is compared with the dollar value of the escrow still open,
+not of the whole order. The bid still signs the whole leg, so its wallet share, vault draw and hold
+on the limit order are sized on the whole offer.
+
+An under-fill of an order already partly filled is still not bid on. When `_partialFills` cannot be
+read, nothing is bid on the order.
 
 ## Same-asset spread uses the gateway's rounding
 
-`settleLeg` in `src/orderbook/amounts.ts` mirrors `IntentsBase._priceLeg` for a leg nobody has filled:
-the credit and the released escrow round down, the charge rounds up. The same-asset spread check and
+`settleLeg` in `src/orderbook/amounts.ts` mirrors `IntentsBase._priceLeg`, given what earlier fills
+have credited the leg (`previousCredit`): the credit is capped at what the leg still needs, the
+credit and the released escrow round down, and the charge rounds up. The same-asset spread check and
 the margin check read its `released` and `paid`, so a partial whose spread rounds away is skipped. So
 is a quote the gateway would refuse. The two must change together.

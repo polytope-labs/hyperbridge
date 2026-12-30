@@ -14,7 +14,7 @@ import type { TunnelStatusDto } from "@/services/server/dto"
 import type { FillerConfigFile } from "@/config/filler-toml"
 import { ActivityRecorder } from "@/data/recorder"
 import { MemoryDataStore } from "@/data/memory"
-import { addLogSink } from "@/services/Logger"
+import { addLogSink, configureLogger, getLogger } from "@/services/Logger"
 import { SignerType } from "@/services/wallet"
 
 const CSRF = { "X-Simplex-UI": "1", "Content-Type": "application/json" }
@@ -360,6 +360,7 @@ describe("UiServer requests from a paired device", () => {
 	afterEach(() => {
 		stopLogs?.()
 		stopLogs = undefined
+		configureLogger("info")
 		server?.stop()
 		server = undefined
 	})
@@ -417,6 +418,52 @@ describe("UiServer requests from a paired device", () => {
 		expect(refused.status).toBe(403)
 		await vi.waitFor(() => expect(changes()).toHaveLength(2))
 		expect(changes()[1]).toMatchObject({ device: PHONE, method: "POST", path: "/api/pause", status: 403 })
+	})
+
+	it("goes on logging what a paired device asks for after the device has turned the log level down", async () => {
+		const lines = captureLogs()
+		const logged = (msg: string) => lines.filter((line) => line.msg === msg)
+		const changes = () => logged("Change requested from a paired device")
+		const setLevel = (level: string) => ({ method: "PUT", headers: CSRF, body: JSON.stringify({ level }) })
+		// The binary moves the level of the context the UI server logs on, and so does this.
+		let saidBeforeItMoved = false
+		const { ui } = await start({
+			setLogLevel: (level) => {
+				saidBeforeItMoved = logged("Log level changed from the UI").length === 1
+				configureLogger(level)
+			},
+		})
+
+		const quieted = await tunnelRequest(ui, "/api/log-level", setLevel("error"))
+		expect(quieted.status).toBe(200)
+		// The line that says so is written before the level moves, and names the
+		// device. Its `level` is the one asked for, which stands in for pino's here.
+		expect(saidBeforeItMoved).toBe(true)
+		expect(logged("Log level changed from the UI")).toEqual([
+			expect.objectContaining({ level: "error", device: PHONE }),
+		])
+		await vi.waitFor(() => expect(changes()).toHaveLength(1))
+		expect(changes()[0]).toMatchObject({ device: PHONE, method: "PUT", path: "/api/log-level", status: 200 })
+
+		// The level did move: an ordinary line under it is no longer written.
+		getLogger("ui").warn("An ordinary line")
+		expect(logged("An ordinary line")).toEqual([])
+
+		// What the device asks for next is still logged against it.
+		const paused = await tunnelRequest(ui, "/api/pause", { method: "POST", headers: CSRF })
+		expect(paused.status).toBe(200)
+		await vi.waitFor(() => expect(changes()).toHaveLength(2))
+		expect(changes()[1]).toMatchObject({
+			level: 30,
+			device: PHONE,
+			method: "POST",
+			path: "/api/pause",
+			status: 200,
+		})
+
+		// Turned back up from a level that hides a warning, the change is still said.
+		expect((await tunnelRequest(ui, "/api/log-level", setLevel("info"))).status).toBe(200)
+		expect(logged("Log level changed from the UI")).toHaveLength(2)
 	})
 
 	it("names the device on the lines that record a settings change", async () => {

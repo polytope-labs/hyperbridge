@@ -284,4 +284,27 @@ describe("validateConfig [simplex.tunnel]", () => {
 			/simplex.tunnel.enabled must be true or false; got 1/,
 		)
 	})
+
+	it("refuses a tunnel that is not a table, which would leave remote access to its default", () => {
+		// `tunnel = false` under [simplex] is a value where the [simplex.tunnel]
+		// table belongs. Nothing is set in it, so the desktop app would turn remote
+		// access on, and under the CLI `tunnel = true` would leave it off.
+		for (const line of ["tunnel = false", "tunnel = true"]) {
+			const config = minimalConfig()
+			Object.assign(config.simplex, parse(line))
+			expect(() => validateConfig(config), line).toThrow(/simplex.tunnel must be a table, .*; got boolean/)
+		}
+		expect(() => validateConfig(withTunnel("off" as never))).toThrow(
+			/simplex.tunnel must be a table, .*; got the string "off"/,
+		)
+		expect(() => validateConfig(withTunnel(0 as never))).toThrow(/simplex.tunnel must be a table, .*; got 0/)
+		// [[simplex.tunnel]], with one bracket too many, is a list of tables.
+		expect(() => validateConfig(withTunnel([{ enabled: true }] as never))).toThrow(
+			/simplex.tunnel must be a table, .*; got an array/,
+		)
+		// A table written on one line is still a table.
+		const inline = minimalConfig()
+		Object.assign(inline.simplex, parse("tunnel = { enabled = false }"))
+		expect(() => validateConfig(inline)).not.toThrow()
+	})
 })

@@ -221,7 +221,11 @@ pub async fn run(
 				Ok(client.await)
 			};
 			match client {
-				Ok(Ok(client)) => clients.push((position, client)),
+				Ok(Ok(client)) => {
+					let units = network.compute_units_per_second;
+					let client = provider::RpcClient::new(client, url, network.chain_id, units)?;
+					clients.push((position, client));
+				},
 				Ok(Err(e @ RetryClientError::InvalidClientChainId(..))) =>
 					return Err(anyhow!("rpc client for {}: {e}", network.name)),
 				Ok(Err(e)) => {

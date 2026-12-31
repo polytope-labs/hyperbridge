@@ -74,7 +74,6 @@ const config = (sendTokens: Record<string, { symbol: string; address: string }[]
 	toml: "",
 	logLevel: "info",
 	vaultConfigured: false,
-	allowlistUsers: [],
 	vaults: [],
 	sendTokens,
 	knownVaults: {},
@@ -154,7 +153,6 @@ describe("send funds", () => {
 			toml: "",
 			logLevel: "info",
 			vaultConfigured: false,
-			allowlistUsers: [],
 			vaults: [],
 			sendTokens: {
 				"EVM-8453": [

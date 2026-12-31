@@ -1,6 +1,6 @@
 ---
 title: Configuration
-description: Read the running config, and change the chains and the order allowlist over the solver's HTTP API.
+description: Read the running config and change the chains over the solver's HTTP API.
 ---
 
 # Configuration
@@ -27,7 +27,6 @@ curl -s $SIMPLEX/api/config
   "toml": "[simplex]\nmaxConcurrentOrders = 5\n…",
   "logLevel": "info",
   "vaultConfigured": true,
-  "allowlistUsers": [],
   "vaults": [
     { "chain": "EVM-8453", "vault": "0xC768c589647798a6EE01A91FdE98EF2ed046DBD6",
       "threshold": "5000", "minBalance": "3000" }
@@ -48,10 +47,9 @@ curl -s $SIMPLEX/api/config
 | Field | Description |
 |---|---|
 | `configPath` | The config file changes are saved to. Absent when the filler was started from a config object. |
-| `toml` | The running config as TOML. The signer's key and API credentials, the Substrate key, Binance credentials, and API keys inside RPC URLs are masked. |
+| `toml` | The running config as TOML. The signer's key or secret phrase and its API credentials, the Substrate key, Binance credentials, and API keys inside RPC URLs are masked. |
 | `logLevel` | The current log level. |
 | `vaultConfigured` | Whether the solver started with a vault treasury. |
-| `allowlistUsers` | The addresses on the order allowlist. Empty means every address is accepted. |
 | `vaults` | The configured vaults. |
 | `sendTokens` | For each chain, the tokens the dashboard's Send form offers: the native token, and each token in the asset registry. |
 | `knownVaults` | For each chain on the network, the vaults the dashboard offers when adding one to the treasury. |
@@ -124,19 +122,6 @@ Every chain is checked the way a restart would check it, and a failure answers `
 - Each chain needs a confirmation policy. Mainnet chains have built-in ones, and testnet chains get a default.
 - A chain that still has a vault in the treasury cannot be dropped. Remove the vault first.
 
-## PUT /api/allowlist
-
-Replaces the order allowlist. Simplex then fills only orders placed by these addresses. The change applies straight away.
-
-```bash lineNumbers
-curl -s -X PUT $SIMPLEX/api/allowlist \
-    -H 'Content-Type: application/json' -H 'X-Simplex-UI: 1' \
-    -d '{ "users": ["0x1234567890abcdef1234567890abcdef12345678"] }'
-# → { "users": ["0x1234567890abcdef1234567890abcdef12345678"], "persisted": true }
-```
-
-An empty list accepts orders from everyone. This route sets the global list only. Per-source-chain lists under `[allowlist.bySource]` are left as they are. An invalid address answers `400`.
-
 ## Validation probes
 
-The dashboard's chain editor checks RPC endpoints before it saves them, with `validate-rpc` from the setup wizard. The wizard's four validation routes stay open while the solver runs. See [Validation probes](/developers/evm/simplex/api/setup#validation-probes) on the setup wizard page.
+The dashboard's chain editor checks RPC endpoints before it saves them, with `validate-rpc` from the setup wizard. The wizard's three validation routes stay open while the solver runs. See [Validation probes](/developers/evm/simplex/api/setup#validation-probes) on the setup wizard page.

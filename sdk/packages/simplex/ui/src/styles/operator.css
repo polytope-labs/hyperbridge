@@ -1041,49 +1041,6 @@ button.operator-tool-row {
 	margin: 0;
 }
 
-.notification-settings .field {
-	max-width: 24rem;
-}
-
-.notification-settings .field small,
-.notification-device > small {
-	color: var(--muted);
-	font-size: 0.72rem;
-}
-
-.notification-settings .checkbox-row {
-	display: flex;
-	align-items: flex-start;
-	gap: 0.75rem;
-	padding: 0.85rem 0;
-}
-
-.notification-settings .checkbox-row input {
-	margin-top: 0.2rem;
-}
-
-.notification-settings .checkbox-row span,
-.notification-device {
-	display: grid;
-	gap: 0.3rem;
-}
-
-.notification-settings .checkbox-row small {
-	display: block;
-	color: var(--muted);
-	font-weight: 400;
-}
-
-.notification-device {
-	margin-top: 1rem;
-	padding-top: 1rem;
-	border-top: 1px solid var(--border);
-}
-
-.notification-device > button {
-	width: fit-content;
-}
-
 .operator-action-section button {
 	margin-top: 1rem;
 }
@@ -2339,8 +2296,11 @@ button.operator-runtime-stop:hover:not(:disabled) {
 	margin-bottom: 0;
 }
 
-.tunnel-card .card-heading h2 {
-	margin: 0.35rem 0 0;
+.tunnel-card > h2 {
+	display: flex;
+	align-items: baseline;
+	gap: 0.5rem;
+	margin: 0;
 	font-size: 1.05rem;
 	font-weight: 500;
 	letter-spacing: -0.02em;
@@ -2352,8 +2312,12 @@ button.operator-runtime-stop:hover:not(:disabled) {
 	line-height: 1.55;
 }
 
-.tunnel-toggle {
-	margin-top: 1.25rem;
+/* The switch and what the relay link is doing, on one line. */
+.tunnel-relay {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 1rem;
 }
 
 .tunnel-facts {
@@ -2399,54 +2363,203 @@ button.operator-runtime-stop:hover:not(:disabled) {
 
 .tunnel-count {
 	color: var(--muted);
-	font-family: var(--font-mono);
-	font-size: 0.625rem;
+	font-size: 0.8125rem;
+	font-weight: 400;
+	letter-spacing: 0;
 }
 
 .tunnel-device-list {
+	display: grid;
+	gap: 0.5rem;
 	margin: 1rem 0 0;
 	padding: 0;
 	list-style: none;
-	border-top: 1px solid var(--border);
 }
 
 .tunnel-device {
 	display: flex;
 	align-items: center;
-	justify-content: space-between;
-	gap: 1rem;
-	padding: 0.9rem 0;
-	border-bottom: 1px solid var(--border);
+	gap: 0.85rem;
+	padding: 0.75rem 0.85rem;
+	border-radius: 1rem;
+	background: var(--control);
 }
 
-.tunnel-device > div {
+/* The device's initial, standing in for a picture of it. */
+.tunnel-device-mark {
 	display: grid;
-	gap: 0.2rem;
-	min-width: 0;
-}
-
-/* The card's own bottom rule closes the section, so the last row must not draw one too. */
-.tunnel-device:last-child {
-	border-bottom: 0;
-}
-
-.tunnel-device strong {
-	display: flex;
-	flex-wrap: wrap;
-	align-items: center;
-	gap: 0.5rem;
+	flex: none;
+	place-items: center;
+	width: 2.25rem;
+	height: 2.25rem;
+	border: 1px solid var(--border);
+	border-radius: 0.7rem;
+	background: rgba(255, 255, 255, 0.04);
+	color: var(--text-secondary);
 	font-size: 0.875rem;
 	font-weight: 500;
 }
 
+.tunnel-device-text {
+	display: grid;
+	flex: 1;
+	gap: 0.15rem;
+	min-width: 0;
+}
+
+.tunnel-device strong {
+	overflow: hidden;
+	font-size: 0.875rem;
+	font-weight: 500;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
 .tunnel-device small {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 0.15rem 0.45rem;
 	color: var(--muted);
 	font-size: 0.75rem;
+}
+
+.tunnel-device small > span + span::before {
+	margin-right: 0.45rem;
+	content: "·";
+}
+
+.tunnel-device-live {
+	color: var(--ok);
+}
+
+.tunnel-device-refused {
+	color: var(--err);
+}
+
+button.tunnel-revoke {
+	flex: none;
+	min-height: 2rem;
+	padding: 0 0.75rem;
+	border-color: transparent;
+	border-radius: 0.7rem;
+	background: transparent;
+	color: var(--muted);
+	font-size: 0.8125rem;
+}
+
+button.tunnel-revoke:hover:not(:disabled) {
+	border-color: transparent;
+	background: rgba(255, 122, 137, 0.1);
+	color: var(--err);
+}
+
+button.tunnel-revoke:disabled {
+	border-color: transparent;
+	background: transparent;
+}
+
+/* The order allowlist: who is on it, and the one button that takes it away. */
+.allowlist-panel {
+	display: grid;
+	gap: 1.25rem;
+}
+
+.allowlist-panel > p {
+	margin: 0;
+}
+
+.allowlist-panel > .hint {
+	font-size: 0.8125rem;
+	line-height: 1.55;
+}
+
+.allowlist-group {
+	display: grid;
+	gap: 0.6rem;
+}
+
+.allowlist-group h3 {
+	margin: 0;
+	color: var(--muted);
+	font-family: var(--font-mono);
+	font-size: 0.625rem;
+	font-weight: 500;
+	letter-spacing: 0.08em;
+	text-transform: uppercase;
+}
+
+.allowlist-group ul {
+	display: grid;
+	gap: 0.5rem;
+	margin: 0;
+	padding: 0;
+	list-style: none;
+}
+
+.allowlist-group li {
+	padding: 0.75rem 0.85rem;
+	border-radius: 1rem;
+	background: var(--control);
+	color: var(--text-secondary);
+	font-size: 0.8125rem;
 	overflow-wrap: anywhere;
 }
 
+button.allowlist-clear {
+	justify-self: start;
+	border-color: transparent;
+	background: rgba(255, 122, 137, 0.1);
+	color: var(--err);
+}
+
+button.allowlist-clear:hover:not(:disabled) {
+	border-color: transparent;
+	background: rgba(255, 122, 137, 0.18);
+	color: var(--err);
+}
+
+.allowlist-confirm {
+	display: grid;
+	gap: 0.85rem;
+	padding: 1rem;
+	border: 1px solid var(--border);
+	border-radius: 1rem;
+}
+
+.allowlist-confirm > p {
+	margin: 0;
+	font-size: 0.875rem;
+}
+
+.allowlist-confirm > div {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 0.6rem;
+}
+
+.allowlist-done {
+	color: var(--text-secondary);
+	font-size: 0.875rem;
+}
+
 .tunnel-card .steps {
-	margin: 1rem 0 0.25rem;
+	margin: 1rem 0 0;
+}
+
+/* Either tab's small headings: one for the code, one for each SSH client step. */
+.tunnel-pair h3,
+.tunnel-steps h3 {
+	margin: 0;
+	font-size: 0.9375rem;
+	font-weight: 500;
+	letter-spacing: -0.01em;
+}
+
+.tunnel-pair .hint,
+.tunnel-steps .hint {
+	margin: 0.4rem 0 0;
+	font-size: 0.8125rem;
+	line-height: 1.55;
 }
 
 .tunnel-card .field {
@@ -2477,36 +2590,154 @@ button.operator-runtime-stop:hover:not(:disabled) {
 	margin-top: 1.25rem;
 }
 
-.tunnel-ack {
+/* The code tab: the QR, or the space it takes, beside what to do with it. */
+.tunnel-pair {
 	display: flex;
 	align-items: center;
-	gap: 0.55rem;
-	color: var(--text-secondary);
-	font-size: 0.8125rem;
-	cursor: pointer;
-}
-
-.tunnel-secret {
-	display: flex;
-	align-items: flex-start;
-	gap: 1.25rem;
+	gap: 1.5rem;
 	margin-top: 1.25rem;
+	padding: 1.25rem;
+	border: 1px solid var(--border);
+	border-radius: 1rem;
+	background: var(--control);
 }
 
-.tunnel-secret img {
+.tunnel-pair-code {
+	display: grid;
+	place-items: center;
 	flex: 0 0 auto;
-	border-radius: 0.75rem;
+	width: 16.5rem;
+	height: 16.5rem;
+	border: 1px dashed var(--border-strong);
+	border-radius: 0.875rem;
+}
+
+/* A code on show sits on white, with the quiet zone a scanner needs. */
+.tunnel-pair-code:has(img) {
+	border: 0;
 	background: #fff;
 }
 
-.tunnel-secret-text {
-	display: grid;
-	gap: 0.6rem;
-	flex: 1;
-	min-width: 0;
+.tunnel-pair-code img {
+	display: block;
+	image-rendering: pixelated;
 }
 
-.tunnel-command,
+.tunnel-pair-text {
+	flex: 1;
+	min-width: 0;
+	max-width: 26rem;
+}
+
+.tunnel-pair-foot {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 0.75rem 1rem;
+	margin-top: 1.1rem;
+}
+
+.tunnel-pair-foot button {
+	min-height: 2.25rem;
+	padding: 0 0.95rem;
+	font-size: 0.8125rem;
+}
+
+.tunnel-pair-expiry {
+	color: var(--muted);
+	font-family: var(--font-mono);
+	font-size: 0.75rem;
+	font-variant-numeric: tabular-nums;
+}
+
+/* The SSH client tab: two numbered steps down a rail. */
+.tunnel-steps {
+	display: grid;
+	gap: 1.75rem;
+	margin: 1.5rem 0 0;
+	padding: 0;
+	list-style: none;
+	counter-reset: tunnel-step;
+}
+
+.tunnel-steps > li {
+	position: relative;
+	min-width: 0;
+	padding-left: 2.75rem;
+	counter-increment: tunnel-step;
+}
+
+.tunnel-steps > li::before {
+	content: counter(tunnel-step);
+	position: absolute;
+	top: -0.2rem;
+	left: 0;
+	display: grid;
+	place-items: center;
+	width: 1.75rem;
+	height: 1.75rem;
+	border: 1px solid var(--border-strong);
+	border-radius: 50%;
+	color: var(--text-secondary);
+	font-family: var(--font-mono);
+	font-size: 0.75rem;
+}
+
+/* The rail that joins one step's number to the next. */
+.tunnel-steps > li:not(:last-child)::after {
+	content: "";
+	position: absolute;
+	top: 1.95rem;
+	bottom: -1.55rem;
+	left: 0.875rem;
+	width: 1px;
+	background: var(--border);
+}
+
+.tunnel-connection {
+	margin-top: 1rem;
+	border: 1px solid var(--border);
+	border-radius: 1rem;
+	background: var(--control);
+}
+
+.tunnel-connection .tunnel-facts {
+	margin: 0;
+	padding: 1.1rem 1.25rem;
+	border-top: 0;
+}
+
+.tunnel-fact-wide {
+	grid-column: 1 / -1;
+}
+
+.tunnel-command {
+	display: grid;
+	gap: 0.3rem;
+	padding: 0.9rem 1.25rem 1rem;
+	border-top: 1px solid var(--border);
+	font-size: 0.75rem;
+	line-height: 1.5;
+}
+
+.tunnel-command-label {
+	color: var(--muted);
+	font-family: var(--font-mono);
+	font-size: 0.625rem;
+	font-weight: 500;
+	letter-spacing: 0.08em;
+	text-transform: uppercase;
+}
+
+.tunnel-command .copy-value {
+	display: flex;
+	justify-content: space-between;
+}
+
+.tunnel-command .copy-value-text {
+	overflow-wrap: anywhere;
+}
+
 .code-block {
 	margin: 0.75rem 0 0;
 	padding: 0.8rem 0.9rem;

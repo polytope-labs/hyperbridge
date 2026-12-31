@@ -83,9 +83,10 @@ if (JSON.stringify(pngDimensions(applicationIcon)) !== JSON.stringify({ width: 5
 }
 for (const icon of [applicationIcon, resolve(desktopRoot, "resources/icons/512x512.png")]) {
 	const centerChromaticRatio = chromaticPixelRatio(icon, { x: 144, y: 144, width: 224, height: 224 })
-	if (centerChromaticRatio < 0.25) {
+	// The FX mark is strokes in the brand gradient on a dark tile: about a quarter of the centre.
+	if (centerChromaticRatio < 0.15) {
 		throw new Error(
-			`${icon} must preserve the PWA logo's multicolored center (chromatic pixel ratio: ${centerChromaticRatio.toFixed(3)})`,
+			`${icon} must show the FX mark's gradient across its center (chromatic pixel ratio: ${centerChromaticRatio.toFixed(3)})`,
 		)
 	}
 }

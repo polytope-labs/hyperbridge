@@ -8,11 +8,12 @@ import type { SetupDeps } from "@/services/server/setup-api"
 import { ActivityRecorder } from "@/data/recorder"
 import { PendingOpOnNonceError, SubmittedUnconfirmedError } from "@/services/submission"
 import { MemoryDataStore } from "@/data/memory"
-import { LoggerContext, type LogLevel } from "@/services/Logger"
+import { addLogSink, LoggerContext, type LogLevel } from "@/services/Logger"
 import { LogStore } from "@/services/server/LogStore"
 import type { LogRecordDto } from "@/services/server/dto"
 import type { FillerConfigFile } from "@/config/filler-toml"
 import { OrderbookRequestError } from "@/orderbook/client"
+import { LimitOrderValidationError, type CreateLimitOrderRequest } from "@/orderbook/limit-orders"
 import { SignerType } from "@/services/wallet"
 import { describe, it, expect, afterEach, vi } from "vitest"
 import { existsSync, mkdtempSync, readFileSync, writeFileSync, mkdirSync } from "fs"
@@ -22,6 +23,7 @@ import { tmpdir } from "os"
 import { dirname, join } from "path"
 import { parse } from "toml"
 import { encryptedConfigStore, isEncryptedConfig } from "@/config/storage"
+import { CREATE_REQUEST, fakeClient, limitOrderService } from "./helpers/limit-orders"
 
 /** fetch() normalizes `..` out of URLs and forbids Host, so these tests need a raw socket. */
 function rawRequest(port: number, path: string, host = "127.0.0.1"): Promise<string> {
@@ -35,6 +37,16 @@ function rawRequest(port: number, path: string, host = "127.0.0.1"): Promise<str
 		})
 		socket.on("end", () => resolve(data))
 		socket.on("error", reject)
+	})
+}
+
+/** The status of a GET carrying headers fetch() does not let a caller set, such as the Sec-Fetch-* ones. */
+function statusWithHeaders(url: string, headers: Record<string, string>): Promise<number> {
+	return new Promise((resolve, reject) => {
+		get(url, { headers, agent: false }, (res) => {
+			res.resume()
+			res.on("end", () => resolve(res.statusCode ?? 0))
+		}).on("error", reject)
 	})
 }
 
@@ -159,6 +171,7 @@ function baseOperator(overrides: Partial<OperatorContext> = {}): TestOperator {
 		limitOrders: {
 			list: async () => ({ orders: [] }),
 			get: async () => null,
+			fillHistory: async () => [],
 			create: async () => {
 				throw new Error("not wired for this test")
 			},
@@ -174,7 +187,7 @@ function baseOperator(overrides: Partial<OperatorContext> = {}): TestOperator {
 		bids: data.bids,
 		setPaused: (paused: boolean) => data.state.set({ paused }),
 		setLogLevel: (level: LogLevel) => loggers.setLevel(level),
-		applyAllowlist: vi.fn(),
+		clearAllowlist: vi.fn(),
 		applyRebalancing: vi.fn(),
 		version: "0.0.0-test",
 		startedAt: Date.now(),
@@ -192,11 +205,7 @@ describe("UiServer (operator mode)", () => {
 		server = undefined
 	})
 
-	async function startServer(
-		overrides: Partial<OperatorContext> = {},
-		deps?: SetupDeps,
-		notificationAckTimeoutMs?: number,
-	) {
+	async function startServer(overrides: Partial<OperatorContext> = {}, deps?: SetupDeps) {
 		const filler = fakePauseControl()
 		const operator = baseOperator({
 			filler,
@@ -208,7 +217,7 @@ describe("UiServer (operator mode)", () => {
 			}),
 			...overrides,
 		})
-		server = new UiServer({ mode: "operator", operator, deps, notificationAckTimeoutMs })
+		server = new UiServer({ mode: "operator", operator, deps })
 		const port = await server.start(0)
 		return {
 			base: `http://127.0.0.1:${port}`,
@@ -353,151 +362,6 @@ describe("UiServer (operator mode)", () => {
 		})
 	})
 
-	it("persists notification rules and streams a test alert to native desktop clients", async () => {
-		const { base, operator } = await startServer()
-		const initial = await (await fetch(`${base}/api/notifications`)).json()
-		expect(initial).toMatchObject({
-			settings: { lowLiquidityThresholdUsd: null, swaps: false },
-			subscriptionCount: 0,
-		})
-		expect(initial.vapidPublicKey).toEqual(expect.any(String))
-
-		const update = await put(base, "/api/notifications", { lowLiquidityThresholdUsd: 1_000, swaps: true })
-		expect(update.status).toBe(200)
-		expect((await update.json()).settings).toEqual({ lowLiquidityThresholdUsd: 1_000, swaps: true })
-		expect((await operator.state!.get()).notifications?.settings).toEqual({
-			lowLiquidityThresholdUsd: 1_000,
-			swaps: true,
-		})
-
-		const bad = await put(base, "/api/notifications", { lowLiquidityThresholdUsd: 0, swaps: true })
-		expect(bad.status).toBe(400)
-
-		const subscription = {
-			endpoint: "https://push.example/subscription-1",
-			keys: { p256dh: "public-key", auth: "auth-secret" },
-		}
-		const subscribed = await fetch(`${base}/api/notifications/subscription`, {
-			method: "POST",
-			headers: { ...CSRF, "Content-Type": "application/json" },
-			body: JSON.stringify(subscription),
-		})
-		expect((await subscribed.json()).subscriptionCount).toBe(1)
-		const unsubscribed = await fetch(`${base}/api/notifications/subscription`, {
-			method: "DELETE",
-			headers: { ...CSRF, "Content-Type": "application/json" },
-			body: JSON.stringify({ endpoint: subscription.endpoint }),
-		})
-		expect((await unsubscribed.json()).subscriptionCount).toBe(0)
-		const staleBrowser = await fetch(`${base}/api/notifications/test`, {
-			method: "POST",
-			headers: { ...CSRF, "Content-Type": "application/json" },
-			body: JSON.stringify({ endpoint: subscription.endpoint }),
-		})
-		expect(staleBrowser.status).toBe(409)
-		expect(await staleBrowser.json()).toMatchObject({ error: "This browser is no longer subscribed" })
-		const nowhere = await fetch(`${base}/api/notifications/test`, {
-			method: "POST",
-			headers: { ...CSRF, "Content-Type": "application/json" },
-			body: JSON.stringify({ native: true }),
-		})
-		expect(nowhere.status).toBe(409)
-
-		const controller = new AbortController()
-		const stream = await fetch(`${base}/api/notifications/stream`, { signal: controller.signal })
-		const reader = stream.body!.getReader()
-		await reader.read() // :ok
-		const testResponse = fetch(`${base}/api/notifications/test`, {
-			method: "POST",
-			headers: { ...CSRF, "Content-Type": "application/json" },
-			body: JSON.stringify({ native: true }),
-		})
-		const frame = new TextDecoder().decode((await reader.read()).value)
-		const notification = JSON.parse(frame.slice("data: ".length))
-		expect(notification).toMatchObject({
-			title: "Simplex notifications are working",
-			receiptId: expect.any(String),
-		})
-		const receipt = await fetch(`${base}/api/notifications/receipt`, {
-			method: "POST",
-			headers: { ...CSRF, "Content-Type": "application/json" },
-			body: JSON.stringify({ receiptId: notification.receiptId }),
-		})
-		expect(receipt.status).toBe(204)
-		const test = await testResponse
-		expect(test.status).toBe(200)
-		expect(await test.json()).toMatchObject({ sent: true, nativeReceived: 1 })
-		controller.abort()
-	})
-
-	it("does not claim native test delivery until Electron confirms the notification", async () => {
-		const { base } = await startServer({}, undefined, 25)
-		const controller = new AbortController()
-		const stream = await fetch(`${base}/api/notifications/stream`, { signal: controller.signal })
-		const reader = stream.body!.getReader()
-		await reader.read() // :ok
-
-		const test = await fetch(`${base}/api/notifications/test`, {
-			method: "POST",
-			headers: { ...CSRF, "Content-Type": "application/json" },
-			body: JSON.stringify({ native: true }),
-		})
-
-		expect(test.status).toBe(409)
-		expect(await test.json()).toMatchObject({
-			error: "The desktop app did not confirm displaying the notification",
-			nativeReceived: 0,
-		})
-		controller.abort()
-	})
-
-	it("streams a low-liquidity alert from a balance snapshot event", async () => {
-		const balances = testBalanceSource(stableBalanceSnapshot(500))
-		const { base } = await startServer({ balances })
-		const settings = await put(base, "/api/notifications", {
-			lowLiquidityThresholdUsd: 100,
-			swaps: false,
-		})
-		expect(settings.status).toBe(200)
-
-		const controller = new AbortController()
-		const stream = await fetch(`${base}/api/notifications/stream`, { signal: controller.signal })
-		const reader = stream.body!.getReader()
-		await reader.read() // :ok
-
-		balances.setSnapshot(stableBalanceSnapshot(50))
-		const frame = new TextDecoder().decode((await reader.read()).value)
-		expect(JSON.parse(frame.slice("data: ".length))).toMatchObject({
-			title: "Simplex liquidity is low",
-			tag: "simplex-low-liquidity",
-		})
-		controller.abort()
-	})
-
-	it("reports notification initialization failures and recovers on a later request", async () => {
-		const persisted = new MemoryDataStore().state
-		let unavailable = true
-		const state = {
-			get: async () => {
-				if (unavailable) throw new Error("state store unavailable")
-				return persisted.get()
-			},
-			set: (value: Awaited<ReturnType<typeof persisted.get>>) => persisted.set(value),
-		}
-		const { base } = await startServer({ state })
-
-		const failed = await fetch(`${base}/api/notifications`)
-		expect(failed.status).toBe(503)
-		expect(await failed.json()).toMatchObject({
-			error: "Notifications are temporarily unavailable: state store unavailable",
-		})
-
-		unavailable = false
-		const recovered = await fetch(`${base}/api/notifications`)
-		expect(recovered.status).toBe(200)
-		expect(await recovered.json()).toMatchObject({ subscriptionCount: 0 })
-	})
-
 	it("rejects mutating requests without the X-Simplex-UI header", async () => {
 		const { base, filler } = await startServer()
 		const res = await fetch(`${base}/api/pause`, { method: "POST" })
@@ -525,6 +389,28 @@ describe("UiServer (operator mode)", () => {
 		expect(await rawRequest(port, "/api/status", `127.0.0.1:${port}`)).toContain("200")
 		expect(await rawRequest(port, "/api/status", `127.0.0.2:${port}`)).toContain("200")
 		expect(await rawRequest(port, "/api/status", "localhost")).toContain("200")
+	})
+
+	it("refuses API requests a browser sends on behalf of another site", async () => {
+		const balances = Object.assign(testBalanceSource(), {
+			refresh: vi.fn().mockResolvedValue({ updatedAt: 456, status: "fresh", chains: [], issues: [] }),
+		}) as unknown as OperatorContext["balances"] & { refresh: ReturnType<typeof vi.fn> }
+		const { base } = await startServer({ balances })
+
+		// What a browser sends for a page on another site, or on another port of this machine.
+		for (const site of ["cross-site", "same-site"]) {
+			expect(await statusWithHeaders(`${base}/api/balances?refresh=1`, { "Sec-Fetch-Site": site })).toBe(403)
+		}
+		expect(balances.refresh).not.toHaveBeenCalled()
+
+		// The dashboard's own pages and an address typed into the browser are served.
+		expect(await statusWithHeaders(`${base}/api/balances?refresh=1`, { "Sec-Fetch-Site": "same-origin" })).toBe(200)
+		expect(await statusWithHeaders(`${base}/api/status`, { "Sec-Fetch-Site": "none" })).toBe(200)
+		// So is a client that is not a browser, which sends no such header.
+		expect(await statusWithHeaders(`${base}/api/status`, {})).toBe(200)
+		// A link from another site still opens the dashboard, and the health check still answers.
+		expect(await statusWithHeaders(`${base}/`, { "Sec-Fetch-Site": "cross-site" })).toBe(200)
+		expect(await statusWithHeaders(`${base}/health`, { "Sec-Fetch-Site": "cross-site" })).toBe(200)
 	})
 
 	it("forbids framing on every response, including rejections", async () => {
@@ -681,32 +567,6 @@ describe("UiServer (operator mode)", () => {
 		expect(bad.status).toBe(400)
 	})
 
-	it("updates the allowlist at runtime and persists it", async () => {
-		const { base, operator } = await startServer()
-		const user = "0x1111111111111111111111111111111111111111"
-
-		const res = await fetch(`${base}/api/allowlist`, {
-			method: "PUT",
-			headers: CSRF,
-			body: JSON.stringify({ users: [user] }),
-		})
-		expect(await res.json()).toEqual({ users: [user], persisted: true })
-		expect(operator.applyAllowlist).toHaveBeenCalledWith({ users: [user] })
-		const written = parse(readFileSync(operator.configPath!, "utf-8")) as FillerConfigFile
-		expect(written.allowlist?.users).toEqual([user])
-
-		// empty list removes the allowlist entirely (accept everyone)
-		await fetch(`${base}/api/allowlist`, { method: "PUT", headers: CSRF, body: JSON.stringify({ users: [] }) })
-		expect(operator.applyAllowlist).toHaveBeenLastCalledWith(undefined)
-
-		const bad = await fetch(`${base}/api/allowlist`, {
-			method: "PUT",
-			headers: CSRF,
-			body: JSON.stringify({ users: ["nope"] }),
-		})
-		expect(bad.status).toBe(400)
-	})
-
 	it("keeps runtime config edits encrypted through the desktop persistence adapter", async () => {
 		const key = Buffer.alloc(32, 9)
 		const { base, operator } = await startServer({
@@ -724,6 +584,96 @@ describe("UiServer (operator mode)", () => {
 		const written = parse(encryptedConfigStore(operator.configPath!, key).read()) as FillerConfigFile
 		expect(written.simplex.logging).toBe("warn")
 		expect(written.simplex.signer).toEqual(operator.config.simplex.signer)
+	})
+
+	describe("order allowlist", () => {
+		const users = [`0x${"11".repeat(20)}`, `0x${"22".repeat(20)}`]
+		const bySource = { "EVM-8453": [`0x${"33".repeat(20)}`] }
+		const configured = async (base: string) =>
+			((await (await fetch(`${base}/api/config`)).json()) as { allowlist?: unknown }).allowlist
+		const clear = (base: string) => fetch(`${base}/api/allowlist`, { method: "DELETE", headers: CSRF })
+
+		it.each([
+			["no allowlist section", undefined, undefined],
+			["a section with nothing set in it", {}, undefined],
+			["a list for every chain", { users }, { users, bySource: {} }],
+			["a list for one source chain", { bySource }, { users: [], bySource }],
+			["both", { users, bySource }, { users, bySource }],
+			// The filler holds orders to an empty list too, and then fills for nobody.
+			["a list that is set but empty", { users: [] }, { users: [], bySource: {} }],
+		])("reports the allowlist only while one is in force: %s", async (_name, allowlist, reported) => {
+			const { base } = await startServer({ config: { ...fakeConfig(), allowlist } })
+			expect(await configured(base)).toEqual(reported)
+		})
+
+		it("clears the allowlist from the running filler and from the config file", async () => {
+			const clearAllowlist = vi.fn()
+			const { base, operator } = await startServer({
+				clearAllowlist,
+				config: { ...fakeConfig(), allowlist: { users, bySource } },
+			})
+
+			const cleared = await clear(base)
+			expect(cleared.status).toBe(200)
+			expect(await cleared.json()).toEqual({ cleared: true, persisted: true })
+			expect(clearAllowlist).toHaveBeenCalledTimes(1)
+			expect(operator.config.allowlist).toBeUndefined()
+			const written = parse(readFileSync(operator.configPath!, "utf-8")) as FillerConfigFile
+			expect(written.allowlist).toBeUndefined()
+			// The rest of the config is written back as it was.
+			expect(written.simplex.signer).toEqual(operator.config.simplex.signer)
+			expect(await configured(base)).toBeUndefined()
+
+			// Asked again, there is none to clear and the filler is left alone.
+			expect(await (await clear(base)).json()).toEqual({ cleared: false })
+			expect(clearAllowlist).toHaveBeenCalledTimes(1)
+		})
+
+		it("clears an allowlist from a config that is kept encrypted", async () => {
+			const key = Buffer.alloc(32, 9)
+			const { base, operator } = await startServer({
+				config: { ...fakeConfig(), allowlist: { users } },
+				writeConfigFile: (path, content) => encryptedConfigStore(path, key).write(path, content),
+			})
+
+			expect(await (await clear(base)).json()).toEqual({ cleared: true, persisted: true })
+			expect(isEncryptedConfig(readFileSync(operator.configPath!, "utf8"))).toBe(true)
+			const written = parse(encryptedConfigStore(operator.configPath!, key).read()) as FillerConfigFile
+			expect(written.allowlist).toBeUndefined()
+			expect(written.simplex.signer).toEqual(operator.config.simplex.signer)
+		})
+
+		it("says so when the cleared allowlist could not be written to the config", async () => {
+			const clearAllowlist = vi.fn()
+			const { base } = await startServer({
+				clearAllowlist,
+				config: { ...fakeConfig(), allowlist: { users } },
+				writeConfigFile: () => {
+					throw new Error("disk full")
+				},
+			})
+
+			// It is cleared for this run all the same.
+			expect(await (await clear(base)).json()).toEqual({ cleared: true, persisted: false })
+			expect(clearAllowlist).toHaveBeenCalledTimes(1)
+			expect(await configured(base)).toBeUndefined()
+		})
+
+		it("has no route that sets or edits the allowlist", async () => {
+			const clearAllowlist = vi.fn()
+			const { base, operator } = await startServer({
+				clearAllowlist,
+				config: { ...fakeConfig(), allowlist: { users } },
+			})
+
+			for (const method of ["PUT", "POST", "GET"]) {
+				const body = method === "GET" ? undefined : JSON.stringify({ users: [] })
+				const response = await fetch(`${base}/api/allowlist`, { method, headers: CSRF, body })
+				expect(response.status).toBe(405)
+			}
+			expect(clearAllowlist).not.toHaveBeenCalled()
+			expect(operator.config.allowlist).toEqual({ users })
+		})
 	})
 
 	it("exposes vault controls only when a vault is configured", async () => {
@@ -1063,12 +1013,201 @@ describe("UiServer (operator mode)", () => {
 			amount: "25",
 			to: body.to,
 			txHash: "0xabc123",
+			orderId: null,
 			sponsored: true,
 		})
+		// A fill names its order, so a client can link the two.
 		expect(history.txs.find((t: { kind: string }) => t.kind === "fill")).toMatchObject({
 			chainId: 56,
 			txHash: "0xf1",
+			orderId: "0xorder",
 		})
+	})
+
+	it("says what the solver's fills of an order moved in all, for the order history", async () => {
+		const e18 = (whole: string) => `${whole}${"0".repeat(18)}`
+		const settlement = (id: number, commitment: string, transactionHash: string, paid: string, taken: string) => ({
+			id,
+			limitOrderId: "limit-1",
+			book: "USDT-cNGN",
+			base: "USDT",
+			quote: "cNGN",
+			side: "BID" as const,
+			price: e18("1480"),
+			amount: paid,
+			amountIn: taken,
+			filledAt: "2026-12-31 16:42:41",
+			commitment,
+			transactionHash,
+			logIndex: id,
+		})
+		const settled = [
+			settlement(1, "0xtwice", "0xf1", e18("1480"), e18("1")),
+			settlement(2, "0xtwice", "0xf2", e18("2960"), e18("2")),
+			settlement(3, "0xmixed", "0xf3", e18("1480"), e18("1")),
+		]
+		const { base, operator } = await startServer({
+			limitOrders: { fillHistory: async () => settled } as unknown as OperatorContext["limitOrders"],
+		})
+		const activity = operator.data.activity
+		const [usdt, cngn] = [`0x${"a1".repeat(20)}`, `0x${"a3".repeat(20)}`]
+		const order = {
+			user: `0x${"01".repeat(20)}`,
+			source: "EVM-56",
+			destination: "EVM-8453",
+			placedTxHash: null,
+			referrer: null,
+			inputs: [{ token: usdt, amount: "208895500", symbol: "USDT", decimals: 6 }],
+			outputs: [{ token: cngn, amount: "300600624500", symbol: "CNGN", decimals: 6 }],
+			deadline: "1",
+		}
+		const logged = (released: string, credited: string) => ({
+			inputs: [{ token: usdt, amount: released }],
+			outputs: [{ token: cngn, amount: credited }],
+		})
+		const fill = { type: "filled" as const, chainId: 8453, order }
+		// Seen and never filled by this solver.
+		await activity.record({ type: "detected", orderId: "0xseen", order })
+		// Filled from before a fill kept amounts of its own: what it came to is not known.
+		await activity.record({ ...fill, orderId: "0xlegacy", txHash: "0xf0" })
+		// Filled twice, a part each time, and both settled.
+		await activity.record({ ...fill, orderId: "0xtwice", txHash: "0xf1", fill: logged("1000000", "1439000000") })
+		await activity.record({ ...fill, orderId: "0xtwice", txHash: "0xf2", fill: logged("2000000", "2878000000") })
+		// Filled twice, one settled and one known by its log alone: added at the finer precision.
+		await activity.record({ ...fill, orderId: "0xmixed", txHash: "0xf3", fill: logged("1000000", "1439000000") })
+		await activity.record({ ...fill, orderId: "0xmixed", txHash: "0xf4", fill: logged("500000", "719500000") })
+
+		const history = await (await fetch(`${base}/api/activity/history`)).json()
+		const filled = Object.fromEntries(
+			(history.orders as Array<{ orderId: string; filled: unknown }>).map((row) => [row.orderId, row.filled]),
+		)
+		const shown = (symbol: string, amount: string) => ({ symbol, amount, decimals: 18, icon: symbol, vault: false })
+		expect(filled).toEqual({
+			"0xseen": null,
+			"0xlegacy": null,
+			"0xtwice": { in: shown("USDT", e18("3")), out: shown("cNGN", e18("4440")) },
+			"0xmixed": { in: shown("USDT", "1500000000000000000"), out: shown("cNGN", "2199500000000000000000") },
+		})
+	})
+
+	it("shows a fill at what it moved, and not at the size of its order", async () => {
+		const e18 = (whole: string) => `${whole}${"0".repeat(18)}`
+		let nextId = 1
+		// A settlement against the operator's bid on USDT-cNGN: what was charged, what was released.
+		const settlement = (commitment: string, transactionHash: string | null, logIndex: number, paid: string, taken: string | null) => ({
+			id: nextId++,
+			limitOrderId: "limit-1",
+			book: "USDT-cNGN",
+			base: "USDT",
+			quote: "cNGN",
+			side: "BID" as const,
+			price: e18("1480"),
+			amount: paid,
+			amountIn: taken,
+			filledAt: "2026-12-31 16:42:41",
+			commitment,
+			transactionHash,
+			logIndex,
+		})
+		const settled = [
+			settlement("0xpart", "0xf1", 4, e18("97041"), e18("65")),
+			// Two fills of one order in one transaction, recorded out of order.
+			settlement("0xtwice", "0xf5", 9, e18("2960"), e18("2")),
+			settlement("0xtwice", "0xf5", 6, e18("1480"), e18("1")),
+			// A sell settles the other way round: it pays the base and takes the quote.
+			{ ...settlement("0xsold", "0xf6", 1, e18("3"), e18("4446")), side: "ASK" as const },
+			// Not this fill: another transaction of the same order, one with no transaction on
+			// record, and one from before what a fill took in was kept.
+			settlement("0xsecond", "0xelsewhere", 1, e18("1"), e18("1")),
+			settlement("0xsecond", null, 1, e18("1"), e18("1")),
+			settlement("0xboth", "0xf3", 1, e18("1"), null),
+		]
+		const { base, operator } = await startServer({
+			limitOrders: { fillHistory: async () => settled } as unknown as OperatorContext["limitOrders"],
+		})
+		const activity = operator.data.activity
+		const [usdt, usdc, cngn] = [`0x${"a1".repeat(20)}`, `0x${"a2".repeat(20)}`, `0x${"a3".repeat(20)}`]
+		const leg = (token: string, symbol: string, amount: string) => ({ token, amount, symbol, decimals: 6 })
+		const summary = (inputs: ReturnType<typeof leg>[], outputs: ReturnType<typeof leg>[]) => ({
+			user: `0x${"01".repeat(20)}`,
+			source: "EVM-8453",
+			destination: "EVM-8453",
+			placedTxHash: null,
+			referrer: null,
+			inputs,
+			outputs,
+			deadline: "1",
+		})
+		const one = summary([leg(usdt, "USDT", "208895500")], [leg(cngn, "cNGN", "300600624500")])
+		const two = summary(
+			[leg(usdt, "USDT", "100000000"), leg(usdc, "USDC", "50000000")],
+			[leg(cngn, "cNGN", "148000000000"), leg(cngn, "cNGN", "74000000000")],
+		)
+		const logged = (inputs: Array<[string, string]>, outputs: Array<[string, string]>) => ({
+			inputs: inputs.map(([token, amount]) => ({ token, amount })),
+			outputs: outputs.map(([token, amount]) => ({ token, amount })),
+		})
+		const fill = { type: "filled" as const, chainId: 8453 }
+		// A fill from before any of its own amounts were kept: all there is to show is the order.
+		await activity.record({ ...fill, orderId: "0xlegacy", txHash: "0xf0", order: one })
+		// A fill that settled under a third of its order, above the order's rate: it was charged
+		// more than the order was credited with.
+		await activity.record({
+			...fill,
+			orderId: "0xpart",
+			txHash: "0xF1",
+			order: one,
+			fill: logged([[usdt, "65000000"]], [[cngn, "93535000000"]]),
+		})
+		// Fills that are not settled show what their logs report. One of the second leg alone,
+		// the first reported at zero, and one of both legs.
+		await activity.record({
+			...fill,
+			orderId: "0xsecond",
+			txHash: "0xf2",
+			order: two,
+			fill: logged([[usdt, "0"], [usdc, "20000000"]], [[cngn, "0"], [cngn, "29600000000"]]),
+		})
+		await activity.record({
+			...fill,
+			orderId: "0xboth",
+			txHash: "0xf3",
+			order: two,
+			fill: logged([[usdt, "10000000"], [usdc, "5000000"]], [[cngn, "14800000000"], [cngn, "7400000000"]]),
+		})
+		// One whose order is not known yet: the tokens go by their addresses.
+		await activity.record({ ...fill, orderId: "0xunnamed", txHash: "0xf4", fill: logged([[usdt, "7"]], [[cngn, "9"]]) })
+		// Two fills of one order in one transaction, and a sell.
+		await activity.record({ ...fill, orderId: "0xtwice", txHash: "0xf5", order: one })
+		await activity.record({ ...fill, orderId: "0xtwice", txHash: "0xf5", order: one })
+		await activity.record({ ...fill, orderId: "0xsold", txHash: "0xf6" })
+
+		const history = await (await fetch(`${base}/api/wallet/history`)).json()
+		const rows = (history.txs as Array<{ id: string; orderId: string; in: unknown; out: unknown }>).map((row) => [
+			row.orderId,
+			row.id.replace(/^fill-\d+/, "fill"),
+			row.in,
+			row.out,
+		])
+		const shown = (symbol: string, amount: string, decimals: number | null = 6) => ({
+			symbol,
+			amount,
+			decimals,
+			icon: decimals === null ? "" : symbol,
+			vault: false,
+		})
+		// Newest first.
+		expect(rows).toEqual([
+			["0xsold", "fill", shown("cNGN", e18("4446"), 18), shown("USDT", e18("3"), 18)],
+			["0xtwice", "fill", shown("USDT", e18("2"), 18), shown("cNGN", e18("2960"), 18)],
+			["0xtwice", "fill", shown("USDT", e18("1"), 18), shown("cNGN", e18("1480"), 18)],
+			["0xunnamed", "fill", shown(usdt, "7", null), shown(cngn, "9", null)],
+			["0xboth", "fill", shown("USDT", "10000000"), shown("cNGN", "14800000000")],
+			["0xboth", "fill-1", shown("USDC", "5000000"), shown("cNGN", "7400000000")],
+			["0xsecond", "fill", shown("USDC", "20000000"), shown("cNGN", "29600000000")],
+			["0xpart", "fill", shown("USDT", e18("65"), 18), shown("cNGN", e18("97041"), 18)],
+			["0xlegacy", "fill", shown("USDT", "208895500"), shown("cNGN", "300600624500")],
+		])
 	})
 
 	it("updates rebalancing settings at runtime and persists them", async () => {
@@ -1152,6 +1291,283 @@ describe("UiServer (operator mode)", () => {
 		// traversal is blocked (fetch normalizes ../, so send the raw path over a socket)
 		const traversal = await rawRequest(port, "/../secret.txt")
 		expect(traversal).toContain("403")
+	})
+
+	// A create stores an order each time it runs, and two orders rest on the same
+	// balance. A client that cannot tell whether its request arrived names it with a
+	// `requestId` and sends it again.
+	describe("creating a limit order", () => {
+		let stopLogs: (() => void) | undefined
+
+		afterEach(() => {
+			stopLogs?.()
+			stopLogs = undefined
+			vi.restoreAllMocks()
+		})
+
+		/** What a create is answered with: the stored order and what became of its posting. */
+		const posted = (id: string) => ({ order: { id, status: "open" }, result: { kind: "accepted" } })
+
+		/** A controller that stores a new order each time it is asked. */
+		function numbered() {
+			let made = 0
+			return vi.fn(async (_request: CreateLimitOrderRequest) => posted(`order-${++made}`))
+		}
+
+		async function creating(create: (request: CreateLimitOrderRequest) => Promise<unknown>) {
+			const { base } = await startServer({
+				limitOrders: { create } as unknown as OperatorContext["limitOrders"],
+			})
+			const send = (body: unknown) =>
+				fetch(`${base}/api/limit-orders`, {
+					method: "POST",
+					headers: { "Content-Type": "application/json", ...CSRF },
+					body: JSON.stringify(body),
+				})
+			/** The id of the order a create was answered with. */
+			const orderOf = async (body: unknown) => {
+				const res = await send(body)
+				expect(res.status).toBe(200)
+				return ((await res.json()) as { order: { id: string } }).order.id
+			}
+			return { send, orderOf }
+		}
+
+		/** Resolves once the server has answered `count` creates from what it remembered. */
+		function repeatsAnswered() {
+			let repeats = 0
+			stopLogs = addLogSink({
+				write(line) {
+					if (JSON.parse(line).msg === "Limit order create sent again; answering with the first one's result") {
+						repeats++
+					}
+				},
+			})
+			return (count: number) => vi.waitFor(() => expect(repeats).toBe(count))
+		}
+
+		it("runs every create that carries no requestId", async () => {
+			const create = numbered()
+			const { orderOf } = await creating(create)
+
+			expect(await orderOf(CREATE_REQUEST)).toBe("order-1")
+			expect(await orderOf(CREATE_REQUEST)).toBe("order-2")
+			expect(create).toHaveBeenLastCalledWith(CREATE_REQUEST)
+		})
+
+		it("answers a create sent again with the order the first one stored", async () => {
+			const create = numbered()
+			const { send } = await creating(create)
+
+			const first = await send({ ...CREATE_REQUEST, requestId: "request-0001" })
+			// The same fields written in another order are the same request.
+			const again = await send(
+				Object.fromEntries(Object.entries({ ...CREATE_REQUEST, requestId: "request-0001" }).reverse()),
+			)
+
+			expect([first.status, again.status]).toEqual([200, 200])
+			expect(await again.json()).toEqual(posted("order-1"))
+			expect(await first.json()).toEqual(posted("order-1"))
+			expect(create).toHaveBeenCalledTimes(1)
+			// The id names the request and is no part of the order that is created.
+			expect(create).toHaveBeenCalledWith(CREATE_REQUEST)
+		})
+
+		it("makes a create sent again wait for the first while it is being handled", async () => {
+			let finish: (answer: unknown) => void = () => {}
+			const create = vi.fn(
+				(_request: CreateLimitOrderRequest) =>
+					new Promise<unknown>((resolve) => {
+						finish = resolve
+					}),
+			)
+			const { send } = await creating(create)
+			const repeats = repeatsAnswered()
+
+			const first = send({ ...CREATE_REQUEST, requestId: "request-0002" })
+			await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(1))
+			const second = send({ ...CREATE_REQUEST, requestId: "request-0002" })
+			// The second has arrived, and the first has still not been answered.
+			await repeats(1)
+			expect(create).toHaveBeenCalledTimes(1)
+
+			finish(posted("only"))
+			const answers = await Promise.all([first, second])
+			expect(answers.map((res) => res.status)).toEqual([200, 200])
+			expect(await Promise.all(answers.map((res) => res.json()))).toEqual([posted("only"), posted("only")])
+			expect(create).toHaveBeenCalledTimes(1)
+		})
+
+		it("gives a create that waited the first one's refusal, and runs the next", async () => {
+			let refuse: (reason: unknown) => void = () => {}
+			const create = vi
+				.fn<(request: CreateLimitOrderRequest) => Promise<unknown>>()
+				.mockImplementationOnce(
+					() =>
+						new Promise((_resolve, reject) => {
+							refuse = reject
+						}),
+				)
+				.mockResolvedValueOnce(posted("corrected"))
+			const { send, orderOf } = await creating(create)
+			const repeats = repeatsAnswered()
+
+			const first = send({ ...CREATE_REQUEST, requestId: "request-0003" })
+			await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(1))
+			const second = send({ ...CREATE_REQUEST, requestId: "request-0003" })
+			await repeats(1)
+
+			refuse(new LimitOrderValidationError("amountOut is below the dust floor"))
+			for (const res of await Promise.all([first, second])) {
+				expect(res.status).toBe(400)
+				expect(await res.json()).toEqual({ error: "amountOut is below the dust floor" })
+			}
+			// Nothing was stored, so the id is free for the request once it is put right.
+			expect(await orderOf({ ...CREATE_REQUEST, amountOut: "2000000", requestId: "request-0003" })).toBe(
+				"corrected",
+			)
+			expect(create).toHaveBeenCalledTimes(2)
+		})
+
+		it("refuses a requestId that is not 8 to 64 letters, digits, '_' or '-'", async () => {
+			const create = numbered()
+			const { send, orderOf } = await creating(create)
+
+			const refused = [
+				"",
+				"short-7",
+				"x".repeat(65),
+				"has a space",
+				"slash/123456",
+				"dot.1234567",
+				12345678,
+				null,
+				["request-0001"],
+			]
+			for (const requestId of refused) {
+				const res = await send({ ...CREATE_REQUEST, requestId })
+				expect({ requestId, status: res.status }).toEqual({ requestId, status: 400 })
+				expect(await res.json()).toEqual({
+					error: "requestId must be 8 to 64 characters, each a letter, a digit, '_' or '-'",
+				})
+			}
+			expect(create).not.toHaveBeenCalled()
+
+			// The shortest and the longest that are taken.
+			expect(await orderOf({ ...CREATE_REQUEST, requestId: "aZ09_-aZ" })).toBe("order-1")
+			expect(await orderOf({ ...CREATE_REQUEST, requestId: "x".repeat(64) })).toBe("order-2")
+		})
+
+		it("does not remember a create that stored nothing", async () => {
+			const create = vi
+				.fn<(request: CreateLimitOrderRequest) => Promise<unknown>>()
+				.mockRejectedValueOnce(new LimitOrderValidationError("amountOut is below the dust floor"))
+				.mockRejectedValueOnce(new OrderbookRequestError("offline"))
+				.mockResolvedValueOnce(posted("third"))
+			const { send, orderOf } = await creating(create)
+			const request = { ...CREATE_REQUEST, requestId: "request-0004" }
+
+			expect((await send(request)).status).toBe(400)
+			expect((await send(request)).status).toBe(502)
+			expect(await orderOf(request)).toBe("third")
+			// That one stored its order, so from here on the id is answered from memory.
+			expect(await orderOf(request)).toBe("third")
+			expect(create).toHaveBeenCalledTimes(3)
+		})
+
+		it("stores one order when the first create failed after storing it and is sent again", async () => {
+			// The real service, with a signer that does not answer: the row is written and
+			// then the posting fails, so the caller is told of a failure and the order exists.
+			const { service, store } = limitOrderService(fakeClient([]))
+			const internals = service as unknown as { contractService: { prepareLimitOrderUserOp: () => Promise<never> } }
+			internals.contractService.prepareLimitOrderUserOp = async () => {
+				throw new Error("the signer did not answer")
+			}
+			const { send } = await creating((request) => service.create(request))
+			const request = { ...CREATE_REQUEST, requestId: "request-0005" }
+
+			// Answered with the order that exists and why it is not on the book.
+			const first = await send(request)
+			expect(first.status).toBe(202)
+			const answer = await first.json()
+			const [stored] = await store.list()
+			expect(answer).toEqual({
+				order: JSON.parse(JSON.stringify(stored)),
+				result: { kind: "failed", code: "REQUEST_FAILED", message: "the signer did not answer", retryable: true },
+			})
+
+			// The same answer again, and nothing new stored.
+			const again = await send(request)
+			expect(again.status).toBe(202)
+			expect(await again.json()).toEqual(answer)
+			expect(await store.list()).toHaveLength(1)
+
+			// Without the id there is nothing to tell the two apart, and each is stored.
+			expect((await send(CREATE_REQUEST)).status).toBe(202)
+			expect(await store.list()).toHaveLength(2)
+		})
+
+		it("takes the same requestId with other order fields as another order, and remembers both", async () => {
+			const create = numbered()
+			const { orderOf } = await creating(create)
+			const one = { ...CREATE_REQUEST, requestId: "request-0006" }
+			const other = { ...CREATE_REQUEST, amountOut: "1600000", requestId: "request-0006" }
+
+			expect(await orderOf(one)).toBe("order-1")
+			expect(await orderOf(other)).toBe("order-2")
+			expect(await orderOf(other)).toBe("order-2")
+			// The second did not take the first one's place: each is answered from memory.
+			expect(await orderOf(one)).toBe("order-1")
+			expect(create).toHaveBeenCalledTimes(2)
+		})
+
+		it("forgets a create ten minutes after it was answered", async () => {
+			const create = numbered()
+			const { orderOf } = await creating(create)
+			const request = { ...CREATE_REQUEST, requestId: "request-0007" }
+			const answeredAt = 1_800_000_000_000
+			const now = vi.spyOn(Date, "now").mockReturnValue(answeredAt)
+
+			expect(await orderOf(request)).toBe("order-1")
+			now.mockReturnValue(answeredAt + 10 * 60 * 1000 - 1)
+			expect(await orderOf(request)).toBe("order-1")
+			now.mockReturnValue(answeredAt + 10 * 60 * 1000)
+			expect(await orderOf(request)).toBe("order-2")
+		})
+
+		it("remembers every create still being handled or answered in the last ten minutes, however many follow", async () => {
+			let finish: (answer: unknown) => void = () => {}
+			const others = numbered()
+			const create = vi.fn((request: CreateLimitOrderRequest) =>
+				create.mock.calls.length === 1
+					? new Promise<unknown>((resolve) => {
+							finish = resolve
+						})
+					: others(request),
+			)
+			const { send, orderOf } = await creating(create)
+			const repeats = repeatsAnswered()
+			const named = (n: number) => ({ ...CREATE_REQUEST, requestId: `request-${String(n).padStart(4, "0")}` })
+
+			const slow = send(named(0))
+			await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(1))
+			for (let n = 1; n <= 300; n++) expect(await orderOf(named(n))).toBe(`order-${n}`)
+
+			// The one that is stuck is waited for and not run a second time.
+			const again = send(named(0))
+			await repeats(1)
+			finish(posted("slow"))
+			for (const res of await Promise.all([slow, again])) expect(await res.json()).toEqual(posted("slow"))
+			expect(await orderOf(named(1))).toBe("order-1")
+			expect(await orderOf(named(300))).toBe("order-300")
+			expect(create).toHaveBeenCalledTimes(301)
+
+			// Once they have lapsed the next create clears them out.
+			const now = Date.now()
+			vi.spyOn(Date, "now").mockReturnValue(now + 10 * 60 * 1000)
+			expect(await orderOf(named(301))).toBe("order-301")
+			expect((server as unknown as { creates: Map<string, unknown> }).creates.size).toBe(1)
+		})
 	})
 
 	/** Two chain rows aligned with the operator's running chain ids. */
@@ -1630,7 +2046,7 @@ describe("UiServer (operator mode)", () => {
 			// same way handleLogLevel does and assert the record survives parsing.
 			const processLike = new LoggerContext({ level: "info" })
 			processLike.addSink(logs.sink())
-			processLike.get("ui").warn({ level: "debug" }, "Log level changed from the UI")
+			processLike.audit("ui").warn({ level: "debug" }, "Log level changed from the UI")
 
 			const dto = await (await fetch(`${base}/api/logs?q=Log+level+changed`)).json()
 			expect(dto.records).toHaveLength(1)

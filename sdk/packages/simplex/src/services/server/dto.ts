@@ -211,6 +211,12 @@ export interface OrderHistoryDto {
 		events: ActivityEventDto[]
 		/** Bids submitted for this order's commitment, newest first. */
 		bids: BidDto[]
+		/**
+		 * What this solver's fills of the order moved in all: the escrow released to it and
+		 * what it was charged, which are less than the order's size when it filled part of it.
+		 * Null when it filled none of it, and when a fill kept no amounts of its own.
+		 */
+		filled: { in: LedgerLeg | null; out: LedgerLeg | null } | null
 	}>
 	/** Newest events with no order (rebalances), for the footer of the first page. */
 	other: ActivityEventDto[]
@@ -259,7 +265,12 @@ export interface SendTokenOption {
 
 /** GET /api/wallet/history rows: operator sends, vault sweeps/redeems and order fills. */
 export interface WalletTxDto {
-	/** Source-qualified ("wallet-3", "fill-17") — the two backing tables have overlapping ids. */
+	/**
+	 * Source-qualified ("wallet-3", "fill-17") — the two backing tables have overlapping ids.
+	 * A fill with more than one entry (it moved several legs of its order, or settled against
+	 * several limit orders) has a row for each, the later ones suffixed with their position
+	 * ("fill-17-1").
+	 */
 	id: string
 	ts: number
 	kind: "send" | "sweep" | "redeem" | "fill"
@@ -268,12 +279,17 @@ export interface WalletTxDto {
 	amount: string | null
 	to: string | null
 	txHash: string
+	/** A fill's order, by its commitment. Null for the wallet's own sends, sweeps and redeems. */
+	orderId: string | null
 	sponsored: boolean | null
 	/** Curated vault name when `to` is a known vault (sweep/redeem), else null. */
 	label: string | null
-	/** What came into the wallet (fill: the order's input; sweep: vault shares; redeem: the underlying). */
+	/**
+	 * What came into the wallet (fill: the escrow that fill released; sweep: vault shares; redeem:
+	 * the underlying). A fill's two legs are what that fill moved, not the size of its order.
+	 */
 	in: LedgerLeg | null
-	/** What left the wallet (fill: the order's output; sweep: the underlying; redeem: shares; send: the token). */
+	/** What left the wallet (fill: what the gateway charged for that fill; sweep: the underlying; redeem: shares; send: the token). */
 	out: LedgerLeg | null
 }
 
@@ -295,7 +311,6 @@ export interface ConfigDto {
 	toml: string
 	logLevel: string
 	vaultConfigured: boolean
-	allowlistUsers: string[]
 	vaults: VaultToml[]
 	sendTokens: Record<string, SendTokenOption[]>
 	/**
@@ -306,6 +321,12 @@ export interface ConfigDto {
 	knownVaults: Record<string, KnownVault[]>
 	/** Remote-access summary for the Operations list; absent when the filler has no tunnel. */
 	tunnel?: { enabled: boolean; devices: number }
+	/**
+	 * The order allowlist the filler is holding orders to, for the Operations list to
+	 * show and clear. Absent when none is in force, which is every order being accepted.
+	 * `users` apply on every chain; `bySource` adds users per source chain (state machine id).
+	 */
+	allowlist?: { users: string[]; bySource: Record<string, string[]> }
 }
 
 /** Where the remote-access tunnel is in its lifecycle. */
@@ -319,11 +340,18 @@ export interface TunnelDeviceDto {
 	addedAt: number
 	/** Whether a session that logged in with this key is open right now. */
 	connected: boolean
+	/** False for a kind of key no device may log in with any more, such as RSA. Such a device can only be revoked. */
+	canConnect: boolean
 }
 
 /** GET /api/tunnel */
 export interface TunnelStatusDto {
 	enabled: boolean
+	/**
+	 * True under the desktop app, where remote access is on unless the config
+	 * turns it off.
+	 */
+	enabledByDefault?: boolean
 	state: TunnelState
 	/** `host:port` of the relay in use. */
 	relay: string
@@ -346,6 +374,17 @@ export interface TunnelStatusDto {
 	 * it stays one shape whether it comes from here or from pairing.
 	 */
 	connection: TunnelConnectionDto
+	/**
+	 * The pairing code waiting to be scanned, when there is one: when it lapses,
+	 * never the code. It goes when the code is used, cancelled, replaced or
+	 * expired, or when the tunnel drops.
+	 */
+	pairing?: { expiresAt: number }
+	/**
+	 * Why the last device to present the pairing code could not be paired, when its
+	 * key could not be saved. The code still stands. Gone with the next code or device.
+	 */
+	pairingError?: string
 	/** True when this status was read through the tunnel, where remote access cannot be changed. */
 	readOnly?: boolean
 }
@@ -362,15 +401,26 @@ export interface TunnelConnectionDto {
 	localForward: string
 }
 
-/**
- * POST /api/tunnel/devices. When the request carried the phone's own public
- * key there is no private key here; when simplex generated the pair, the
- * private key is returned once and never stored.
- */
+/** POST /api/tunnel/devices: the device whose public key was just paired. */
 export interface TunnelNewDeviceDto {
 	device: TunnelDeviceDto
-	/** OpenSSH-format private key for the phone; absent for a pasted public key. */
-	privateKey?: string
 	publicKey: string
 	connection: TunnelConnectionDto
+}
+
+/**
+ * POST /api/tunnel/pairing. A code for a device that pairs by scanning: the
+ * device makes its own key and pairs it by logging in with the code, so no
+ * key is typed or shown anywhere.
+ */
+export interface TunnelPairingCodeDto {
+	/** Unix milliseconds after which the code pairs nothing. Also what `DELETE` names the code by. */
+	expiresAt: number
+	/** How long the code had left when it was issued, for a countdown on a clock that is not the solver's. */
+	expiresInMs: number
+	/**
+	 * The text to show as a QR code: where the solver is reached, its host key
+	 * fingerprint, and a token that pairs one key, once. Returned here only.
+	 */
+	code: string
 }

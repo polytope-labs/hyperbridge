@@ -40,7 +40,7 @@ curl -s $SIMPLEX/api/setup/orderbook
 
 ## Validation probes
 
-These four routes check a value against the network before it goes into the config. They also stay open once the filler runs, because the dashboard's chain editor uses them. They only take `POST`.
+These three routes check a value against the network before it goes into the config. They also stay open once the filler runs, where the dashboard's chain editor uses `validate-rpc`. They only take `POST`.
 
 A probe that runs but finds a problem still answers `200`. The problem is in the body, as `ok: false` or `valid: false` with an `error`.
 
@@ -68,7 +68,7 @@ Send `urls`, or a single `url`. `expectedChainId` is optional. The URLs must be 
 
 ### POST /api/setup/validate-alchemy-key
 
-Checks an Alchemy API key, and derives an RPC URL for each mainnet chain Alchemy serves. The setup wizard and the dashboard no longer call this route.
+Checks an Alchemy API key, and derives an RPC URL for each mainnet chain Alchemy serves. The setup wizard and the dashboard do not call this route.
 
 ```bash lineNumbers
 curl -s -X POST $SIMPLEX/api/setup/validate-alchemy-key \
@@ -100,6 +100,8 @@ curl -s -X POST $SIMPLEX/api/setup/validate-token \
 ```
 
 Once the filler runs, you can send `chain`, a state machine ID such as `"EVM-8453"`, instead of `rpcUrl`. The chain's configured RPC is used.
+
+A read that fails answers `400`.
 
 ## POST /api/setup/derive-evm-address
 

@@ -17,6 +17,7 @@ import {
 	sqliteUtcToMs,
 } from "../lib/format"
 import type { ActivityEventDto, BidDto, BidStatsDto, OrderHistoryDto, OrderLeg, OrderSummary } from "../types"
+import { filledLeg } from "./ordersModel"
 
 /** Where an order's full record lives; the same page the HyperFX app links to. */
 const HYPERFX_ORDER_URL = `${externalLinks.hyperfxApp}/history/details/?id=`
@@ -35,7 +36,7 @@ type Status = { label: string; tone: "" | "ok" | "warn" | "err"; detail?: string
  */
 function statusOf(events: ActivityEventDto[], bids: BidDto[]): Status {
 	const find = (type: ActivityEventDto["type"]) => events.find((event) => event.type === type)
-	// The amount columns already say what was filled; no volume or profit line here.
+	// The amount columns say what the solver's fills moved; no volume or profit line here.
 	if (find("filled")) return { label: "Filled", tone: "ok" }
 	const lost = find("lost")
 	// Losing an auction is a market outcome, not a fault: neutral badge, the winner as data.
@@ -246,10 +247,18 @@ function OrderHistoryRow(props: { row: OrderRow; chainLabels?: Record<string, st
 				</span>
 			</td>
 			<td data-label="Amount in" data-field="amount-in">
-				<LegCell leg={summary?.inputs[0]} chain={summary?.source} chainLabels={chainLabels} />
+				<LegCell
+					leg={filledLeg(summary?.inputs[0], row.filled?.in)}
+					chain={summary?.source}
+					chainLabels={chainLabels}
+				/>
 			</td>
 			<td data-label="Amount out" data-field="amount-out">
-				<LegCell leg={summary?.outputs[0]} chain={summary?.destination} chainLabels={chainLabels} />
+				<LegCell
+					leg={filledLeg(summary?.outputs[0], row.filled?.out)}
+					chain={summary?.destination}
+					chainLabels={chainLabels}
+				/>
 			</td>
 			<td data-label="Bids" data-field="bids">
 				<BidLinks bid={bid} explorer={explorer} />

@@ -13,3 +13,6 @@ in its Connection constructor. We read `_sock`, with a guard: the first time the
 every armed deadline is disarmed and an error is logged. Failing to reap connections is a leak;
 reaping the wrong stream would cut a live operator session. Two tests drive the paths that
 depend on the correlation, so an ssh2 upgrade that renames the field fails loudly.
+
+The stream `inject()` hands to ssh2, and so `_sock`, is the `TunnelStream` wrapped around the relay's
+channel. The deadline is 30s, or 10s for a source over its failed-login limit.

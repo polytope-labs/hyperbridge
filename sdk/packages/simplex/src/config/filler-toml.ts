@@ -166,8 +166,9 @@ export interface FillerTomlConfig {
 		minPartialFillUsd?: number
 		/**
 		 * Remote access: an outbound SSH tunnel to a rendezvous relay so a phone's
-		 * SSH client can reach the local web UI. Off unless `enabled = true`; the
-		 * relay defaults to the hosted one. Devices are paired from the UI.
+		 * SSH client can reach the local web UI. Under the CLI it is off unless
+		 * `enabled = true`; under the desktop app it is on unless `enabled = false`.
+		 * The relay defaults to the hosted one. Devices are paired from the UI.
 		 */
 		tunnel?: TunnelConfig
 	}
@@ -421,6 +422,24 @@ export function validateConfig(config: FillerTomlConfig, cliWatchOnly = false): 
 		if (!Number.isFinite(minPartialFill) || minPartialFill < 0) {
 			throw new Error(`simplex.minPartialFillUsd must be a number >= 0 (USD); got ${minPartialFill}`)
 		}
+	}
+
+	// `tunnel = false` under [simplex] is a value where the [simplex.tunnel] table
+	// belongs. It would be read as a table with nothing set in it, which leaves
+	// remote access to its default without a word: on under the desktop app, and
+	// off under the CLI for `tunnel = true`.
+	const tunnel: unknown = config.simplex.tunnel
+	if (tunnel !== undefined && (typeof tunnel !== "object" || tunnel === null || Array.isArray(tunnel))) {
+		throw new Error(
+			`simplex.tunnel must be a table, written as [simplex.tunnel] with enabled = true or false under it; got ${Array.isArray(tunnel) ? "an array" : describeValue(tunnel)}`,
+		)
+	}
+
+	// Remote access is on only for a real `true`, so a quoted "true" would
+	// otherwise leave it off without a word.
+	const tunnelEnabled: unknown = config.simplex.tunnel?.enabled
+	if (tunnelEnabled !== undefined && typeof tunnelEnabled !== "boolean") {
+		throw new Error(`simplex.tunnel.enabled must be true or false; got ${describeValue(tunnelEnabled)}`)
 	}
 
 	// Validate allowlist addresses (when present)

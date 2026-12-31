@@ -611,7 +611,14 @@ describe.each(backends)("%s fill history", (_name, open) => {
 		const { store, close } = open()
 		await store.create(ORDER)
 		await store.create({ ...ORDER, id: "order-2", side: "ASK", price: "1510000000000000000000" })
-		await store.recordFill({ limitOrderId: ORDER.id, commitment: "0xaa", amount: "1500", amountIn: "1" })
+		await store.recordFill({
+			limitOrderId: ORDER.id,
+			commitment: "0xaa",
+			amount: "1500",
+			amountIn: "1",
+			transactionHash: "0xtx",
+			logIndex: 3,
+		})
 		await store.recordFill({ limitOrderId: "order-2", commitment: "0xbb", amount: "2" })
 		// A fill whose order is not on record could not be priced, and is left out.
 		await store.recordFill({ limitOrderId: "someone-else", commitment: "0xcc", amount: "7" })
@@ -627,6 +634,10 @@ describe.each(backends)("%s fill history", (_name, open) => {
 				price: ORDER.price,
 				amount: "1500",
 				amountIn: "1",
+				// The swap it settled and where its log is, which tie it to its `filled` event.
+				commitment: "0xaa",
+				transactionHash: "0xtx",
+				logIndex: 3,
 			},
 			{
 				limitOrderId: "order-2",
@@ -637,6 +648,9 @@ describe.each(backends)("%s fill history", (_name, open) => {
 				price: "1510000000000000000000",
 				amount: "2",
 				amountIn: null,
+				commitment: "0xbb",
+				transactionHash: null,
+				logIndex: null,
 			},
 		])
 		expect(history.every((fill) => typeof fill.filledAt === "string" && fill.id > 0)).toBe(true)

@@ -72,6 +72,36 @@ export function isTunnelled(socket: unknown): boolean {
 	return provenanceOf(socket) === "tunnel"
 }
 
+/** The paired device a tunnelled channel belongs to: its key's fingerprint and the name it is listed under. */
+export interface TunnelDevice {
+	fingerprint: string
+	label: string
+}
+
+/** Symbol key carrying a tunnelled channel's {@link TunnelDevice}. Set only by the tunnel, like {@link PROVENANCE}. */
+export const TUNNEL_DEVICE = Symbol.for("simplex.connection.device")
+
+/**
+ * Records which paired device a tunnelled channel belongs to, so a change made
+ * through it can be logged against that device. The first stamp wins.
+ */
+export function markDevice(socket: object, device: TunnelDevice): void {
+	if (deviceOf(socket) !== undefined) return
+	Object.defineProperty(socket, TUNNEL_DEVICE, {
+		value: { fingerprint: device.fingerprint, label: device.label },
+		configurable: true,
+	})
+}
+
+/** The paired device this request came from, or undefined for a request that did not come through the tunnel. */
+export function deviceOf(socket: unknown): TunnelDevice | undefined {
+	const device = (socket as Record<symbol, unknown> | null | undefined)?.[TUNNEL_DEVICE] as
+		| Partial<TunnelDevice>
+		| undefined
+	if (typeof device?.fingerprint !== "string" || typeof device.label !== "string") return undefined
+	return { fingerprint: device.fingerprint, label: device.label }
+}
+
 export function isLoopbackHost(host: string): boolean {
 	const normalized = host.toLowerCase()
 	if (normalized === "localhost") return true

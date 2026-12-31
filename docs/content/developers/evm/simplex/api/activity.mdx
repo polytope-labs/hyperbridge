@@ -45,7 +45,7 @@ Every route on this page returns activity events. Each event is one step in an o
 | `skipped` | It decided not to fill the order. `reason` says why. |
 | `bid` | Hyperbridge accepted its bid. `txHash` is the bid's extrinsic. |
 | `executed` | A bid attempt that Hyperbridge did not accept. `reason` holds the error. |
-| `filled` | This solver filled the order. `txHash` is the fill transaction. |
+| `filled` | This solver filled the order, or part of it. `txHash` is the fill transaction. |
 | `lost` | Another solver filled the order. `reason` holds that solver's address. |
 | `rebalance` | A rebalancing transfer. It belongs to no order. |
 
@@ -60,6 +60,7 @@ The other fields:
 | `strategy`, `success` | Set on `bid` and `executed` events. |
 | `volumeUsd`, `profitUsd` | The fill's USD volume and profit, when known. Usually `null`. |
 | `order` | The order as the solver saw it when it was placed, repeated on every event so each one stands alone. |
+| `fill` | On a `filled` event: what the fill's log reports, leg by leg in the order's leg order. `inputs` is the escrow released and `outputs` is what the order was credited with, each a `token` address and a raw `amount`. The solver is charged at its own bid, which can be more than the credit, so read what a fill cost from `filled` in the order history or from the wallet history. `null` on other events. |
 
 In `order`, `source` and `destination` are state machine IDs, and `deadline` is a block number. `referrer` is the address from the order's graffiti tag, or `null` when the order was not attributed. Each leg's `amount` is in the token's raw on-chain units. Its `symbol` and `decimals` are `null` when the solver could not read them, and the zero address stands for the chain's native token.
 
@@ -83,7 +84,15 @@ curl -s "$SIMPLEX/api/activity/history?page=1&pageSize=20"
   "total": 214,
   "network": "mainnet",
   "orders": [
-    { "orderId": "0x9c…", "events": [ "…" ], "bids": [ "…" ] }
+    {
+      "orderId": "0x9c…",
+      "events": [ "…" ],
+      "bids": [ "…" ],
+      "filled": {
+        "in":  { "symbol": "USDT", "amount": "65568567000000000000", "decimals": 18, "icon": "USDT", "vault": false },
+        "out": { "symbol": "cNGN", "amount": "97041480000000000000000", "decimals": 18, "icon": "cNGN", "vault": false }
+      }
+    }
   ],
   "other": [ "…" ]
 }
@@ -94,6 +103,7 @@ curl -s "$SIMPLEX/api/activity/history?page=1&pageSize=20"
 | `total` | How many orders the solver has recorded. |
 | `network` | `mainnet` or `testnet`, from the chains the filler runs on. |
 | `orders` | Each order's `events`, newest first, and the `bids` this solver placed on it, newest first, in the [bid shape](#the-bid-object). |
+| `orders[].filled` | What this solver's fills of the order moved in all: `in` is the escrow released to it, and `out` is what it was charged. Both are less than the order's size when the solver filled only part of the order. The two legs have the shape of the [wallet history's](/developers/evm/simplex/api/wallet#get-apiwallethistory) `in` and `out`. `null` when the solver filled none of the order. |
 | `other` | Recent events that belong to no order, such as rebalances. They come from the newest 100 events, whatever the page. |
 
 ## GET /api/activity/orders

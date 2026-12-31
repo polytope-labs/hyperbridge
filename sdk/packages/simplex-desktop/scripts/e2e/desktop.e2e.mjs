@@ -262,7 +262,12 @@ async function assertSecretsExistOnlyInConfig(userDataDir, configPath, secrets) 
 	}
 }
 
-function operatorFixture(socketPath, options = {}) {
+/**
+ * A stand-in solver for the profile in `userDataDir`. It listens on that profile's socket and
+ * keeps its socket key in the directory, so the shell attaches to it as it does to a real solver.
+ */
+function operatorFixture(userDataDir, options = {}) {
+	const socketPath = socketPathFor(userDataDir)
 	const data = new MemoryDataStore()
 	const activity = new ActivityRecorder(data.activity)
 	const originalOrderHistory = activity.orderHistory.bind(activity)
@@ -335,6 +340,7 @@ function operatorFixture(socketPath, options = {}) {
 	server = new UiServer({
 		mode: "operator",
 		configEncrypted: true,
+		dataDir: userDataDir,
 		uiDistDir: options.uiDistDir === null ? undefined : (options.uiDistDir ?? join(simplexRoot, "dist/ui")),
 		operator,
 	})
@@ -1024,7 +1030,7 @@ test("Stop solver and quit closes Electron after shutdown is accepted", async (t
 	const stopBarrier = new Promise((resolveDrain) => {
 		releaseDrain = resolveDrain
 	})
-	const fixture = operatorFixture(socketPath, { stopBarrier })
+	const fixture = operatorFixture(userDataDir, { stopBarrier })
 	t.after(async () => {
 		releaseDrain?.()
 		try {
@@ -1123,7 +1129,7 @@ test("graceful stop keeps the socket lock and disables restart until draining fi
 	const stopBarrier = new Promise((resolveDrain) => {
 		releaseDrain = resolveDrain
 	})
-	const fixture = operatorFixture(socketPath, { stopBarrier })
+	const fixture = operatorFixture(userDataDir, { stopBarrier })
 	t.after(async () => {
 		releaseDrain?.()
 		try {
@@ -1170,7 +1176,7 @@ test("the native shell reports a crashed solver, prevents sleep while active, an
 	const userDataDir = await temporaryUserData("supervision")
 	const socketPath = socketPathFor(userDataDir)
 	let electronApp
-	const fixture = operatorFixture(socketPath)
+	const fixture = operatorFixture(userDataDir)
 	t.after(async () => {
 		try {
 			await fixture.stop()
@@ -1236,9 +1242,8 @@ test("the native shell reports a crashed solver, prevents sleep while active, an
 
 test("a solver version mismatch blocks the dashboard and offers a bundled restart", async (t) => {
 	const userDataDir = await temporaryUserData("version-skew")
-	const socketPath = socketPathFor(userDataDir)
 	let electronApp
-	const fixture = operatorFixture(socketPath, { version: "0.0.1" })
+	const fixture = operatorFixture(userDataDir, { version: "0.0.1" })
 	t.after(async () => {
 		fixture.stop()
 		await cleanupDesktop(electronApp, userDataDir)
@@ -1261,9 +1266,8 @@ test("a solver version mismatch blocks the dashboard and offers a bundled restar
 
 test("the desktop uses its bundled UI when an attached same-version solver has no UI build", async (t) => {
 	const userDataDir = await temporaryUserData("stale-solver-ui")
-	const socketPath = socketPathFor(userDataDir)
 	let electronApp
-	const fixture = operatorFixture(socketPath, { uiDistDir: null })
+	const fixture = operatorFixture(userDataDir, { uiDistDir: null })
 	t.after(async () => {
 		fixture.stop()
 		await cleanupDesktop(electronApp, userDataDir)
@@ -1278,9 +1282,8 @@ test("the desktop uses its bundled UI when an attached same-version solver has n
 
 test("the custom protocol reconnects Orders SSE and releases streams across 20 reloads", async (t) => {
 	const userDataDir = await temporaryUserData("sse")
-	const socketPath = socketPathFor(userDataDir)
 	let electronApp
-	let fixture = operatorFixture(socketPath)
+	let fixture = operatorFixture(userDataDir)
 	t.after(async () => {
 		fixture.stop()
 		await cleanupDesktop(electronApp, userDataDir)
@@ -1297,7 +1300,7 @@ test("the custom protocol reconnects Orders SSE and releases streams across 20 r
 	fixture.stop()
 	await page.getByText("reconnecting…", { exact: true }).waitFor({ timeout: 30_000 })
 
-	fixture = operatorFixture(socketPath)
+	fixture = operatorFixture(userDataDir)
 	await fixture.start()
 	await page.getByText("live", { exact: true }).waitFor({ timeout: 30_000 })
 	await waitFor(() => fixture.historyReads() > 0, "history reload after EventSource reconnect")
@@ -1314,7 +1317,7 @@ test("the renderer enforces CSP and opens only approved links outside Electron",
 	const userDataDir = await temporaryUserData("security")
 	const socketPath = socketPathFor(userDataDir)
 	let electronApp
-	const fixture = operatorFixture(socketPath)
+	const fixture = operatorFixture(userDataDir)
 	t.after(async () => {
 		fixture.stop()
 		await cleanupDesktop(electronApp, userDataDir)

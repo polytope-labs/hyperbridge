@@ -657,8 +657,13 @@
 		grid-template-columns: minmax(0, 1fr);
 	}
 
-	.tunnel-secret {
+	.tunnel-pair {
 		flex-direction: column;
+		align-items: flex-start;
+	}
+
+	.tunnel-steps > li {
+		padding-left: 2.25rem;
 	}
 
 	.tunnel-actions {

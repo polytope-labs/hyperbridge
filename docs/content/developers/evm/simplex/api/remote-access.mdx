@@ -1,13 +1,13 @@
 ---
 title: Remote access
-description: Read the remote access tunnel's state, turn it on or off, and pair and revoke devices over the solver's HTTP API.
+description: Read the remote access tunnel's state, turn it on or off, pair devices by key or by a scanned code, and revoke them over the solver's HTTP API.
 ---
 
 # Remote access
 
 These routes manage the remote access tunnel, which lets a paired device reach the dashboard without opening a port. They back the **Remote access** panel on the dashboard's Operations page. [Through the remote access tunnel](/developers/evm/simplex/dashboard#through-the-remote-access-tunnel) explains how the tunnel works.
 
-Every route answers `404` when the filler has no remote access, which is the case for a filler embedded as a library.
+Every route answers `404` when the solver runs without remote access, which it does when it could not read or create the tunnel's keys at startup.
 
 <Callout type="info">
     A device connected through the tunnel can read these routes but not change them. Pairing, revoking
@@ -33,7 +33,7 @@ curl -s $SIMPLEX/api/tunnel
   "connectedAt": 1790243521334,
   "hostFingerprint": "SHA256:…",
   "operatorFingerprint": "SHA256:…",
-  "devices": [ { "fingerprint": "SHA256:…", "label": "iPhone", "addedAt": 1790200000000, "connected": true } ],
+  "devices": [ { "fingerprint": "SHA256:…", "label": "iPhone", "addedAt": 1790200000000, "connected": true, "canConnect": true } ],
   "activeConnections": 1,
   "connection": {
     "host": "simplex.tunnel.polytope.technology",
@@ -49,16 +49,20 @@ curl -s $SIMPLEX/api/tunnel
 | Field | Description |
 |---|---|
 | `enabled` | Whether the tunnel is turned on. |
+| `enabledByDefault` | `true` under the desktop app, where the tunnel is on unless the config sets `enabled = false`. Absent otherwise. |
 | `state` | `disabled`, `connecting`, `connected`, `reconnecting`, `disconnected` or `error`. |
-| `relay` | The relay in use, as `host:port`. |
+| `relay` | The relay in use, as `host` or `host:port`. |
 | `relayFingerprint` | The relay's host key, pinned once it is known. |
 | `port` | The public port the relay leased to this solver. Absent until it has one. |
-| `connectedAt`, `lastError` | When the tunnel last connected, and the last error, when there is one. |
+| `connectedAt` | When the tunnel connected. Absent while it is not connected. |
+| `lastError` | The last error, cleared when the tunnel connects. `The relay closed the connection` means the relay ended the session. |
 | `hostFingerprint` | The host key of the SSH server inside Simplex. Devices check it when they connect. |
 | `operatorFingerprint` | The key this solver identifies itself to the relay with. |
-| `devices` | Each paired device's key fingerprint, label, when it was paired, and whether it is `connected` right now. `addedAt` is `0` for a key added to `authorized_keys` by hand. |
+| `devices` | Each paired device's key fingerprint, label, when it was paired, and whether it is `connected` right now. `canConnect` is `false` for a key of a kind no longer accepted, such as RSA: that device can only be revoked. `addedAt` is `0` for a key added to `authorized_keys` by hand. |
 | `activeConnections` | How many connections to the SSH server inside Simplex are open right now, including one that has not logged in yet. |
-| `connection` | What to enter in the device's SSH app: host, port, username, the host key to expect, and the local port forward. |
+| `connection` | What to enter in an SSH client: host, port, username, the host key to expect, and the local port forward. |
+| `pairing` | The `expiresAt` of the [pairing code](#post-apitunnelpairing) that is waiting to be scanned. Absent when there is none. The code itself is never returned here. |
+| `pairingError` | Why the last device to present the pairing code was not paired, when its key could not be saved. The code still works. Absent otherwise. |
 | `readOnly` | `true` when this request came through the tunnel, where these settings cannot be changed. |
 
 ## PUT /api/tunnel
@@ -80,7 +84,7 @@ Changing the relay drops the `relayHostKey` pinned for the old one. The response
 
 ## POST /api/tunnel/devices
 
-Pairs a device. Send the public key from the device's SSH app, and the private key never leaves the device:
+Pairs a device that uses a separate SSH client. Send the public key the client made, and the private key never leaves the device:
 
 ```bash lineNumbers
 curl -s -X POST $SIMPLEX/api/tunnel/devices \
@@ -90,19 +94,68 @@ curl -s -X POST $SIMPLEX/api/tunnel/devices \
 
 ```json lineNumbers
 {
-  "device": { "fingerprint": "SHA256:…", "label": "iPhone", "addedAt": 1790243521334, "connected": false },
+  "device": { "fingerprint": "SHA256:…", "label": "iPhone", "addedAt": 1790243521334, "connected": false, "canConnect": true },
   "publicKey": "ssh-ed25519 AAAAC3Nz…",
   "connection": { "host": "…", "port": 41022, "username": "simplex", "hostFingerprint": "SHA256:…", "localForward": "…" }
 }
 ```
 
-It answers `201`. Leave out `publicKey` and Simplex generates the key pair. The response then includes `privateKey`, in OpenSSH format, and this is the only time it is shown. Simplex does not keep it.
+It answers `201`. `label` and `publicKey` are both required, and `label` is at most 64 characters. Simplex does not generate a device's key pair, so a request without `publicKey` answers `400`, as does a key that is already paired.
 
-`label` is required, and at most 64 characters. A key that is already paired answers `400`.
+A key that cannot be a device key answers `400` too, and the message gives the rule:
+
+```text
+That is an RSA key. A device key must be ssh-ed25519, ecdsa-sha2-nistp256, ecdsa-sha2-nistp384 or ecdsa-sha2-nistp521
+```
+
+The same rule holds when a device logs in, and a key that fails it is refused like an unknown key. A device that was paired with an RSA key stays in the list, so it can be revoked, and cannot log in.
+
+## POST /api/tunnel/pairing
+
+Issues a pairing code, for an app that carries its own SSH client and pairs by scanning. The app pairs the key it made itself, so no key is typed or copied and the private key never leaves the device.
+
+```bash lineNumbers
+curl -s -X POST $SIMPLEX/api/tunnel/pairing -H 'X-Simplex-UI: 1'
+```
+
+```json lineNumbers
+{
+  "expiresAt": 1790243821334,
+  "expiresInMs": 300000,
+  "code": "{\"simplexPairing\":1,\"host\":\"simplex.tunnel.polytope.technology\",\"port\":41022,\"hostFingerprint\":\"SHA256:…\",\"apiHost\":\"127.0.0.1\",\"apiPort\":8686,\"token\":\"…\"}"
+}
+```
+
+It answers `201`. `code` is the text to show as a QR code, and this is the only time it is returned. `expiresInMs` is how long the code has left as it is issued, for a countdown that does not depend on your clock matching the solver's. `code` is a JSON object:
+
+| Field | Description |
+|---|---|
+| `simplexPairing` | The format version, `1`. |
+| `host`, `port` | Where the device connects: the relay and the port it leased to this solver. |
+| `hostFingerprint` | The host key of the SSH server inside Simplex. The device checks it before it sends anything. |
+| `apiHost`, `apiPort` | Where the device forwards its requests once it is connected. |
+| `token` | What the device proves it holds. |
+
+A code works once, for five minutes. There is one at a time: asking for another replaces it. It is withdrawn when the tunnel disconnects, and when a key that is already paired presents it. The dashboard also withdraws the code it shows when you leave the tab or the panel, or hide or close the page.
+
+To use it, the device connects to `host:port`, checks the host key, and logs in by public key with the username `pair:<token>:<name>`. `<name>` is what the device calls itself, percent-encoded, and it is the label the device is listed under. Simplex keeps at most 64 characters of it, and a device that sends `pair:<token>` alone is listed as `unnamed device`. A name that a paired device already has, or one that reads the same, gets the next free number, so a second `Work phone` is listed as `Work phone 2`. Simplex pairs the key as soon as the login's signature checks out, and the same session carries on as a paired device. A code that is wrong, used or expired is refused like any unknown key.
+
+The request has no body. The route answers `409` while the tunnel is not connected, since there is no port for a device to reach yet.
+
+## DELETE /api/tunnel/pairing
+
+Withdraws a pairing code. `expiresAt` is required and names the code, with the value `POST` returned for it.
+
+```bash lineNumbers
+curl -s -X DELETE "$SIMPLEX/api/tunnel/pairing?expiresAt=1790243821334" -H 'X-Simplex-UI: 1'
+# → { "cancelled": true }
+```
+
+`cancelled` is `false` when that code is no longer the one waiting. A newer code, such as one another dashboard is showing, stays valid. A request without a valid `expiresAt` answers `400`.
 
 ## POST /api/tunnel/devices/revoke
 
-Revokes a device by its key fingerprint. The device cannot log in again, and any session it has open is closed.
+Revokes a device by its key fingerprint. Its open sessions end at once, and it cannot log in again.
 
 ```bash lineNumbers
 curl -s -X POST $SIMPLEX/api/tunnel/devices/revoke \
@@ -112,3 +165,28 @@ curl -s -X POST $SIMPLEX/api/tunnel/devices/revoke \
 ```
 
 A fingerprint that matches no device answers `404`.
+
+## Device connections
+
+While no device is paired and no pairing code is out, the SSH server inside Simplex drops every connection unread. The exception is the ten minutes after a device is revoked, when it still answers, so that the revoked device's next login is refused.
+
+Otherwise it holds connections to these limits:
+
+| Limit | Value |
+|---|---|
+| Time to log in | 30 seconds, and three attempts. The SSH identification line has to arrive in the first 5 seconds. |
+| Open connections | 24 in all, and 3 from one source, counting devices that are logged in. One more closes a connection that has not logged in. |
+| New connections | 120 at once and then 10 a second in all, and 60 at once and then 1 a second from one source. More are dropped unread. |
+| 10 failed logins from one source in 10 minutes | Each new connection from that source gets one attempt and 10 seconds. A login that succeeds clears the count. |
+
+A source is an IPv4 address, or the first 64 bits of an IPv6 address. The last 32 sources a device logged in from are remembered for 24 hours, in memory. The limit on new connections from all sources together does not apply to them, and none of their connections is closed to make room for a source that is not remembered. So strangers elsewhere cannot make Simplex turn away a device that comes back from one of them.
+
+The relay limits open connections too, and its limits come first: 32 on a solver's port and 4 from one source by default, logged in or not. It refuses a connection past either one itself, and Simplex never sees it. Simplex's limits are lower so that they are the ones reached: while strangers hold connections open, Simplex closes some of them and the relay still has a place for your device. Strangers who reconnect from many addresses as fast as they are closed can still take that place at times, and a login may then need more than one try. Only the relay can limit that.
+
+Simplex never closes a device's session to make room. Four sessions from one source take every place the relay gives that source, so a fifth is refused until one of them ends.
+
+If you run your own relay, keep its `--max-connections-per-port` above 24 and its `--max-connections-per-source` above 3. At or below those, strangers can fill the relay before Simplex closes anything.
+
+The address is the one the relay reports. If you run your own relay behind a proxy, set it up to read the PROXY header. Otherwise every device counts as one source.
+
+Every change a paired device asks for, on any route of the API, is written to the log at `info` as `Change requested from a paired device`, with the `device` (its `fingerprint` and `label`), the `method`, the `path` and the `status` of the answer. Refused requests are logged too.

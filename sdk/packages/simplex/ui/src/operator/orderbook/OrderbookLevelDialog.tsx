@@ -98,6 +98,15 @@ export function OrderbookLevelDialog(props: {
 	const sizeUnit = isBid ? quote : base
 	const route = sourceChain ? `from ${chainLabel(sourceChain)}` : "from any chain"
 	const now = Date.now()
+	// A row can stand for the same price on several fill chains.
+	const fillChains = [...new Set(level.levels.map((part) => part.fillChain))].map(chainLabel).join(" or ")
+	// One solver can be at several of a row's levels, so they are counted from the orders.
+	const solvers =
+		level.levels.length === 1
+			? level.solverCount
+			: state.orders
+				? new Set(state.orders.map((order) => order.solver.toLowerCase())).size
+				: "—"
 
 	return (
 		<ResponsiveDialog open onOpenChange={(open) => (open ? undefined : onClose())}>
@@ -109,7 +118,7 @@ export function OrderbookLevelDialog(props: {
 							{formatPrice(level.price, decimals)} <span>{quote}</span>
 						</ResponsiveDialogTitle>
 						<ResponsiveDialogDescription>
-							Fills on {chainLabel(level.fillChain)}, swaps {route}
+							Fills on {fillChains}, swaps {route}
 						</ResponsiveDialogDescription>
 					</div>
 					<ResponsiveDialogClose>
@@ -132,7 +141,7 @@ export function OrderbookLevelDialog(props: {
 					</div>
 					<div>
 						<dt>Solvers</dt>
-						<dd>{level.solverCount}</dd>
+						<dd>{solvers}</dd>
 					</div>
 				</dl>
 

@@ -29,6 +29,9 @@ function buy(base: number, rate: number, filledAt: string, overrides: Overrides 
 		amount: scaled(base * rate),
 		amountIn: scaled(base),
 		filledAt,
+		commitment: "0xswap",
+		transactionHash: null,
+		logIndex: null,
 		...overrides,
 	}
 }
@@ -46,6 +49,9 @@ function sell(base: number, rate: number, filledAt: string, overrides: Overrides
 		amount: scaled(base),
 		amountIn: scaled(base * rate),
 		filledAt,
+		commitment: "0xswap",
+		transactionHash: null,
+		logIndex: null,
 		...overrides,
 	}
 }

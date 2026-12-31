@@ -61,6 +61,10 @@ const HELD_BY_REPOST = ["resizing"] as const
  * takes: a create between the insert and the post, a resize, and a renewal
  * between the cancel and the post. All three write `updatedAt` as they start, so
  * one rule covers them.
+ *
+ * It is the only evidence there is of a posting a process made and then died on.
+ * One this process still has under way is known for certain, and is left alone
+ * however long it takes.
  */
 const POST_GRACE_MS = 2 * 60 * 1000
 
@@ -101,6 +105,22 @@ const AUTHORIZE_HEARTBEAT_SIGNER_TYPES = {
  * fail the same way. The HTTP layer turns these into a 400.
  */
 export class LimitOrderValidationError extends Error {}
+
+/** Errors a create threw once its row was written, with the row each one left. */
+const STORED_BEFORE_FAILING = new WeakMap<object, LimitOrder>()
+
+/**
+ * The order {@link LimitOrderService.create} had already stored when it threw
+ * `err`, if it had stored one.
+ *
+ * A create is refused before its row is written, so most failures leave nothing.
+ * Posting comes after, and a signer or an RPC that does not answer fails there:
+ * the row stays, to be posted again, and the error is marked with it. A caller
+ * that would send the request again reads this to know the order already exists.
+ */
+export function orderStoredBefore(err: unknown): LimitOrder | undefined {
+	return typeof err === "object" && err !== null ? STORED_BEFORE_FAILING.get(err) : undefined
+}
 
 /**
  * One limit order as the operator states it: what simplex takes in, and what it
@@ -166,8 +186,8 @@ export interface ReconcileReport {
 	/** Orderbook entries no limit order here owns, now withdrawn. */
 	cancelled: number
 	/**
-	 * Limit orders posted again: their entry had gone, or it was signed for an
-	 * EntryPoint the fill chain no longer uses.
+	 * Limit orders posted again: their entry had gone, was signed for an EntryPoint
+	 * the fill chain no longer uses, or quoted more than the order has left.
 	 */
 	reposted: number
 	/** Postings the orderbook is not backing in full, left alone and surfaced. */
@@ -196,8 +216,20 @@ export class LimitOrderService {
 	/** The orderbook's heartbeat key TTL, null when it predates heartbeat keys, reused like the limits. */
 	private cachedHeartbeatSignerTtl?: { secs: number | null; readAt: number }
 	private onEvent?: (event: LimitOrderEvent) => void
-	/** Re-signs in flight, by order id. A fill's resize waits one out rather than reposting alongside it. */
-	private readonly resigning = new Map<string, Promise<boolean>>()
+	/**
+	 * Postings under way in this process, by order id: a create's first, a fill's resize, a
+	 * repost. Two at once would each put an entry up and the row would keep one of them, so a
+	 * fill's resize waits for the one under way and reconciliation leaves the order to it. A
+	 * posting can take minutes, since a remote signer has no deadline, and its row's `updatedAt`
+	 * goes as stale meanwhile as one a dead process left behind.
+	 */
+	private readonly posting = new Map<string, Promise<void>>()
+	/**
+	 * The commitments each posting under way has sent to the orderbook, kept until its answer is
+	 * on the row. The orderbook lists an entry before that, and reconciliation would otherwise
+	 * withdraw it as one no order here owns.
+	 */
+	private readonly unanswered = new Set<Set<string>>()
 	/** When the orderbook stops taking heartbeats from {@link heartbeatSigner}, in ms. Unset while the main key heartbeats. */
 	private heartbeatSignerUntil?: number
 	/** An authorisation in flight, shared so the heartbeat and reconciliation clocks never pay for two. */
@@ -252,9 +284,11 @@ export class LimitOrderService {
 	 *
 	 * Everything the orderbook would refuse for is checked first, so a rejection
 	 * that does come back is either a race with the server's own limits or a bug
-	 * in what we encode. The one check that can cost a transaction, 7702
-	 * delegation, runs before the row is written: the orderbook deletes an
-	 * undelegated solver's orders outright, so posting without it achieves nothing.
+	 * in what we encode. Every check that can refuse the request runs before the
+	 * row is written, so a refusal always means nothing was stored. That includes
+	 * the one that can cost a transaction, 7702 delegation: the orderbook deletes
+	 * an undelegated solver's orders outright, so posting without it achieves
+	 * nothing.
 	 */
 	async create(given: CreateLimitOrderRequest): Promise<PostedLimitOrder> {
 		const limits = await this.limits()
@@ -281,6 +315,15 @@ export class LimitOrderService {
 			amountOut,
 		})
 
+		// Amounts far enough apart imply a rate that rounds to zero. Nothing can be
+		// signed or priced at one, and the op builder would say so only once the row
+		// exists.
+		if (price <= 0n) {
+			throw new LimitOrderValidationError(
+				"amountIn is too large against amountOut: the rate they imply rounds to zero",
+			)
+		}
+
 		// A same-asset fill hands back the same token it took in, so anything above
 		// par pays out more than it receives. That is the rule the curves expressed
 		// as ask-only and priced below par.
@@ -289,6 +332,11 @@ export class LimitOrderService {
 				`A ${request.tokenIn} for ${request.tokenIn} order must pay out no more than it takes in`,
 			)
 		}
+
+		// The posting is signed for the fill chain's EntryPoint, so a chain without
+		// one is refused here and not when the row is posted. A same-asset order is
+		// never posted and needs none.
+		if (!sameAsset) this.entryPointFor(request.fillChain)
 
 		await this.assertWalletCanPay(request.tokenOut, request.fillChain, amountOut)
 
@@ -329,7 +377,14 @@ export class LimitOrderService {
 			this.logger.info({ id: stored.id, symbol: book.base }, "Same-asset limit order stored; nothing to post")
 			return { order: stored, result: { kind: "unposted" } }
 		}
-		return this.post(stored)
+		try {
+			return await this.hold(stored.id, () => this.post(stored))
+		} catch (err) {
+			// Nothing refuses the request from here on, so this is the posting itself
+			// failing. The row stays, and the error says so: see `orderStoredBefore`.
+			if (typeof err === "object" && err !== null) STORED_BEFORE_FAILING.set(err, stored)
+			throw err
+		}
 	}
 
 	/**
@@ -695,21 +750,42 @@ export class LimitOrderService {
 	async resize(remaining: LimitOrder, delivered: bigint): Promise<LimitOrder | null> {
 		const id = remaining.id
 		const floor = await this.dustFloor(remaining)
-		// A re-sign in flight posts from a read taken before this fill, and run alongside
-		// it each would post its own entry, so this waits and replaces its posting
-		// instead. Nothing is awaited between the last check and the claim below, and
-		// both branches take it before touching the orderbook, so none can start once
-		// this is under way.
-		for (let resigning = this.resigning.get(id); resigning; resigning = this.resigning.get(id)) await resigning
-		// A row that has already closed stays closed, whatever fill lands on it later.
-		const order = await this.store.setStatus(id, "resizing", null, POSTABLE)
-		if (!order) return null
+		// A posting under way was sized from a read taken before this fill, and run
+		// alongside it each would post its own entry, so this waits and replaces its
+		// posting instead. Nothing is awaited between the last check and taking the
+		// order below, so none can start once this is under way.
+		for (let posting = this.posting.get(id); posting; posting = this.posting.get(id)) await posting
+		return this.hold(id, async () => {
+			// A row that has already closed stays closed, whatever fill lands on it later.
+			const order = await this.store.setStatus(id, "resizing", null, POSTABLE)
+			if (!order) return null
 
-		if (BigInt(order.remaining) < floor) return this.closeFilled(order, floor)
+			if (BigInt(order.remaining) < floor) return this.closeFilled(order, floor)
 
-		const resized = await this.repost(order)
-		if (resized) this.report({ kind: "resized", order: resized, delivered })
-		return resized
+			const resized = await this.postAgain(order)
+			if (resized) this.report({ kind: "resized", order: resized, delivered })
+			return resized
+		})
+	}
+
+	/**
+	 * Runs `work` as the order's one posting under way. Whoever calls this has just found
+	 * none, or has only now written the row, and `work` starts in the same tick, so nothing
+	 * else can take the order in between.
+	 */
+	private async hold<T>(id: string, work: () => Promise<T>): Promise<T> {
+		const working = work()
+		// Whoever waits on this only needs to know it has finished, not how it went.
+		const finished = working.then(
+			() => {},
+			() => {},
+		)
+		this.posting.set(id, finished)
+		try {
+			return await working
+		} finally {
+			if (this.posting.get(id) === finished) this.posting.delete(id)
+		}
 	}
 
 	/** Takes an order that has been worked down past the dust floor off the book and closes the row. */
@@ -742,9 +818,18 @@ export class LimitOrderService {
 	 * Also how a posting is renewed before it expires and how reconciliation
 	 * restores an entry the orderbook dropped, since all three want the same
 	 * thing: whatever the order has left, live on the book again.
+	 *
+	 * An order with a posting already under way is left to it, and answered as the
+	 * store holds it.
 	 */
 	async repost(order: LimitOrder | null): Promise<LimitOrder | null> {
 		if (!order) return null
+		if (this.posting.has(order.id)) return this.store.get(order.id)
+		return this.hold(order.id, () => this.postAgain(order))
+	}
+
+	/** What {@link repost} does, for a caller that is already the order's posting under way. */
+	private async postAgain(order: LimitOrder): Promise<LimitOrder | null> {
 		// A same-asset order was never on the book, so there is nothing to put back.
 		if (isLocal(order)) return this.store.setStatus(order.id, "open", null, POSTABLE)
 
@@ -880,7 +965,8 @@ export class LimitOrderService {
 	 * owns, an order here whose entry has gone, or an entry the orderbook has cut
 	 * down because the solver cannot cover what it quoted. A posted op is also
 	 * signed over one EntryPoint, so when the fill chain moves to another, every
-	 * entry signed before the move is withdrawn and posted again.
+	 * entry signed before the move is withdrawn and posted again. So is an entry
+	 * quoting more than its order has left.
 	 */
 	async reconcile(now: Date = new Date()): Promise<ReconcileReport> {
 		const [entries, live] = await Promise.all([this.postedOrders(), this.live()])
@@ -888,18 +974,28 @@ export class LimitOrderService {
 			live.filter((order) => order.commitment).map((order) => [order.commitment!.toLowerCase(), order]),
 		)
 		const report: ReconcileReport = { cancelled: 0, reposted: 0, underFunded: 0 }
-		const found = new Set<string>()
+		const found = new Map<string, PostedOrder>()
+		/** Whether an entry no row records is still up, because it would not come down. */
+		let lingering = false
 
 		for (const entry of entries) {
 			const owner = owners.get(entry.commitment.toLowerCase())
 			if (!owner) {
+				// The rows were read as the walk began, so an entry posted during it is not theirs yet.
+				if (await this.isOurs(entry.commitment)) continue
 				this.logger.warn({ commitment: entry.commitment }, "Orderbook entry no limit order here owns; cancelling it")
-				await this.withdraw(entry.commitment)
+				const withdrawn = await this.withdraw(entry.commitment)
 				report.cancelled++
+				const gone = withdrawn.kind === "cancelled" || (withdrawn.kind === "rejected" && withdrawn.code === "UNKNOWN_ORDER")
+				// One a closed row kept is that row's old entry. Any other can be a posting
+				// whose answer never reached its row.
+				if (!gone && !(await this.isRecorded(entry.commitment))) lingering = true
 				continue
 			}
-			found.add(entry.commitment.toLowerCase())
-			if (underFunds(entry)) {
+			found.set(entry.commitment.toLowerCase(), entry)
+			// A `resizing` row is not marked: the write would refresh `updatedAt`, and a repost that
+			// died holding the row would never look old enough for `replaceStale` to take over.
+			if (underFunds(entry) && owner.status !== "resizing") {
 				const reason = underFunded(entry)
 				this.logger.warn({ id: owner.id, commitment: entry.commitment }, reason)
 				// Guarded on the status this pass listed the order with: the snapshot was
@@ -913,14 +1009,12 @@ export class LimitOrderService {
 
 		for (const order of live) {
 			if (isLocal(order)) continue
-			if (order.commitment && found.has(order.commitment.toLowerCase())) {
+			const entry = order.commitment ? found.get(order.commitment.toLowerCase()) : undefined
+			if (entry) {
 				try {
-					if (await this.resign(order)) report.reposted++
+					if (await this.replaceStale(order, entry, now)) report.reposted++
 				} catch (err) {
-					this.logger.error(
-						{ id: order.id, err },
-						"Could not sign the limit order again for its chain's EntryPoint",
-					)
+					this.logger.error({ id: order.id, err }, "Could not replace the limit order's stale posting")
 				}
 				continue
 			}
@@ -930,10 +1024,22 @@ export class LimitOrderService {
 			// entry behind one liability, which is worse than waiting a cycle.
 			if (sinceMs(order.updatedAt, now) < POST_GRACE_MS) continue
 
-			this.logger.warn({ id: order.id }, "Limit order has no entry on the orderbook; posting it again")
 			try {
+				// Read again: a repost during the walk leaves the entry that was listed gone and another up.
+				const current = await this.store.get(order.id)
+				if (!current || current.commitment !== order.commitment) continue
+				if (sinceMs(current.updatedAt, now) < POST_GRACE_MS) continue
+				// A posting still under way here will put the entry up itself, however long
+				// ago it last wrote the row. Only one a dead process left is posted again.
+				if (this.posting.has(order.id)) continue
+				// The entry that would not come down can be this order's own, when its last
+				// posting never had an answer written, and posting again would put a second
+				// one behind it.
+				if (lingering && (!current.commitment || current.status === "resizing")) continue
+
+				this.logger.warn({ id: order.id }, "Limit order has no entry on the orderbook; posting it again")
 				// Without the cancel `repost` leads with: the entry is already gone.
-				const posted = await this.repost({ ...order, commitment: null })
+				const posted = await this.repost({ ...current, commitment: null })
 				// Counted on a posting that landed, not on the attempt: `repost` also
 				// retires an order that has expired and reports a refusal on the row.
 				if (posted?.commitment) report.reposted++
@@ -946,50 +1052,71 @@ export class LimitOrderService {
 	}
 
 	/**
-	 * Withdraws a posting signed for an EntryPoint its fill chain no longer uses,
-	 * and posts it again signed for the one it uses now. Answers whether a new
-	 * posting landed.
+	 * Withdraws a posting that no longer describes the order and posts it again.
+	 * Answers whether a new posting landed. Two things make one stale: it was signed
+	 * for an EntryPoint its fill chain no longer uses, or it quotes more than the
+	 * order has left. The second is what a fill leaves behind when the old entry
+	 * would not come down: the account refuses any fill past the order's budget, so
+	 * the entry advertises output that can only revert.
 	 *
-	 * The row is read again and claimed out of `open` first: a fill can have worked
+	 * The row is read again and claimed first: a fill can have worked
 	 * it down or started its own repost since reconciliation listed it, and that
 	 * write is the one to follow. A fill that lands once the claim is taken cannot
 	 * sync the row, which is `resizing`; the repost lowers the order to the chain's
 	 * tally before it posts, and `resize` waits for this to finish. The EntryPoint
 	 * is only written with a posting that landed, so a pass cut short anywhere leaves a row the next pass still
 	 * reads as stale, or as having no entry, and finishes the job.
+	 *
+	 * A chain with no EntryPoint configured has nothing to sign a replacement for, so
+	 * its posting is left up rather than withdrawn.
 	 */
-	private async resign(listed: LimitOrder): Promise<boolean> {
+	private async replaceStale(listed: LimitOrder, entry: PostedOrder, now: Date): Promise<boolean> {
 		const entryPoint = this.configService.getEntryPointAddress(listed.fillChain)
-		if (!entryPoint || sameAddress(signedFor(listed), entryPoint)) return false
+		const isStale = (order: LimitOrder) =>
+			(!!entryPoint && !sameAddress(signedFor(order), entryPoint)) || quotesTooMuch(entry, order)
+		if (!isStale(listed)) return false
+		if (!entryPoint) {
+			this.logger.warn(
+				{ id: listed.id, fillChain: listed.fillChain },
+				"No EntryPoint is configured to sign the limit order's stale posting again; leaving it up",
+			)
+			return false
+		}
 
 		const order = await this.store.get(listed.id)
-		if (!order || order.status !== "open" || order.commitment !== listed.commitment) return false
-		if (sameAddress(signedFor(order), entryPoint) || this.resigning.has(order.id)) return false
+		if (!order || order.commitment !== listed.commitment || !isStale(order)) return false
+		// A `resizing` row belongs to the repost that claimed it. One still under way in
+		// this process is left to finish, however long it takes. One a dead process left
+		// can only be told by the row having sat untouched since.
+		const claimable =
+			order.status === "open" || (order.status === "resizing" && sinceMs(order.updatedAt, now) >= POST_GRACE_MS)
+		if (!claimable || this.posting.has(order.id)) return false
 
-		// Registered in the same tick the claim is written in, so a resize either
-		// claimed the row first or finds this one to wait for.
-		const resigned = this.signAgain(order, entryPoint)
-		this.resigning.set(
-			order.id,
-			resigned.catch(() => false),
-		)
-		try {
-			return await resigned
-		} finally {
-			this.resigning.delete(order.id)
-		}
+		// Taken in the same tick the claim is written in, so a resize either claimed
+		// the row first or finds this one to wait for.
+		return this.hold(order.id, () => this.signAgain(order, entry, entryPoint))
 	}
 
-	private async signAgain(order: LimitOrder, entryPoint: HexString): Promise<boolean> {
-		const claimed = await this.store.setStatus(order.id, "resizing", null, ["open"])
+	private async signAgain(order: LimitOrder, entry: PostedOrder, entryPoint: HexString): Promise<boolean> {
+		// A `resizing` row is claimed as `resizing`, which a repost still holding it would
+		// satisfy too: the caller has made sure no posting of the order is under way here.
+		const claimed = await this.store.setStatus(order.id, "resizing", null, [order.status])
 		if (!claimed) return false
 
 		this.logger.warn(
-			{ id: order.id, commitment: order.commitment, signedFor: signedFor(order), entryPoint },
-			"Limit order was signed for an EntryPoint its chain no longer uses; signing it again",
+			{
+				id: order.id,
+				commitment: order.commitment,
+				signedFor: signedFor(order),
+				entryPoint,
+				quoted: entry.quotedAmount,
+				remaining: order.remaining,
+			},
+			"Limit order's posting is for an old EntryPoint or more than the order has left; signing it again",
 		)
-		const posted = await this.repost(claimed)
-		return !!posted?.commitment && sameAddress(signedFor(posted), entryPoint)
+		const posted = await this.postAgain(claimed)
+		// An entry that would not come down leaves the row on its old posting, and its old nonce.
+		return !!posted?.commitment && posted.orderNonce !== order.orderNonce
 	}
 
 	/**
@@ -1159,6 +1286,26 @@ export class LimitOrderService {
 			this.store.list({ status: "resizing" }),
 		])
 		return [...open, ...resizing]
+	}
+
+	/**
+	 * Whether `commitment`, which no live row held as the walk began, is ours after all: a
+	 * posting under way sent it and has yet to write the answer to its row, or a live row holds
+	 * it by now. Anything else is nobody's, whatever else is being posted, and that includes an
+	 * entry a closed row kept because its withdrawal got no answer.
+	 */
+	private async isOurs(commitment: HexString): Promise<boolean> {
+		const wanted = commitment.toLowerCase()
+		// Asked before the rows are read: a posting writes its row before it stops being
+		// unanswered, so an entry that is neither by then was never a posting on its way.
+		for (const sent of this.unanswered) if (sent.has(wanted)) return true
+		return (await this.live()).some((order) => order.commitment?.toLowerCase() === wanted)
+	}
+
+	/** Whether any row, live or closed, records `commitment` as its posting. */
+	private async isRecorded(commitment: HexString): Promise<boolean> {
+		const wanted = commitment.toLowerCase()
+		return (await this.store.list()).some((order) => order.commitment?.toLowerCase() === wanted)
 	}
 
 	/** Every entry the orderbook holds for this solver, walked to the last page. */
@@ -1336,8 +1483,22 @@ export class LimitOrderService {
 
 	/** Builds and submits the posting, then writes the orderbook's answer onto the row. */
 	private async post(order: LimitOrder): Promise<PostedLimitOrder> {
-		const { result, orderNonce, entryPoint } = await this.submit(order)
+		// What this posting sends stays marked until its answer is on the row, or it has
+		// taken its own entry down again: see `unanswered`.
+		const sent = new Set<string>()
+		this.unanswered.add(sent)
+		try {
+			return await this.record(order, await this.submit(order, sent))
+		} finally {
+			this.unanswered.delete(sent)
+		}
+	}
 
+	/** Writes the orderbook's answer to a posting onto the row. */
+	private async record(
+		order: LimitOrder,
+		{ result, orderNonce, entryPoint }: { result: SubmitOrderResult; orderNonce: bigint; entryPoint: HexString },
+	): Promise<PostedLimitOrder> {
 		if (result.kind === "accepted" || result.kind === "unchanged") {
 			const posted = result.order
 			this.logger.info(
@@ -1435,10 +1596,11 @@ export class LimitOrderService {
 	 */
 	private async submit(
 		order: LimitOrder,
+		sent: Set<string>,
 	): Promise<{ result: SubmitOrderResult; orderNonce: bigint; entryPoint: HexString }> {
 		const entryPoint = this.entryPointFor(order.fillChain)
 		const orderNonce = BigInt(order.orderNonce)
-		const attempt = await this.buildAndSubmit(order, orderNonce, entryPoint)
+		const attempt = await this.buildAndSubmit(order, orderNonce, entryPoint, sent)
 		const first = attempt.result
 		if (first.kind !== "rejected" || (first.code !== "REPLAYED" && first.code !== "ORDER_EXISTS")) {
 			return { result: first, orderNonce, entryPoint }
@@ -1454,7 +1616,7 @@ export class LimitOrderService {
 
 		this.logger.warn({ id: order.id, code: first.code }, "Orderbook has seen this op before; reposting on a new nonce")
 		const retried = orderNonce + 1n
-		const { result } = await this.buildAndSubmit(order, retried, entryPoint)
+		const { result } = await this.buildAndSubmit(order, retried, entryPoint, sent)
 		return { result, orderNonce: retried, entryPoint }
 	}
 
@@ -1479,13 +1641,18 @@ export class LimitOrderService {
 		}
 	}
 
-	/** The orderbook's answer, and the commitment the op we sent hashes to. */
+	/**
+	 * The orderbook's answer, and the commitment the op we sent hashes to. The commitment is
+	 * added to `sent` before the op goes out, since the entry can be listed from then on.
+	 */
 	private async buildAndSubmit(
 		order: LimitOrder,
 		orderNonce: bigint,
 		entryPoint: HexString,
+		sent: Set<string>,
 	): Promise<{ result: SubmitOrderResult; commitment?: HexString }> {
 		const { commitment, userOp } = await this.buildUserOp(order, orderNonce, entryPoint)
+		sent.add(commitment.toLowerCase())
 		try {
 			return { result: await this.client.submitOrder(userOp), commitment }
 		} catch (err) {
@@ -1573,6 +1740,14 @@ function hasExpired(expiresAt: string | null, now: Date): boolean {
 /** The EntryPoint an order's posting was signed for. One stored without it was signed for v0.8. */
 function signedFor(order: LimitOrder): string {
 	return order.entryPoint ?? ENTRY_POINT_V08
+}
+
+/**
+ * Whether an entry quotes more than its order has left. A posting's output is `remaining`
+ * cut to the token's own units, so one in step never quotes more than that.
+ */
+function quotesTooMuch(entry: PostedOrder, order: LimitOrder): boolean {
+	return BigInt(entry.quotedAmount) > BigInt(order.remaining)
 }
 
 function sameAddress(a: string, b: string): boolean {

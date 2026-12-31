@@ -1,32 +1,48 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react"
 
-/** Wraps a mutating API call with the shared message/error surface. */
+/** The key a panel polls under. */
+const POLL_KEY = "poll"
+
+/**
+ * Wraps a mutating API call with the shared message/error surface.
+ *
+ * A background run is the panel's own and not something the operator did, so it leaves what their
+ * last action came to on show: it clears only a background run's error, and does not replace the
+ * operator's. A run keyed "poll" is one, and so is any other the caller says is.
+ */
 export function useAction() {
 	const [message, setMessage] = useState<string>()
-	const [error, setError] = useState<string>()
+	const [failure, setFailure] = useState<{ text: string; background: boolean }>()
 	const [pendingKeys, setPendingKeys] = useState<Set<string>>(() => new Set())
 	const pendingKeysRef = useRef(new Set<string>())
-	const run = useCallback(async (fn: () => Promise<unknown>, done?: string, key = "default") => {
-		// State alone is not a guard: two clicks can arrive before React renders.
-		// Keys keep background polling independent from operator mutations.
-		if (pendingKeysRef.current.has(key)) return
-		pendingKeysRef.current.add(key)
-		setPendingKeys(new Set(pendingKeysRef.current))
-		setMessage(undefined)
-		setError(undefined)
-		try {
-			await fn()
-			if (done) setMessage(done)
-		} catch (err) {
-			setError(err instanceof Error ? err.message : String(err))
-		} finally {
-			pendingKeysRef.current.delete(key)
+	const run = useCallback(
+		async (fn: () => Promise<unknown>, done?: string, key = "default", background = key === POLL_KEY) => {
+			// State alone is not a guard: two clicks can arrive before React renders.
+			// Keys keep background polling independent from operator mutations.
+			if (pendingKeysRef.current.has(key)) return
+			pendingKeysRef.current.add(key)
 			setPendingKeys(new Set(pendingKeysRef.current))
-		}
-	}, [])
+			if (!background) {
+				setMessage(undefined)
+				setFailure(undefined)
+			}
+			try {
+				await fn()
+				if (done) setMessage(done)
+				if (background) setFailure((shown) => (shown?.background ? undefined : shown))
+			} catch (err) {
+				const text = err instanceof Error ? err.message : String(err)
+				setFailure((shown) => (background && shown && !shown.background ? shown : { text, background }))
+			} finally {
+				pendingKeysRef.current.delete(key)
+				setPendingKeys(new Set(pendingKeysRef.current))
+			}
+		},
+		[],
+	)
 	const clear = useCallback(() => {
 		setMessage(undefined)
-		setError(undefined)
+		setFailure(undefined)
 	}, [])
 	return {
 		run,
@@ -34,7 +50,7 @@ export function useAction() {
 		pending: pendingKeys.size > 0,
 		isPending: (key = "default") => pendingKeys.has(key),
 		message,
-		error,
+		error: failure?.text,
 	}
 }
 

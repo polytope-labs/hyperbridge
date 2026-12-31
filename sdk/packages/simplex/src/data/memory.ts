@@ -214,6 +214,7 @@ class MemoryActivityStore implements ActivityStore {
 			profitUsd: event.profitUsd ?? null,
 			txHash: event.txHash ?? null,
 			order: event.order ?? null,
+			fill: event.fill ?? null,
 		}
 		this.events.push(row)
 		if (this.events.length > MAX_ROWS) this.events.splice(0, this.events.length - MAX_ROWS)
@@ -365,9 +366,11 @@ class MemoryLimitOrderStore implements LimitOrderStore {
 		return this.fillRows.flatMap((fill) => {
 			const order = this.orders.get(fill.limitOrderId)
 			if (!order) return []
-			const { id, limitOrderId, amount, amountIn, filledAt } = fill
+			const { id, limitOrderId, amount, amountIn, filledAt, commitment, transactionHash, logIndex } = fill
 			const { book, base, quote, side, price } = order
-			return [{ id, limitOrderId, book, base, quote, side, price, amount, amountIn, filledAt }]
+			return [
+				{ id, limitOrderId, book, base, quote, side, price, amount, amountIn, filledAt, commitment, transactionHash, logIndex },
+			]
 		})
 	}
 

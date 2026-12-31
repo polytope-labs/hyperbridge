@@ -19,6 +19,8 @@ export interface RunOptions {
 	uiSocket?: string
 	/** Desktop-only, one-shot encryption key inherited on stdin. */
 	configKeyStdin?: boolean
+	/** Desktop-only: remote access is on unless the config says `enabled = false`. */
+	remoteAccessDefaultOn?: boolean
 	/** `false` from `--no-open`, otherwise `true`. Only the wizard path reads it. */
 	open?: boolean
 	/**
@@ -56,6 +58,12 @@ export function addRunOptions(command: Command): Command {
 		.option("--no-ui", "Disable the local web UI")
 		.option("--no-open", "Don't launch a browser for the setup wizard; it still starts and reports its URL")
 		.addOption(new Option("--config-key-stdin", "Read the desktop config key from stdin").hideHelp())
+		.addOption(
+			new Option(
+				"--remote-access-default-on",
+				"Turn remote access on unless the config sets enabled = false; the desktop app passes this",
+			).hideHelp(),
+		)
 		.addOption(
 			new Option("--log-format <format>", "How to render this process's logs on stdout")
 				.choices([...LOG_FORMATS])

@@ -5,6 +5,8 @@ import type { ChainClientManager } from "./ChainClientManager"
 import type { FillerConfigService } from "./FillerConfigService"
 import { type Logger , moduleLogger} from "./Logger"
 import { ERC20_ABI } from "@/config/abis/ERC20"
+import type { VaultHoldings } from "@/orderbook/limit-orders"
+import { paymasterReserveForToken } from "@/services/paymaster"
 import {
 	BinanceRebalancer,
 	CctpRebalancer,
@@ -27,6 +29,17 @@ export interface PlannedTransfer {
 	destChain: string
 	coin: "USDC" | "USDT"
 	amount: string // Human-readable amount (e.g., "5000.00")
+}
+
+/** What the solver holds of one stablecoin on one chain, in USD at $1 per token. */
+interface AssetBalance {
+	/** The wallet and the configured vaults together: what base balances are compared with. */
+	total: number
+	/**
+	 * What a transfer may send: the wallet above the vault's `minBalance` and the paymaster's
+	 * gas reserve, in whole cents.
+	 */
+	sendable: number
 }
 
 /**
@@ -90,6 +103,17 @@ function selectRoute(coin: "USDC" | "USDT", sourceChainId: number, destChainId: 
 }
 
 /**
+ * The smallest leg that is planned, in cents. Each leg pays gas on its source chain, and over CCTP on
+ * the destination too, so one that carries a few cents can cost more than it moves.
+ */
+const MIN_LEG_CENTS = 100
+
+/** `amount` in whole cents, rounded down. */
+function wholeCents(amount: number): number {
+	return new Decimal(amount).times(100).floor().toNumber()
+}
+
+/**
  * The chains a planned transfer sends transactions on from the filler's EOA. Every route sends
  * from the source. CCTP also mints on the destination: BridgeKit's `receiveMessage` goes out
  * through the same adapter. USDT0 is delivered by LayerZero and a CEX leg is withdrawn by
@@ -125,10 +149,16 @@ export class RebalancingService {
 
 	private readonly logger: Logger
 
+	/** The trigger check in progress and the one waiting behind it; see {@link checkRebalanceTriggers}. */
+	private checking?: Promise<TriggerCheckResult>
+	private queuedCheck?: Promise<TriggerCheckResult>
+
 	constructor(
 		chainClientManager: ChainClientManager,
 		configService: FillerConfigService,
 		binanceConfig?: BinanceCexConfig,
+		/** The configured ERC-4626 vaults, when the operator runs any. */
+		private readonly vaultBalances?: VaultHoldings,
 	) {
 		this.logger = moduleLogger(configService.loggers, "RebalancingService")
 		this.chainClientManager = chainClientManager
@@ -200,7 +230,7 @@ export class RebalancingService {
 	async rebalance(
 		options: UnifiedRebalanceOptions,
 	): Promise<Awaited<ReturnType<CctpRebalancer["sendCctp"]>> | Usdt0TransferResult | CexRebalanceResult> {
-		const { amount, coin, source, destination } = options
+		const { amount, coin, source, destination, recipientAddress } = options
 
 		const sourceChainId = parseStateMachineId(source).stateId.Evm!
 		const destChainId = parseStateMachineId(destination).stateId.Evm!
@@ -210,10 +240,10 @@ export class RebalancingService {
 
 		switch (route.method) {
 			case "cctp":
-				return this.sendCctp({ amount, source, destination })
+				return this.sendCctp({ amount, source, destination, recipientAddress })
 
 			case "usdt0":
-				return this.sendUsdt0({ amount, source, destination })
+				return this.sendUsdt0({ amount, source, destination, recipientAddress })
 
 			case "cex":
 				return this.sendViaCex(options)
@@ -226,8 +256,36 @@ export class RebalancingService {
 
 	/**
 	 * Check if any chains/assets have triggered portfolio rebalancing thresholds.
+	 *
+	 * One check runs at a time, however many callers ask. A caller that arrives while
+	 * one is running waits for a single check queued behind it, shared with everyone
+	 * else who arrived meanwhile. It is not handed the running check: a rebalancing
+	 * pass plans its transfers from this answer, so the balances behind it have to be
+	 * read after the pass asked.
 	 */
-	async checkRebalanceTriggers(): Promise<TriggerCheckResult> {
+	checkRebalanceTriggers(): Promise<TriggerCheckResult> {
+		if (!this.checking) return this.beginTriggerCheck()
+		// The queued check follows the running one whether that one succeeds or fails.
+		this.queuedCheck ??= this.checking.then(
+			() => this.beginTriggerCheck(),
+			() => this.beginTriggerCheck(),
+		)
+		return this.queuedCheck
+	}
+
+	private beginTriggerCheck(): Promise<TriggerCheckResult> {
+		this.queuedCheck = undefined
+		const check = this.readRebalanceTriggers()
+		this.checking = check
+		const settled = () => {
+			// A check queued behind this one takes the slot over when it starts.
+			if (!this.queuedCheck) this.checking = undefined
+		}
+		check.then(settled, settled)
+		return check
+	}
+
+	private async readRebalanceTriggers(): Promise<TriggerCheckResult> {
 		const rebalancingConfig = this.configService.getRebalancingConfig()
 		if (!rebalancingConfig) {
 			this.logger.debug("Rebalancing config not found, skipping trigger check")
@@ -247,11 +305,12 @@ export class RebalancingService {
 					continue // Skip if base balance not configured
 				}
 
-				const currentBalance = await this.getCurrentBalance(chain, asset)
-				if (currentBalance === undefined) {
+				const balance = await this.getCurrentBalance(chain, asset)
+				if (balance === undefined) {
 					this.logger.warn({ chain, asset }, "Could not fetch current balance")
 					continue
 				}
+				const currentBalance = balance.total
 
 				const threshold = baseBalance * (1 - triggerPercentage)
 				if (currentBalance <= threshold) {
@@ -322,13 +381,15 @@ export class RebalancingService {
 				continue
 			}
 
-			const currentBalance = await this.getCurrentBalance(chain, asset)
-			if (currentBalance === undefined) {
+			const balance = await this.getCurrentBalance(chain, asset)
+			if (balance === undefined) {
 				continue
 			}
 
-			if (currentBalance > baseBalance) {
-				const surplus = currentBalance - baseBalance
+			// A transfer is paid from the wallet alone, so what a vault holds counts towards
+			// the base but is never planned as something to send.
+			const surplus = Math.min(balance.total - baseBalance, balance.sendable)
+			if (surplus > 0) {
 				surpluses.push({ chain, surplus })
 			}
 		}
@@ -339,26 +400,29 @@ export class RebalancingService {
 
 		if (totalSurplus < totalDeficit) {
 			throw new Error(
-				`Insufficient surplus to bring ${asset} balances back to base. ` +
+				`Insufficient wallet surplus to bring ${asset} balances back to base. ` +
 					`Total deficit: ${totalDeficit}, Total surplus: ${totalSurplus}`,
 			)
 		}
 
 		// Greedy matching: sort deficits and surpluses in descending order
 		const sortedDeficits = [...deficits].sort((a, b) => b.deficit - a.deficit)
-		// Create mutable copies of surpluses for tracking remaining amounts
-		const workingSurpluses = surpluses.map((s) => ({ ...s })).sort((a, b) => b.surplus - a.surplus)
+		// Transfers are sent in whole cents, so both sides are matched in them, rounded down: legs
+		// then never add up to more than a wallet can send.
+		const workingSurpluses = surpluses
+			.map((s) => ({ chain: s.chain, cents: wholeCents(s.surplus) }))
+			.sort((a, b) => b.cents - a.cents)
 
 		// Match deficits with surpluses
 		for (const deficitInfo of sortedDeficits) {
-			let remainingDeficit = deficitInfo.deficit
+			let remainingCents = wholeCents(deficitInfo.deficit)
 
 			for (const surplusInfo of workingSurpluses) {
-				if (remainingDeficit <= 0) {
+				if (remainingCents < MIN_LEG_CENTS) {
 					break
 				}
 
-				if (surplusInfo.surplus <= 0) {
+				if (surplusInfo.cents < MIN_LEG_CENTS) {
 					continue
 				}
 
@@ -367,22 +431,24 @@ export class RebalancingService {
 					continue
 				}
 
-				const transferAmount = Math.min(remainingDeficit, surplusInfo.surplus)
+				const cents = Math.min(remainingCents, surplusInfo.cents)
 				transfers.push({
 					sourceChain: surplusInfo.chain,
 					destChain: deficitInfo.chain,
 					coin: asset,
-					amount: transferAmount.toFixed(2),
+					amount: (cents / 100).toFixed(2),
 				})
 
-				remainingDeficit -= transferAmount
-				surplusInfo.surplus -= transferAmount
+				remainingCents -= cents
+				surplusInfo.cents -= cents
 			}
 
-			if (remainingDeficit > 0) {
+			// The surpluses cover the deficits, so what is still short is what rounding and legs too
+			// small to plan leave behind: less than one such leg for each surplus.
+			if (remainingCents > workingSurpluses.length * MIN_LEG_CENTS) {
 				throw new Error(
 					`Could not fully satisfy deficit for ${asset} on ${deficitInfo.chain}. ` +
-						`Remaining deficit: ${remainingDeficit}`,
+						`Remaining deficit: ${remainingCents / 100}`,
 				)
 			}
 		}
@@ -496,10 +562,13 @@ export class RebalancingService {
 	}
 
 	/**
-	 * Get current balance for a token on a chain.
-	 * Returns balance in normalized USD value (treating token as $1).
+	 * Get current balance for a token on a chain, in the wallet and the configured vaults.
+	 * Returns balances in normalized USD value (treating token as $1).
+	 *
+	 * Undefined when either cannot be read: the wallet alone would show a chain whose float is
+	 * swept into a vault as short, and pay bridge fees to top it up.
 	 */
-	private async getCurrentBalance(chain: string, asset: "USDC" | "USDT"): Promise<number | undefined> {
+	private async getCurrentBalance(chain: string, asset: "USDC" | "USDT"): Promise<AssetBalance | undefined> {
 		try {
 			const publicClient = this.chainClientManager.getPublicClient(chain)
 			const tokenAddress =
@@ -525,9 +594,31 @@ export class RebalancingService {
 				args: [this.walletAddress as `0x${string}`],
 			})
 
+			// Read after the wallet: a sweep landing between the two is then counted twice for one
+			// pass, which skips a transfer, rather than missed, which would send one.
+			const positions = (await this.vaultBalances?.getBalanceSnapshot(chain)) ?? []
+			let vaultWei = 0n
+			let vaultReserveWei = 0n
+			for (const position of positions) {
+				if (position.chain !== chain || position.asset.toLowerCase() !== tokenAddress.toLowerCase()) continue
+				vaultWei += position.positionAssets
+				vaultReserveWei += position.walletReserve
+			}
+
+			// The paymaster charges gas in the fee token from the wallet. Keep its worst-case pull
+			// even with no vault configured. It and the vault's own floor are alternative floors on
+			// the same wallet, not additive, so the larger binds.
+			const paymasterReserveWei = paymasterReserveForToken(chain, tokenAddress.toLowerCase(), this.configService)
+			const reserveWei = paymasterReserveWei > vaultReserveWei ? paymasterReserveWei : vaultReserveWei
+
 			// Convert to normalized USD value
-			const balanceDecimal = new Decimal(formatUnits(balanceWei, Number(decimals)))
-			return balanceDecimal.toNumber()
+			const toUsd = (amount: bigint) => new Decimal(formatUnits(amount, Number(decimals)))
+			const sendableWei = balanceWei > reserveWei ? balanceWei - reserveWei : 0n
+			return {
+				total: toUsd(balanceWei + vaultWei).toNumber(),
+				// Transfers are planned to the cent, and must not round up past the wallet.
+				sendable: toUsd(sendableWei).toDecimalPlaces(2, Decimal.ROUND_DOWN).toNumber(),
+			}
 		} catch (error) {
 			this.logger.error({ error, chain, asset }, "Failed to get current balance")
 			return undefined
@@ -541,7 +632,7 @@ export class RebalancingService {
 		| { method: "usdt0"; estimate: Usdt0EstimateResult }
 		| { method: "cex"; estimate: CexRebalanceEstimate }
 	> {
-		const { coin, source, destination, amount } = options
+		const { coin, source, destination, amount, recipientAddress } = options
 
 		const sourceChainId = parseStateMachineId(source).stateId.Evm!
 		const destChainId = parseStateMachineId(destination).stateId.Evm!
@@ -552,13 +643,13 @@ export class RebalancingService {
 			case "cctp":
 				return {
 					method: "cctp",
-					estimate: await this.estimateCctp({ amount, source, destination }),
+					estimate: await this.estimateCctp({ amount, source, destination, recipientAddress }),
 				}
 
 			case "usdt0":
 				return {
 					method: "usdt0",
-					estimate: await this.estimateUsdt0({ amount, source, destination }),
+					estimate: await this.estimateUsdt0({ amount, source, destination, recipientAddress }),
 				}
 
 			case "cex":

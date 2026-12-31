@@ -129,11 +129,15 @@ app-only quit leaves the detached solver running.
 
 ## Tray and operating-system integration
 
-The installed application icon is the current PWA `mobile-logo.svg` mark. The checked-in platform
-set is `resources/icon.icns` for macOS, `resources/icon.ico` for Windows, and the standard Linux PNG
-sizes under `resources/icons/`; `resources/tray/app.png` is the same 512px source for development
-windows.
-The stateful tray glyphs remain rasterized from the PWA's `mobile-logo.svg` and add status markers.
+The installed application icon is the FX mark on a dark rounded tile, the mark the PWA's
+`mobile-logo.svg` carries. The checked-in platform set is `resources/icon.icns` for macOS,
+`resources/icon.ico` for Windows, and the standard Linux PNG sizes under `resources/icons/`;
+`resources/tray/app.png` is the 512px picture for the macOS Dock and for development windows. The
+macOS pictures keep the margin macOS icons have around the tile; the others fill the canvas, and
+sizes of 32px and under draw the mark larger.
+The stateful tray glyphs add a status marker to that icon: Windows and Linux get the tile with a
+coloured badge in its corner, and the macOS `Template` images are the mark with the state's shape
+under it.
 They appear in the macOS menu bar, the Windows notification area, and Linux's
 StatusNotifierItem/Gtk status-icon implementation. GNOME normally requires an AppIndicator
 extension. Because Linux click activation is inconsistent, every command—including Show, Pause,
@@ -194,9 +198,11 @@ for remote viewing. Desktop login startup does not make a laptop a server.
 ## Security model
 
 Desktop Simplex serves the dashboard only on its Unix socket or Windows named pipe. The Electron
-launch command never supplies `--ui`, so configuration changes—including enabling the opt-in remote
-access tunnel—cannot make the desktop solver open a TCP listener. Tunnel connections are outbound
-and their authenticated channels are injected directly into the socket-backed UI server.
+launch command never supplies `--ui`, so no configuration change can make the desktop solver open a
+TCP listener. The remote access tunnel opens none either: its connections are outbound and their
+authenticated channels are injected directly into the socket-backed UI server. Under the desktop app
+the tunnel is on from the first start, and is off only when the saved config has `enabled = false`
+under `[simplex.tunnel]`. The switch in its panel turns it off and back on.
 
 The renderer is sandboxed, has context isolation and web security enabled, and has no Node
 integration, preload bridge, IPC API, or webview support. Production builds disable DevTools. A
@@ -209,6 +215,19 @@ On Unix, the UI socket and newly generated config are mode `0600`. Windows named
 an equivalent portable owner-only guarantee through Node's current APIs; administrators and some
 same-machine contexts may still be able to inspect or connect to the pipe. On every platform,
 software already running as the same OS user remains inside the trust boundary.
+
+The shell does not take the address as proof of who answers on it. The solver writes a random secret
+to `ui-socket.key` in the user-data directory before it listens, and the shell attaches only to an
+endpoint whose `/health` answer proves it holds that secret, for a nonce the shell picks anew each
+time. A solver from an older version sends no proof and is accepted only on a socket file the
+current user owns. A Windows named pipe has no owner to check, so there it is refused, and the error
+says to end the old solver process. An endpoint that fails these checks is reported as occupied: the
+shell does not attach to it and starts nothing over it, and the status poll shows a running solver
+that stops passing them as unreachable. Unless the latest probe passed the checks, the shell forwards
+none of the window's `/health` and `/api/*` requests, and they fail as they do when no solver is
+running; an endpoint that stalls or drops the probe has not passed. The checks run when the shell
+attaches, at each status poll, and again just before each request that is not a `GET` or `HEAD`. The
+request then goes over a connection of its own, so an endpoint replaced in between is not caught.
 
 Desktop encrypts `filler-config.toml` with AES-256-GCM using a random 256-bit key.
 Password profiles retain version 2 `desktop-vault.json` records with a scrypt password wrapper.
@@ -255,9 +274,9 @@ it refuses to open an encrypted desktop config without desktop unlock. No crash-
 
 The CLI's normal `127.0.0.1` web UI is a machine-local, unauthenticated interface—not a per-user
 boundary. On a shared machine, another local OS user may be able to reach it and invoke operator
-actions. Prefer `--ui-socket` with owner-only filesystem permissions, or the authenticated opt-in
-tunnel, whenever other users are not trusted. Never bind the CLI UI to a non-loopback interface
-without a separate trusted network boundary.
+actions. Prefer `--ui-socket` with owner-only filesystem permissions, or the authenticated tunnel,
+which the CLI leaves off until it is enabled, whenever other users are not trusted. Never bind the
+CLI UI to a non-loopback interface without a separate trusted network boundary.
 
 ## Runtime resources
 
@@ -450,9 +469,9 @@ reset and the channel selector.
 The install does not start, and the update stays downloaded, when the solver is stopped, starting,
 stopping or unreachable, when it does not report its PID, when a reset is in progress, or when the
 stop request fails and the solver is not stopping. The dashboard or a dialog says why. A stopped solver must be restarted first,
-and the menu item is disabled until then. A previous-version solver that does not yet report its PID
-can still be attached and restarted gracefully with **Restart with bundled solver**, using release
-of the private socket as the exit proof.
+and the menu item is disabled until then. On macOS and Linux, a previous-version solver that does
+not yet report its PID can still be attached and restarted gracefully with **Restart with bundled
+solver**, using release of the private socket as the exit proof.
 
 If the installer fails after the solver was stopped, the app clears the install record and restarts
 that solver using its retained protected key. The reason shows in the dashboard or a dialog, or as a

@@ -59,6 +59,8 @@ minBalance = "3000"
 
 The optional `[rebalancing]` section keeps per-chain, per-asset balances near a configured base. Rebalancing triggers when a balance falls to `(1 - triggerPercentage) × baseBalance`. Base balances are expressed in USD value (treated as $1 per stablecoin), keyed by asset symbol and then by numeric chain ID.
 
+A chain's balance is its wallet plus its position in the configured vault for that asset, so a sweep into a vault does not trigger a transfer. Transfers are sent from the wallet, and leave the vault's `minBalance` behind. Where the chain has a Simplex paymaster, its stablecoin gas reserve also stays in the wallet even with no vault configured. Simplex does not withdraw from a vault to fund one, and sends no transfer of less than $1.
+
 ```toml lineNumbers
 [rebalancing]
 triggerPercentage = 0.5   # trigger when balance ≤ 50% of base

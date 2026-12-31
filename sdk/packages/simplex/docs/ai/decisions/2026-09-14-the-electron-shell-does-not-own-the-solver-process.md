@@ -26,13 +26,18 @@ is created.
 The local transport is also the security boundary. On Unix, Simplex creates the socket mode `0600`.
 Electron exposes it to its sandboxed renderer only through the privileged `simplex://local` scheme,
 with no preload, IPC API, Node integration, or TCP listener. A live endpoint whose `/health` response
-is not Simplex is never overwritten. Windows named-pipe identity and authentication hardening remain
-tracked separately; this decision does not claim that a pipe name alone authenticates its peer.
+is not Simplex is never overwritten. A pipe name or socket path alone does not authenticate its peer:
+the solver writes a random secret to `ui-socket.key` in the data directory before it listens, and the
+shell attaches only to an endpoint whose `/health` answer carries an HMAC of the shell's nonce under
+that secret. An answer without a proof is accepted only on a socket file the current user owns, and
+never on a Windows pipe.
 
 The protocol handler preserves request methods, paths, queries, headers, streaming bodies, response
 status, response headers, streaming output, and cancellation. Transport failures reject instead of
 becoming synthetic HTTP responses because a terminal HTTP status permanently closes `EventSource`,
-while a failed fetch lets Chromium reconnect after a solver restart.
+while a failed fetch lets Chromium reconnect after a solver restart. While the latest status poll
+finds the endpoint answering without that proof, the handler forwards nothing and rejects in the
+same way.
 
 Rejected alternatives:
 
@@ -48,4 +53,4 @@ The executable contract is covered at three levels: unit tests pin path selectio
 health decisions, timeout behavior, staging verification, and proxy fidelity; a real Electron test
 hard-kills and relaunches the shell, restarts a real `UiServer`, reloads the renderer twenty times,
 and writes the first-run config; CI repeats that test on macOS arm64, Linux x64/arm64, and Windows
-x64 after staging the host's signed Node 24.19.0 runtime.
+x64 after staging the host's signed Node 24.22.1 runtime.

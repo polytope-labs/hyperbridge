@@ -1,11 +1,10 @@
-const CACHE_NAME = "simplex-shell-v7"
+const CACHE_NAME = "simplex-shell-v8"
 const PRECACHE_URLS = [
 	"./",
 	"./index.html",
 	"./manifest.webmanifest",
 	"./icons/mobile-logo.svg",
-	"./icons/simplex-192.png",
-	"./icons/simplex-512.png",
+	"./icons/favicon.svg",
 ]
 
 self.addEventListener("install", (event) => {
@@ -74,47 +73,6 @@ self.addEventListener("fetch", (event) => {
 				}
 				return response
 			})
-		}),
-	)
-})
-
-self.addEventListener("push", (event) => {
-	let notification = {
-		title: "Simplex alert",
-		body: "Open Simplex for details.",
-		tag: "simplex-alert",
-		url: "./",
-	}
-	try {
-		if (event.data) notification = { ...notification, ...event.data.json() }
-	} catch {
-		// A malformed payload still tells the operator that Simplex needs attention.
-	}
-	event.waitUntil(
-		self.registration.showNotification(notification.title, {
-			body: notification.body,
-			tag: notification.tag,
-			icon: "./icons/simplex-192.png",
-			badge: "./icons/simplex-192.png",
-			data: { url: notification.url },
-		}),
-	)
-})
-
-self.addEventListener("notificationclick", (event) => {
-	event.notification.close()
-	const target = new URL(event.notification.data?.url ?? "./", self.registration.scope).href
-	event.waitUntil(
-		self.clients.matchAll({ type: "window", includeUncontrolled: true }).then(async (windows) => {
-			for (const client of windows) {
-				try {
-					const navigated = await client.navigate(target)
-					if (navigated) return navigated.focus()
-				} catch {
-					// Uncontrolled windows can reject navigation; open a fresh app window below.
-				}
-			}
-			return self.clients.openWindow(target)
 		}),
 	)
 })

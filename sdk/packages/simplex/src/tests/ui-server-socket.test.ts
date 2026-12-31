@@ -1,6 +1,16 @@
 import { describe, it, expect, afterEach, vi } from "vitest"
+import { createHmac } from "node:crypto"
 import { EventEmitter } from "node:events"
-import { existsSync, linkSync, mkdtempSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs"
+import {
+	existsSync,
+	linkSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	statSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs"
 import { request as httpRequest } from "node:http"
 import { createServer as createNetServer, connect as netConnect, createConnection, type Socket } from "node:net"
 import { tmpdir } from "node:os"
@@ -180,7 +190,7 @@ function operatorContext(): OperatorContext & { configPath: string } {
 		bids: data.bids,
 		setPaused: vi.fn(),
 		setLogLevel: vi.fn(),
-		applyAllowlist: vi.fn(),
+		clearAllowlist: vi.fn(),
 		applyRebalancing: vi.fn(),
 		version: "0.0.0-test",
 		startedAt: Date.now(),
@@ -192,9 +202,9 @@ function operatorContext(): OperatorContext & { configPath: string } {
 describe("UiServer Unix socket listen mode", () => {
 	const servers: UiServer[] = []
 
-	function newServer(): { server: UiServer; operator: OperatorContext } {
+	function newServer(dataDir?: string): { server: UiServer; operator: OperatorContext } {
 		const operator = operatorContext()
-		const server = new UiServer({ mode: "operator", operator })
+		const server = new UiServer({ mode: "operator", operator, dataDir })
 		servers.push(server)
 		return { server, operator }
 	}
@@ -262,6 +272,16 @@ describe("UiServer Unix socket listen mode", () => {
 		expect(await tcpRequest(port, "/api/status", "evil.example.com")).toContain("403")
 		expect(await tcpRequest(port, "/api/status", "127.0.0.1.evil.example.com")).toContain("403")
 		expect(await tcpRequest(port, "/api/status", `127.0.0.1:${port}`)).toContain("200")
+	})
+
+	it("does not apply the cross-site rule on a socket", async () => {
+		// The rule reads a header browsers set, and no browser can open a socket, so a
+		// client on one is served whatever it puts there.
+		const socketPath = join(tmpDir(), "ui.sock")
+		const { server } = newServer()
+		await server.start({ socketPath })
+		const res = await socketRequest(socketPath, "/api/status", { headers: { "Sec-Fetch-Site": "cross-site" } })
+		expect(res.status).toBe(200)
 	})
 
 	it("narrows the socket to the owning user and removes it on stop", async () => {
@@ -421,5 +441,198 @@ describe("UiServer Unix socket listen mode", () => {
 		const afterStop = await injectConnection(server)
 		expect(afterStop.delivered).toBe(false)
 		afterStop.client.destroy()
+	})
+
+	// An application that attaches to the socket has to know the process answering
+	// is the one it started, and not another that bound the same path first. The
+	// server writes a secret where only that application and itself can read it,
+	// and answers a nonce with a proof of the secret.
+	describe("proof of the process behind the socket", () => {
+		const NONCE = "nonce_0123456789-AZ"
+		const PLAIN_HEALTH = { status: "ok", mode: "operator", pid: process.pid }
+
+		/** The proof of a nonce under a secret, as the application works it out. */
+		function proofOf(secret: Buffer, nonce: string): string {
+			return createHmac("sha256", secret).update(`simplex-ui-socket-proof:${nonce}`, "utf8").digest("hex")
+		}
+
+		/** What the application works out for itself from the key file and the nonce it sent. */
+		function expectedProof(keyFile: string, nonce: string): string {
+			return proofOf(Buffer.from(readFileSync(keyFile, "utf8").trim(), "hex"), nonce)
+		}
+
+		// The application's own tests hold the same answer for the same secret and
+		// nonce, so neither side can change what is signed without the other.
+		it("works the proof out as the application does", () => {
+			const secret = Buffer.from(Array.from({ length: 32 }, (_, index) => index))
+			expect(proofOf(secret, "AAAAAAAAAAAAAAAA")).toBe(
+				"e4d141968be3a24b4bfdf56d4feee90eb886fed3022f11cd8ecb2dc4567280d0",
+			)
+		})
+
+		async function health(socketPath: string, query = ""): Promise<unknown> {
+			const res = await socketRequest(socketPath, `/health${query}`)
+			expect(res.status).toBe(200)
+			return JSON.parse(res.body)
+		}
+
+		it("answers a nonce on the socket with a proof of the key it wrote", async () => {
+			const dataDir = tmpDir()
+			const keyFile = join(dataDir, "ui-socket.key")
+			const socketPath = join(tmpDir(), "ui.sock")
+			const { server } = newServer(dataDir)
+			await server.start({ socketPath })
+
+			expect(readFileSync(keyFile, "utf8")).toMatch(/^[0-9a-f]{64}\n$/)
+			expect(await health(socketPath, `?nonce=${NONCE}`)).toEqual({
+				...PLAIN_HEALTH,
+				proof: expectedProof(keyFile, NONCE),
+			})
+			// The proof is of the nonce asked, so an answer cannot be kept and replayed.
+			const other = "another-nonce_0123456789"
+			expect(await health(socketPath, `?nonce=${other}`)).toEqual({
+				...PLAIN_HEALTH,
+				proof: expectedProof(keyFile, other),
+			})
+			expect(expectedProof(keyFile, other)).not.toBe(expectedProof(keyFile, NONCE))
+		})
+
+		it("answers as it always has without a well-formed nonce", async () => {
+			const socketPath = join(tmpDir(), "ui.sock")
+			const { server } = newServer(tmpDir())
+			await server.start({ socketPath })
+
+			expect(await health(socketPath)).toEqual(PLAIN_HEALTH)
+			const malformed = [
+				"",
+				"a".repeat(15),
+				"a".repeat(129),
+				"nonce.0123456789abcdef",
+				"nonce%200123456789abcdef",
+				"nonce/0123456789abcdef",
+			]
+			for (const nonce of malformed) {
+				expect({ nonce, health: await health(socketPath, `?nonce=${nonce}`) }).toEqual({
+					nonce,
+					health: PLAIN_HEALTH,
+				})
+			}
+			// The shortest and the longest nonce that are answered.
+			for (const nonce of ["a".repeat(16), "a".repeat(128)]) {
+				expect(await health(socketPath, `?nonce=${nonce}`)).toHaveProperty("proof")
+			}
+			// Only a GET is: the proof is part of the health check and of nothing else.
+			const posted = await socketRequest(socketPath, `/health?nonce=${NONCE}`, { method: "POST", headers: CSRF })
+			expect(JSON.parse(posted.body)).toEqual(PLAIN_HEALTH)
+		})
+
+		it("gives no proof on a port, and writes no key for one", async () => {
+			const dataDir = tmpDir()
+			const { server } = newServer(dataDir)
+			const port = await server.start(0)
+
+			const response = await tcpRequest(port, `/health?nonce=${NONCE}`, `127.0.0.1:${port}`)
+			expect(response).toContain("200 OK")
+			expect(response).toContain('"status":"ok"')
+			expect(response).not.toContain("proof")
+			expect(readdirSync(dataDir)).toEqual([])
+		})
+
+		it("gives no proof to a paired device, which has no key file to check it against", async () => {
+			const socketPath = join(tmpDir(), "ui.sock")
+			const { server } = newServer(tmpDir())
+			await server.start({ socketPath })
+
+			const { client } = await injectConnection(server)
+			client.write(`GET /health?nonce=${NONCE} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n`)
+			const response = await readAll(client)
+			expect(response).toContain("200 OK")
+			expect(response).toContain('"status":"ok"')
+			expect(response).not.toContain("proof")
+		})
+
+		it("writes no key and gives no proof when it is given no data directory", async () => {
+			const socketDir = tmpDir()
+			const socketPath = join(socketDir, "ui.sock")
+			const { server } = newServer()
+			await server.start({ socketPath })
+
+			expect(await health(socketPath, `?nonce=${NONCE}`)).toEqual(PLAIN_HEALTH)
+			expect(readdirSync(socketDir)).toEqual(["ui.sock"])
+		})
+
+		it("keeps the key owner-only, replaces an earlier one and removes it on stop", async () => {
+			const dataDir = tmpDir()
+			const keyFile = join(dataDir, "ui-socket.key")
+			// What a run that was killed leaves behind, here readable by everyone.
+			writeFileSync(keyFile, `${"0".repeat(64)}\n`, { mode: 0o644 })
+			const socketPath = join(tmpDir(), "ui.sock")
+			const { server } = newServer(dataDir)
+			await server.start({ socketPath })
+
+			expect(readFileSync(keyFile, "utf8")).not.toBe(`${"0".repeat(64)}\n`)
+			// A mode means nothing on Windows, where the data directory's ACL is the control.
+			if (process.platform !== "win32") expect((statSync(keyFile).mode & 0o777).toString(8)).toBe("600")
+			// Written to a temporary file and renamed over, and the temporary file is not left behind.
+			expect(readdirSync(dataDir)).toEqual(["ui-socket.key"])
+
+			server.stop()
+			expect(readdirSync(dataDir)).toEqual([])
+		})
+
+		it("leaves the key of the instance serving the socket alone when a second start is refused", async () => {
+			// A named pipe is only found to be taken by the bind itself, so there this is
+			// the other path: see the next test.
+			if (process.platform === "win32") return
+			const dataDir = tmpDir()
+			const keyFile = join(dataDir, "ui-socket.key")
+			const socketPath = join(tmpDir(), "ui.sock")
+			const { server: first } = newServer(dataDir)
+			await first.start({ socketPath })
+			const key = readFileSync(keyFile, "utf8")
+
+			const { server: second } = newServer(dataDir)
+			await expect(second.start({ socketPath })).rejects.toThrow(/already serving/i)
+			second.stop()
+
+			expect(readFileSync(keyFile, "utf8")).toBe(key)
+			expect(await health(socketPath, `?nonce=${NONCE}`)).toEqual({
+				...PLAIN_HEALTH,
+				proof: expectedProof(keyFile, NONCE),
+			})
+		})
+
+		it("puts the key file back as it was when the socket does not come up", async () => {
+			const dataDir = tmpDir()
+			const keyFile = join(dataDir, "ui-socket.key")
+			// Nothing can be bound in a directory that is not there.
+			const socketPath = join(tmpDir(), "missing", "ui.sock")
+
+			const { server: withoutEarlier } = newServer(dataDir)
+			await expect(withoutEarlier.start({ socketPath })).rejects.toThrow()
+			expect(readdirSync(dataDir)).toEqual([])
+
+			// The key of whoever does hold the address is the one that was there.
+			const earlier = `${"1".repeat(64)}\n`
+			writeFileSync(keyFile, earlier, { mode: 0o600 })
+			const { server: withEarlier } = newServer(dataDir)
+			await expect(withEarlier.start({ socketPath })).rejects.toThrow()
+			expect(readFileSync(keyFile, "utf8")).toBe(earlier)
+			expect(readdirSync(dataDir)).toEqual(["ui-socket.key"])
+		})
+
+		it("leaves a key a later run has written when it stops", async () => {
+			const dataDir = tmpDir()
+			const keyFile = join(dataDir, "ui-socket.key")
+			const socketPath = join(tmpDir(), "ui.sock")
+			const { server } = newServer(dataDir)
+			await server.start({ socketPath })
+
+			// A run that started as this one was closing has put its own key in place.
+			const later = `${"2".repeat(64)}\n`
+			writeFileSync(keyFile, later)
+			server.stop()
+			expect(readFileSync(keyFile, "utf8")).toBe(later)
+		})
 	})
 })

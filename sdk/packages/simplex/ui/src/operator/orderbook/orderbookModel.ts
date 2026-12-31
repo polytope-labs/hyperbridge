@@ -10,6 +10,12 @@ export interface DepthLevel extends OrderbookLevel {
 	side: "BID" | "ASK"
 	cumulativeBase: string
 	depthRatio: number
+	/**
+	 * The orderbook's levels this row stands for, best first. More than one once `ladderRows` has
+	 * put together levels that print the same price; `solverCount` is then the fewest solvers
+	 * there can be, since one solver can have orders at several of them.
+	 */
+	levels: OrderbookLevel[]
 }
 
 /** Sort and accumulate with integers: prices and token amounts exceed Number precision. */
@@ -30,14 +36,54 @@ export function depthLevels(levels: OrderbookLevel[], side: "BID" | "ASK"): Dept
 			side,
 			cumulativeBase: cumulative.toString(),
 			depthRatio: total > 0n ? Number((cumulative * 10_000n) / total) / 100 : 0,
+			levels: [level],
 		}
 	})
 }
 
+/**
+ * The ladder's rows: levels that print the same price are one row, at what they hold between
+ * them. The orderbook keeps a level for each chain a price can be filled on, and two prices can
+ * differ by less than the decimals shown. `levels` is one side from `depthLevels`, so the ones
+ * that print alike are next to each other.
+ */
+export function ladderRows(levels: DepthLevel[], decimals: number): DepthLevel[] {
+	const rows: DepthLevel[] = []
+	for (const level of levels) {
+		const row = rows[rows.length - 1]
+		if (!row || formatPrice(row.price, decimals) !== formatPrice(level.price, decimals)) {
+			rows.push(level)
+			continue
+		}
+		rows[rows.length - 1] = {
+			// The row goes by its best level: its id, its price and where it fills first.
+			...row,
+			worstPrice: level.worstPrice,
+			baseSize: sum(row.baseSize, level.baseSize),
+			quoteSize: sum(row.quoteSize, level.quoteSize),
+			orderCount: row.orderCount + level.orderCount,
+			solverCount: Math.max(row.solverCount, level.solverCount),
+			cumulativeBase: level.cumulativeBase,
+			depthRatio: level.depthRatio,
+			levels: [...row.levels, ...level.levels],
+		}
+	}
+	return rows
+}
+
+function sum(left: string, right: string): string {
+	try {
+		return (BigInt(left) + BigInt(right)).toString()
+	} catch {
+		return left
+	}
+}
+
 /** Top-of-book follows filtered levels; the book-wide best prices ignore route filters. */
 export function topOfBook(snapshot: OrderbookSnapshot) {
-	const bids = depthLevels(snapshot.bids, "BID")
-	const asks = depthLevels(snapshot.asks, "ASK")
+	const decimals = priceDecimals(snapshot.granularity)
+	const bids = ladderRows(depthLevels(snapshot.bids, "BID"), decimals)
+	const asks = ladderRows(depthLevels(snapshot.asks, "ASK"), decimals)
 	const bid = bids[0]?.price
 	const ask = asks[0]?.price
 	const both = bid !== undefined && ask !== undefined
@@ -61,7 +107,7 @@ export function topOfBook(snapshot: OrderbookSnapshot) {
 		askLiquidity: snapshot.askLiquidity,
 		bidOrderCount: count(bids),
 		askOrderCount: count(asks),
-		priceDecimals: priceDecimals(snapshot.granularity),
+		priceDecimals: decimals,
 	}
 }
 

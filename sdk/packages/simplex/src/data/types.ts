@@ -229,6 +229,28 @@ export interface OrderSummary {
 	deadline: string
 }
 
+/** A token and how much of it one fill moved, as the fill's log counts it. */
+export interface FillLeg {
+	/** 20-byte token address; the zero address is the chain's native asset. */
+	token: string
+	/** Raw on-chain amount as a decimal string (bigint-safe). */
+	amount: string
+}
+
+/**
+ * What a fill's log reports, leg by leg in the order's own leg order. A fill that settled part
+ * of an order moved less than the order names, and a leg it left alone is there with a zero amount.
+ */
+export interface FillAmounts {
+	/** The escrow released to the filler. */
+	inputs: FillLeg[]
+	/**
+	 * What the fill credited the order with. The filler paid at least this: a bid above the
+	 * order's rate pays the difference on top, which the log does not count.
+	 */
+	outputs: FillLeg[]
+}
+
 export interface ActivityEvent {
 	id: number
 	ts: number
@@ -244,6 +266,11 @@ export interface ActivityEvent {
 	txHash: string | null
 	/** The order this event concerns, when known; null for rebalances and legacy rows. */
 	order: OrderSummary | null
+	/**
+	 * What the log of this filler's fill reports, on a `filled` row. Null on every other row,
+	 * and on a fill recorded before this was kept.
+	 */
+	fill?: FillAmounts | null
 }
 
 export type ActivityInsert = Partial<Omit<ActivityEvent, "id" | "ts" | "type">> & { type: ActivityType }
@@ -481,6 +508,10 @@ export interface LimitOrderFillRecord {
 	amount: string
 	amountIn: string | null
 	filledAt: string
+	/** The swap order the fill settled, and where its log is: what ties the fill to its `filled` event. */
+	commitment: string
+	transactionHash: string | null
+	logIndex: number | null
 }
 
 /**
@@ -546,8 +577,6 @@ export interface LimitOrderStore {
 export interface RuntimeState {
 	/** A pause set by the operator stays set across restarts. */
 	paused?: boolean
-	/** Notification rules, browser subscriptions, and the per-installation VAPID identity. */
-	notifications?: NotificationRuntimeState
 	/** The latest BRIDGE top-up, kept so an open order is resumed or reclaimed after a restart. */
 	bridgeTopUp?: StoredBridgeTopUp
 	/** Per `solver:chainId` (lower-case address), where escrow releases are read from, so none is missed across a restart. */
@@ -713,38 +742,6 @@ export interface TopUpExecutionEvent {
 	selectedSolver?: HexString
 	userOpHash?: HexString
 	txHash?: HexString
-}
-
-export interface NotificationSettings {
-	/** Alert once when aggregate spendable USD-stable liquidity crosses below this value. */
-	lowLiquidityThresholdUsd: number | null
-	/** Alert after this filler completes a swap. */
-	swaps: boolean
-}
-
-/** Transport-safe alert payload shared by Web Push and the native desktop shell. */
-export interface OperatorNotification {
-	title: string
-	body: string
-	tag: string
-	/** Relative dashboard destination to open when the operator clicks the alert. */
-	url: string
-	/** Opaque, short-lived receipt used only to confirm native desktop test delivery. */
-	receiptId?: string
-}
-
-export interface StoredPushSubscription {
-	endpoint: string
-	expirationTime?: number | null
-	keys: { p256dh: string; auth: string }
-}
-
-export interface NotificationRuntimeState {
-	settings: NotificationSettings
-	vapid: { publicKey: string; privateKey: string }
-	subscriptions: StoredPushSubscription[]
-	/** Prevents restart/poll spam while liquidity remains below the configured threshold. */
-	lowLiquidityActive?: boolean
 }
 
 export interface StateStore {

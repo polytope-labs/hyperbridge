@@ -1,5 +1,12 @@
 import { afterEach, describe, expect, it } from "vitest"
-import { addLogSink, configureLogger, getLogger, LoggerContext, type LogSink } from "@/services/Logger"
+import {
+	addLogSink,
+	configureLogger,
+	getAuditLogger,
+	getLogger,
+	LoggerContext,
+	type LogSink,
+} from "@/services/Logger"
 // The service wiring tests at the bottom need the real classes, and importing any
 // of them pulls in @hyperbridge/sdk. That costs ~10s, almost all of it Node
 // resolving the sdk's dependency graph across the pnpm tree. Import them here
@@ -87,6 +94,32 @@ describe("logging", () => {
 		expect(sink.records.map((r) => r.msg)).toEqual(["visible at debug"])
 	})
 
+	it("writes an audit record whatever the level is", () => {
+		const sink = collector()
+		attach(sink)
+		// Handed out before the level moves, like any other logger.
+		const audit = getAuditLogger("ui")
+
+		configureLogger("error")
+		getLogger("ui").warn("hidden at error")
+		audit.info({ device: "phone" }, "kept at error")
+
+		expect(sink.records.map((r) => r.msg)).toEqual(["kept at error"])
+		// At the level it was logged at, under the same tag, to the same sinks.
+		expect(sink.records[0]).toMatchObject({ level: 30, moduleTag: "[ui]", device: "phone" })
+	})
+
+	it("writes no audit record until a sink is registered", () => {
+		const sink = collector()
+		const audit = getAuditLogger("silent-module")
+		audit.info("before any sink")
+		expect(sink.lines).toHaveLength(0)
+
+		attach(sink)
+		audit.info("after the sink")
+		expect(sink.records.map((r) => r.msg)).toEqual(["after the sink"])
+	})
+
 	it("tags records with their module", () => {
 		const sink = collector()
 		attach(sink)
@@ -139,6 +172,22 @@ describe("LoggerContext isolation", () => {
 
 		expect(a.records.map((r) => r.msg)).toEqual(["A debug"])
 		expect(b.lines).toHaveLength(0)
+	})
+
+	it("keeps a context's audit records to its own sinks, at any level it is set to", () => {
+		const a = collector()
+		const b = collector()
+		const ctxA = new LoggerContext({ level: "error", sink: a })
+		const ctxB = new LoggerContext({ sink: b })
+
+		ctxA.audit("ui").info("A audit")
+		ctxA.setLevel("warn")
+		ctxA.audit("ui").info("A audit again")
+
+		expect(a.records.map((r) => r.msg)).toEqual(["A audit", "A audit again"])
+		expect(b.lines).toHaveLength(0)
+		ctxB.audit("ui").info("B audit")
+		expect(b.records.map((r) => r.msg)).toEqual(["B audit"])
 	})
 
 	it("does not write to the process-wide context", () => {

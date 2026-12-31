@@ -17,8 +17,7 @@ import {
 	Tray,
 } from "electron"
 import electronUpdater from "electron-updater"
-import type { OperatorNotification } from "@hyperbridge/simplex"
-import { ensureDaemon, probeHealth, type DaemonLaunch } from "./daemon"
+import { ensureDaemon, probeHealth, type DaemonLaunch, type SolverEndpoint } from "./daemon"
 import { installSessionSecurity, installWebContentsSecurity, rendererWebPreferences } from "./desktop-security"
 import {
 	flushDesktopErrorReports,
@@ -32,7 +31,6 @@ import {
 import { markSessionEnded, markSessionStarted, previousUncleanSession } from "./session-marker"
 import { assertResources, resourcePaths, socketPathFor, userDataOverrideFromArgv } from "./desktop-paths"
 import { latestLogPath, loginItemExecutable, LoginItemController } from "./login-item"
-import { DesktopNotificationClient, desktopNotificationUrl } from "./notification-client"
 import {
 	assertProfileCanBeReset,
 	claimProfile,
@@ -97,7 +95,6 @@ let intentionalStop = false
 /** Set once a reset is confirmed: nothing may start the solver again before the app relaunches. */
 let resetting = false
 let updateCoordinator: UpdateCoordinator | undefined
-let notificationClient: DesktopNotificationClient | undefined
 let vault: DesktopVault | undefined
 let updateStatus: UpdateStatus = { state: "disabled", channel: "stable" }
 
@@ -232,21 +229,6 @@ function notifySolverFailure(status: SolverStatus): void {
 	}
 }
 
-function notifyOperator(notification: OperatorNotification, onShown?: () => void): void {
-	if (!Notification.isSupported()) return
-	try {
-		const nativeNotification = new Notification({ title: notification.title, body: notification.body })
-		nativeNotification.on("click", () => void safeShowWindow(notification.url))
-		nativeNotification.once("show", () => onShown?.())
-		nativeNotification.once("failed", (_event, error) => {
-			console.error(`Simplex could not display its operator notification: ${error}`)
-		})
-		nativeNotification.show()
-	} catch (error) {
-		console.error(`Simplex could not display its operator notification: ${errorMessage(error)}`)
-	}
-}
-
 function onSolverStatusChanged(next: SolverStatus, previous: SolverStatus): void {
 	syncPowerSaveBlocker(next)
 	refreshNativeUi()
@@ -376,7 +358,7 @@ async function restartBundledSolver(): Promise<void> {
 			await sendSolverAction(daemonLaunch.socketPath, "stop")
 			const exited = await waitForSolverExit({
 				pid: status.pid,
-				probe: () => probeHealth(daemonLaunch!.socketPath),
+				probe: () => probeHealth(daemonLaunch!),
 			})
 			if (!exited) throw new Error("The old solver did not finish its graceful shutdown")
 		} catch (error) {
@@ -433,16 +415,16 @@ async function stopAndQuit(): Promise<void> {
 }
 
 /** The profile must not be deleted under a solver that is still using it. */
-async function stopSolverBeforeReset(socketPath: string): Promise<void> {
+async function stopSolverBeforeReset(endpoint: SolverEndpoint): Promise<void> {
 	if (startPromise) await startPromise.catch(() => false)
-	const health = await probeHealth(socketPath)
+	const health = await probeHealth(endpoint)
 	if (health.state === "spawnable") return
 	if (!("mode" in health)) throw new Error(`The solver could not be reached to stop it (${health.detail})`)
 	// Without it, a closed socket is all that says the solver is gone, and the socket closes first.
 	if (!health.pid) throw new Error("The solver did not report its process id, so Simplex cannot tell when it has stopped")
 	intentionalStop = true
-	if (health.state !== "stopping") await sendSolverAction(socketPath, "stop")
-	if (!(await waitForSolverExit({ pid: health.pid, probe: () => probeHealth(socketPath) }))) {
+	if (health.state !== "stopping") await sendSolverAction(endpoint.socketPath, "stop")
+	if (!(await waitForSolverExit({ pid: health.pid, probe: () => probeHealth(endpoint) }))) {
 		throw new Error("The solver has not finished stopping. Try again once it has drained its orders.")
 	}
 }
@@ -488,7 +470,8 @@ async function abandonReset(error: unknown, resume?: { socketPath: string }): Pr
  */
 async function resetConfiguration(): Promise<void> {
 	if (!daemonLaunch || !resetAvailable(resetState())) return
-	const { socketPath } = daemonLaunch
+	const endpoint: SolverEndpoint = { socketPath: daemonLaunch.socketPath, dataDir: daemonLaunch.dataDir }
+	const { socketPath } = endpoint
 	const userData = app.getPath("userData")
 	// Before anything is paused or stopped: a directory the reset refuses is refused here.
 	try {
@@ -516,7 +499,7 @@ async function resetConfiguration(): Promise<void> {
 	refreshNativeUi()
 	// The solver kept bidding while the dialog was open, so what it said about deposits may be out
 	// of date. Bidding is paused before the count is read again, so it cannot rise once more.
-	const settled = await settleBidsHoldingDeposits(socketPath)
+	const settled = await settleBidsHoldingDeposits(endpoint)
 	if (depositsNeedConfirming(shown, settled.count)) {
 		const again = await confirm({
 			...choices,
@@ -540,7 +523,7 @@ async function resetConfiguration(): Promise<void> {
 		}
 	}
 	try {
-		await stopSolverBeforeReset(socketPath)
+		await stopSolverBeforeReset(endpoint)
 	} catch (error) {
 		return abandonReset(error, settled.paused ? { socketPath } : undefined)
 	}
@@ -568,18 +551,13 @@ async function resetConfiguration(): Promise<void> {
 	quitApp()
 }
 
-async function createWindow(notificationPath?: string): Promise<void> {
+async function createWindow(): Promise<void> {
 	if (mainWindow && !mainWindow.isDestroyed()) {
 		const window = mainWindow
 		if (window.isMinimized()) window.restore()
 		window.show()
 		window.focus()
 		await rendererRecovery?.show()
-		if (notificationPath && !window.isDestroyed() && !quitting && !installingUpdate) {
-			void window
-				.loadURL(desktopNotificationUrl(notificationPath))
-				.catch((error) => console.error(`Simplex could not open the notification page: ${errorMessage(error)}`))
-		}
 		return
 	}
 	if (!supervisor) return
@@ -657,19 +635,17 @@ async function createWindow(notificationPath?: string): Promise<void> {
 	})
 	window.once("ready-to-show", () => window.show())
 	refreshNativeUi()
-	await recovery.loadInitial(() =>
-		window.loadURL(notificationPath ? desktopNotificationUrl(notificationPath) : "simplex://local/"),
-	)
+	await recovery.loadInitial(() => window.loadURL("simplex://local/"))
 }
 
-async function showWindow(notificationPath?: string): Promise<void> {
+async function showWindow(): Promise<void> {
 	if (process.platform === "darwin") await app.dock?.show()
-	await createWindow(notificationPath)
+	await createWindow()
 }
 
-async function safeShowWindow(notificationPath?: string): Promise<void> {
+async function safeShowWindow(): Promise<void> {
 	try {
-		await showWindow(notificationPath)
+		await showWindow()
 	} catch (error) {
 		reportActionError("Simplex could not open its window", error)
 	}
@@ -685,6 +661,8 @@ function createTray(): void {
 async function prepareDesktop(): Promise<void> {
 	dataDirectory = app.getPath("userData")
 	const socketPath = socketPathFor(dataDirectory)
+	// The solver keeps its data in this directory, and with it the secret every health probe checks.
+	const endpoint: SolverEndpoint = { socketPath, dataDir: dataDirectory }
 	const resources = resourcePaths({
 		isPackaged: app.isPackaged,
 		resourcesPath: process.resourcesPath,
@@ -711,10 +689,9 @@ async function prepareDesktop(): Promise<void> {
 	}
 	if (process.platform === "darwin") app.dock?.setIcon(applicationIconPath)
 	daemonLaunch = {
+		...endpoint,
 		nodePath: resources.node,
 		solverPath: resources.solver,
-		socketPath,
-		dataDir: dataDirectory,
 		diagnosticsPath: resources.diagnostics,
 		diagnosticLog: recordDesktopDiagnostic,
 	}
@@ -739,17 +716,17 @@ async function prepareDesktop(): Promise<void> {
 		needsRestart: async () => {
 			// A slow or foreign listener must not hide the login screen; prepare()
 			// and start() report it once the user has authenticated.
-			const health = await probeHealth(socketPath)
+			const health = await probeHealth(endpoint)
 			return "mode" in health && !health.configEncrypted
 		},
 		prepare: async (restartAllowed) => {
-			const health = await probeHealth(socketPath)
+			const health = await probeHealth(endpoint)
 			if (health.state === "spawnable" || ("mode" in health && health.configEncrypted)) return
 			if (!("mode" in health)) throw new Error(health.detail)
 			if (!restartAllowed) throw new Error("Confirm the solver restart to protect your existing config")
 			intentionalStop = true
 			if (health.state !== "stopping") await sendSolverAction(socketPath, "stop")
-			if (!(await waitForSolverExit({ pid: health.pid, probe: () => probeHealth(socketPath) }))) {
+			if (!(await waitForSolverExit({ pid: health.pid, probe: () => probeHealth(endpoint) }))) {
 				throw new Error("The solver has not finished stopping. Retry once it has drained its orders.")
 			}
 		},
@@ -770,7 +747,6 @@ async function prepareDesktop(): Promise<void> {
 			}
 		},
 		onUnlocked: () => {
-			notificationClient?.start()
 			updateCoordinator?.start()
 			refreshNativeUi()
 		},
@@ -792,6 +768,8 @@ async function prepareDesktop(): Promise<void> {
 			onSolverStop: () => {
 				intentionalStop = true
 			},
+			solverUnproven: () => supervisor?.endpointUnproven ?? true,
+			proveSolver: async () => (await supervisor?.proveNow()) ?? false,
 		}),
 	)
 	installSessionSecurity(session.defaultSession, rendererReportingOrigin())
@@ -804,20 +782,12 @@ async function prepareDesktop(): Promise<void> {
 	const openedAtLogin = loginItem.wasOpenedAtLogin()
 	if (openedAtLogin && process.platform === "darwin") app.dock?.hide()
 	supervisor = new SolverSupervisor({
-		socketPath,
+		endpoint,
 		intervalMs: STATUS_POLL_INTERVAL_MS,
 		onChange: onSolverStatusChanged,
 	})
 	app.setAboutPanelOptions({ applicationName: "Simplex", applicationVersion: app.getVersion() })
 	createTray()
-	notificationClient = new DesktopNotificationClient({
-		socketPath,
-		onNotification: (notification) => {
-			notifyOperator(notification, () => {
-				if (notification.receiptId) notificationClient?.acknowledge(notification.receiptId)
-			})
-		},
-	})
 	supervisor.start()
 	const updateAuthenticity = updateAuthenticityForInstallation({
 		packaged: app.isPackaged,
@@ -855,7 +825,7 @@ async function prepareDesktop(): Promise<void> {
 				await waitForSolverExit({
 					pid,
 					timeoutMs: Number.POSITIVE_INFINITY,
-					probe: () => probeHealth(socketPath),
+					probe: () => probeHealth(endpoint),
 				})
 			},
 			onChange: (next) => {
@@ -935,7 +905,6 @@ if (!app.requestSingleInstanceLock()) {
 		if (!installingUpdate) {
 			daemonLaunch?.configKey?.fill(0)
 			supervisor?.stop()
-			notificationClient?.stop()
 			updateCoordinator?.dispose()
 		}
 		if (powerSaveBlockerId !== undefined && powerSaveBlocker.isStarted(powerSaveBlockerId)) {

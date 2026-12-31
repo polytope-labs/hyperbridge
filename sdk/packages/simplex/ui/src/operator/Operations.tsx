@@ -1,20 +1,26 @@
 import { useCallback, useEffect, useState } from "react"
 import { api } from "../api"
-import { AddressListEditor } from "../components/AddressListEditor"
 import { OperationLink } from "../components/OperationLink"
 import { OperatorSheet } from "../components/OperatorSheet"
+import { Allowlist, allowlistSize } from "./Allowlist"
 import { Chains } from "./Chains"
 import { RemoteAccess } from "./RemoteAccess"
-import { NotificationSettings } from "./NotificationSettings"
 import { useAction, usePolling } from "../lib/hooks"
 import type { BalanceSnapshot, ConfigDto } from "../types"
 
-export type OperationsPanel = "allowlist" | "chains" | "notifications" | "remote"
+export type OperationsPanel = "allowlist" | "chains" | "remote"
+
+/** What the Operations list says about an allowlist in force. */
+function allowlistMeta(allowlist: NonNullable<ConfigDto["allowlist"]>): string {
+	const size = allowlistSize(allowlist)
+	if (size === 0) return "Fills no orders"
+	return `${size} address${size === 1 ? "" : "es"}`
+}
 
 /**
  * Live configuration tools. Moving funds (Send, Vault treasury) lives on the
- * Wallet page next to the ledger; this page keeps the access policy and the
- * chain set.
+ * Wallet page next to the ledger; this page keeps the chain set and remote
+ * access. The order allowlist is listed only while the config sets one.
  */
 export function Operations(props: {
 	chains: number[]
@@ -27,9 +33,8 @@ export function Operations(props: {
 	onInitialPanelShown?: () => void
 }) {
 	const [config, setConfig] = useState<ConfigDto>()
-	const [allowlist, setAllowlist] = useState<string[]>([])
 	const [panel, setPanel] = useState<OperationsPanel | undefined>(props.initialPanel)
-	const { run: act, message, error } = useAction()
+	const { run: act, error } = useAction()
 	const { initialPanel, onInitialPanelShown } = props
 	useEffect(() => {
 		if (initialPanel) {
@@ -38,11 +43,7 @@ export function Operations(props: {
 		}
 	}, [initialPanel, onInitialPanelShown])
 
-	const load = useCallback(async () => {
-		const configDto = await api.get<ConfigDto>("/api/config")
-		setConfig(configDto)
-		setAllowlist(configDto.allowlistUsers)
-	}, [])
+	const load = useCallback(async () => setConfig(await api.get<ConfigDto>("/api/config")), [])
 	usePolling(useCallback(() => act(load, undefined, "poll"), [act, load]))
 
 	return (
@@ -56,22 +57,10 @@ export function Operations(props: {
 				</div>
 				<div className="operator-tool-list">
 					<OperationLink
-						title="Order allowlist"
-						description="Restrict filling to orders submitted by approved addresses."
-						meta={allowlist.length ? `${allowlist.length} addresses` : "Open to all"}
-						onClick={() => setPanel("allowlist")}
-					/>
-					<OperationLink
 						title="Chains & endpoints"
 						description="Maintain RPC providers and watch-only behaviour."
 						meta={`${props.chains.length} enabled`}
 						onClick={() => setPanel("chains")}
-					/>
-					<OperationLink
-						title="Notifications"
-						description="Alert devices when liquidity is low or a swap completes."
-						meta="Liquidity & swaps"
-						onClick={() => setPanel("notifications")}
 					/>
 					<OperationLink
 						title="Remote access"
@@ -85,6 +74,14 @@ export function Operations(props: {
 						}
 						onClick={() => setPanel("remote")}
 					/>
+					{config?.allowlist ? (
+						<OperationLink
+							title="Order allowlist"
+							description="Simplex only fills orders placed by the addresses on it."
+							meta={allowlistMeta(config.allowlist)}
+							onClick={() => setPanel("allowlist")}
+						/>
+					) : null}
 				</div>
 			</section>
 
@@ -98,39 +95,6 @@ export function Operations(props: {
 					<code>{config.configPath}</code>
 				</section>
 			) : null}
-
-			<OperatorSheet
-				open={panel === "allowlist"}
-				onClose={() => setPanel(undefined)}
-				title="Order allowlist"
-				description="Choose who Simplex is permitted to fill for."
-			>
-				<div className="operator-panel-form">
-					<h2>Allowlist</h2>
-					<p className="hint">
-						Only fill orders placed by these addresses. Changes apply immediately and are saved to the
-						config. An empty list accepts orders from everyone.
-					</p>
-					<AddressListEditor
-						addresses={allowlist}
-						onChange={(users) =>
-							act(async () => {
-								await api.put("/api/allowlist", { users })
-								setAllowlist(users)
-							}, "Allowlist updated")
-						}
-					/>
-				</div>
-			</OperatorSheet>
-
-			<OperatorSheet
-				open={panel === "notifications"}
-				onClose={() => setPanel(undefined)}
-				title="Notifications"
-				description="Choose alert rules and connect this device."
-			>
-				<NotificationSettings />
-			</OperatorSheet>
 
 			<OperatorSheet
 				open={panel === "remote"}
@@ -152,7 +116,15 @@ export function Operations(props: {
 				<Chains balances={props.balances} onBalancesChanged={props.onBalancesChanged} />
 			</OperatorSheet>
 
-			{message && <p className="hint">✓ {message}</p>}
+			<OperatorSheet
+				open={panel === "allowlist"}
+				onClose={() => setPanel(undefined)}
+				title="Order allowlist"
+				description="Who Simplex is permitted to fill for."
+			>
+				<Allowlist allowlist={config?.allowlist} onCleared={load} />
+			</OperatorSheet>
+
 			{error && <p className="error">{error}</p>}
 		</div>
 	)

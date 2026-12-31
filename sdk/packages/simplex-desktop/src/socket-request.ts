@@ -9,6 +9,8 @@ export function socketRequest(
 	method: "GET" | "POST",
 	timeoutMs = 1_000,
 ): Promise<{ status: number; body: string }> {
+	// Failures name the route without its query: a one-time value there would make each message differ.
+	const route = path.split("?")[0]
 	return new Promise((resolve, reject) => {
 		let settled = false
 		const request = httpRequest({
@@ -26,10 +28,10 @@ export function socketRequest(
 		}
 		// An absolute deadline also covers a listener that keeps sending partial data.
 		const timer = setTimeout(
-			() => fail(Object.assign(new Error(`Simplex ${path} request timed out`), { code: "ETIMEDOUT" })),
+			() => fail(Object.assign(new Error(`Simplex ${route} request timed out`), { code: "ETIMEDOUT" })),
 			timeoutMs,
 		)
-		const interrupted = () => fail(new Error(`Simplex ${path} response ended before completion`))
+		const interrupted = () => fail(new Error(`Simplex ${route} response ended before completion`))
 		request.once("error", fail)
 		request.once("close", () => {
 			if (!settled) interrupted()
@@ -46,7 +48,7 @@ export function socketRequest(
 				if (settled) return
 				bytes += chunk.length
 				if (bytes > MAX_RESPONSE_BYTES) {
-					fail(new Error(`Simplex ${path} response exceeded ${MAX_RESPONSE_BYTES} bytes`))
+					fail(new Error(`Simplex ${route} response exceeded ${MAX_RESPONSE_BYTES} bytes`))
 					return
 				}
 				chunks.push(chunk)

@@ -99,6 +99,8 @@ Goal: satisfy all external deficits using the **fewest number of transfers**.
             - Record a transfer `(source = j, dest = i, asset, amount = x)`.
             - If `S[j] == 0`, move to the next surplus chain.
         - Stop when `D[i] == 0`.
+        - Plan no transfer under $1: its gas can cost more than it moves. A surplus or a
+          remaining deficit below that is left as it is.
 
 - Properties:
     - Every transfer either:

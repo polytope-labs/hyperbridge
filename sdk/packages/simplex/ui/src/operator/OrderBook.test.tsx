@@ -123,6 +123,64 @@ describe("order book page", () => {
 	})
 })
 
+describe("order book page, levels that print the same price", () => {
+	it("draws them as one row and reads the orders of every level behind it", async () => {
+		const hair = 79_304_175_661n
+		const book: OrderbookSnapshot = {
+			...snapshot,
+			asks: [
+				{ ...level(1482n), fillChain: "EVM-56", priceBucket: "148200" },
+				// A hair above 1,482, which the orderbook files a bucket up, on another chain.
+				{ ...level(1482n), price: (1482n * e18 + hair).toString(), priceBucket: "148201" },
+			],
+		}
+		const order = (commitment: string, solver: string, fillChain: string, price: bigint) => ({
+			solver,
+			commitment,
+			fillChain,
+			price: price.toString(),
+			advertisedSize: e18.toString(),
+			quotedAmount: e18.toString(),
+			resized: false,
+			expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+			acceptedSources: ["EVM-8453"],
+		})
+		const solver = "0xce319986ca4d5d0893751a628d0db3dc8fc91d62"
+		const get = vi.spyOn(api, "get").mockImplementation(async (path: string) => {
+			if (path.startsWith("/api/orderbook/books")) {
+				return { ...books, chains: [...books.chains, { id: "EVM-56", name: "BNB Chain" }] }
+			}
+			if (path.startsWith("/api/orderbook/level-orders")) {
+				return path.includes("priceBucket=148200")
+					? [order("0xa", solver, "EVM-56", 1482n * e18)]
+					: [order("0xb", solver.toUpperCase().replace("0X", "0x"), "EVM-8453", 1482n * e18 + hair)]
+			}
+			return book
+		})
+		await act(async () => root.render(<OrderBook />))
+		await flush()
+		const asks = element.querySelectorAll<HTMLElement>('[data-side="ASK"].orderbook-level')
+		expect(asks).toHaveLength(1)
+		expect(asks[0].getAttribute("aria-label")).toBe("Sell level 1,482.00, 2 orders. Show solvers and orders")
+		expect(asks[0].textContent).toContain("2.00")
+
+		await act(async () => asks[0].click())
+		await flush()
+		const levelCalls = get.mock.calls.map(([path]) => path).filter((path) => path.includes("/level-orders"))
+		expect(levelCalls).toEqual([
+			"/api/orderbook/level-orders?book=USDC-cNGN&side=ASK&fillChain=EVM-56&priceBucket=148200",
+			"/api/orderbook/level-orders?book=USDC-cNGN&side=ASK&fillChain=EVM-8453&priceBucket=148201",
+		])
+		const dialog = document.querySelector('[role="dialog"]')!
+		expect(dialog.textContent).toContain("Fills on BNB Chain or Base, swaps from any chain")
+		expect(dialog.querySelectorAll(".orderbook-level-order")).toHaveLength(2)
+		expect(dialog.textContent).toContain("2 orders, best price first")
+		// Both orders are one solver's, whatever case its address came in.
+		const stats = [...dialog.querySelectorAll(".orderbook-level-dialog-stats dd")].map((node) => node.textContent)
+		expect(stats).toEqual(["2.00 USDC", "2", "1"])
+	})
+})
+
 describe("order expiry", () => {
 	it("reads in days and hours, then hours and minutes, and says when an order has expired", () => {
 		const now = Date.parse("2026-10-01T00:00:00Z")

@@ -282,7 +282,8 @@ export class SqliteLimitOrderStore implements LimitOrderStore {
 		return this.db
 			.prepare(
 				`SELECT f.id, f.limit_order_id as limitOrderId, o.book, o.base, o.quote, o.side, o.price,
-					f.amount, f.amount_in as amountIn, f.filled_at as filledAt
+					f.amount, f.amount_in as amountIn, f.filled_at as filledAt,
+					f.commitment, f.transaction_hash as transactionHash, f.log_index as logIndex
 				FROM limit_order_fills f JOIN limit_orders o ON o.id = f.limit_order_id
 				ORDER BY f.filled_at, f.id`,
 			)

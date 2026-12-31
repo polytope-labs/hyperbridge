@@ -259,3 +259,52 @@ describe("validateConfig [orderbook]", () => {
 		)
 	})
 })
+
+describe("validateConfig [simplex.tunnel]", () => {
+	const withTunnel = (tunnel: FillerTomlConfig["simplex"]["tunnel"]): FillerTomlConfig => {
+		const config = minimalConfig()
+		config.simplex.tunnel = tunnel
+		return config
+	}
+
+	it("accepts enabled as true or false, or left out", () => {
+		for (const tunnel of [undefined, {}, { enabled: true }, { enabled: false }, { relay: "relay.example:443" }]) {
+			expect(() => validateConfig(withTunnel(tunnel)), JSON.stringify(tunnel)).not.toThrow()
+		}
+	})
+
+	it("refuses an enabled that is not true or false, which would leave remote access off", () => {
+		expect(() => validateConfig(withTunnel({ enabled: "true" as unknown as boolean }))).toThrow(
+			/simplex.tunnel.enabled must be true or false; got the string "true"/,
+		)
+		expect(() => validateConfig(withTunnel({ enabled: "false" as unknown as boolean }))).toThrow(
+			/simplex.tunnel.enabled must be true or false; got the string "false"/,
+		)
+		expect(() => validateConfig(withTunnel({ enabled: 1 as unknown as boolean }))).toThrow(
+			/simplex.tunnel.enabled must be true or false; got 1/,
+		)
+	})
+
+	it("refuses a tunnel that is not a table, which would leave remote access to its default", () => {
+		// `tunnel = false` under [simplex] is a value where the [simplex.tunnel]
+		// table belongs. Nothing is set in it, so the desktop app would turn remote
+		// access on, and under the CLI `tunnel = true` would leave it off.
+		for (const line of ["tunnel = false", "tunnel = true"]) {
+			const config = minimalConfig()
+			Object.assign(config.simplex, parse(line))
+			expect(() => validateConfig(config), line).toThrow(/simplex.tunnel must be a table, .*; got boolean/)
+		}
+		expect(() => validateConfig(withTunnel("off" as never))).toThrow(
+			/simplex.tunnel must be a table, .*; got the string "off"/,
+		)
+		expect(() => validateConfig(withTunnel(0 as never))).toThrow(/simplex.tunnel must be a table, .*; got 0/)
+		// [[simplex.tunnel]], with one bracket too many, is a list of tables.
+		expect(() => validateConfig(withTunnel([{ enabled: true }] as never))).toThrow(
+			/simplex.tunnel must be a table, .*; got an array/,
+		)
+		// A table written on one line is still a table.
+		const inline = minimalConfig()
+		Object.assign(inline.simplex, parse("tunnel = { enabled = false }"))
+		expect(() => validateConfig(inline)).not.toThrow()
+	})
+})

@@ -225,7 +225,7 @@ async function operatorContextFrom(
 		rebalancing: runtime.rebalancingService
 			? { checkTriggers: () => runtime.rebalancingService!.checkRebalanceTriggers() }
 			: undefined,
-		applyAllowlist: (allowlist) => runtime.configService.setAllowlist(allowlist),
+		clearAllowlist: () => runtime.configService.setAllowlist(undefined),
 		applyRebalancing: (rebalancing) => runtime.configService.setRebalancing(rebalancing),
 		vaultPreflight: (vaults) => runtime.vaultPreflight(vaults),
 		rpcUrlFor: (chain) => {
@@ -367,6 +367,7 @@ addRunOptions(program.command("run", { isDefault: true }))
 					return new TunnelService({
 						dataDir: resolveDataDir(options.dataDir),
 						config: config.simplex.tunnel,
+						enabledByDefault: options.remoteAccessDefaultOn,
 						uiTarget: () => ({ host: uiHost, port: uiBoundPort }),
 						// Late-bound: the UI server is built after this, and no channel
 						// can arrive before the tunnel is started, which is later still.
@@ -435,6 +436,8 @@ addRunOptions(program.command("run", { isDefault: true }))
 						configEncrypted: Boolean(protectedStore),
 						version: packageJson.version,
 						uiDistDir: resolveUiDistDir(),
+						// Where the server writes the key it proves itself with on the socket.
+						dataDir: resolveDataDir(options.dataDir),
 					})
 					server.setStartState("starting")
 					uiServer = server
@@ -520,6 +523,8 @@ addRunOptions(program.command("run", { isDefault: true }))
 				configEncrypted: Boolean(protectedStore),
 				version: packageJson.version,
 				uiDistDir: resolveUiDistDir(),
+				// Used only when the wizard is served on a socket, for the key it proves itself with.
+				dataDir: resolveDataDir(options.dataDir),
 				setup: {
 					configPath: outputPath,
 					writeConfigFile: protectedStore?.write,

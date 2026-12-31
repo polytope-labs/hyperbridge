@@ -24,7 +24,7 @@ The sidebar has seven pages:
 - **Analytics** shows what your buys and sells added to your inventory over a period you choose. See [Profitability](/developers/evm/simplex/analytics).
 - **Wallet** sends funds out of the solver wallet, manages the [vault treasury](/developers/evm/simplex/treasury), and lists the wallet's transactions.
 - **Logs** shows everything the solver has logged since it started, with a level picker and a search box. It is hidden on phones.
-- **Operations** holds live settings: the order allowlist, chains and RPC endpoints, notifications, and [remote access](#through-the-remote-access-tunnel).
+- **Operations** holds live settings: chains and RPC endpoints, and [remote access](#through-the-remote-access-tunnel). While the config sets an [allowlist](/developers/evm/simplex/configuration#allowlist), it is listed here too, with a button that clears it.
 
 The status button at the top opens the **Environment** panel. It shows the solver's wallet address, its Hyperbridge account if it has one, its uptime and its config file. Settings you change on the dashboard are saved to that file. Limit orders are not settings, so they are kept in the solver's database instead.
 
@@ -41,11 +41,13 @@ The dashboard is unauthenticated by design — the bind address is the boundary.
 </Callout>
 
 <Callout type="warn">
-    Loopback is machine-local, not user-local. On a shared machine, another OS user can reach the
-    unauthenticated TCP dashboard. On macOS or Linux, use `--ui-socket` in an owner-only directory
-    and forward that socket over SSH, or use the authenticated remote-access tunnel. Simplex Desktop
-    already uses a private socket and opens no TCP listener. A Windows named pipe has a weaker
-    operating-system ACL guarantee; do not treat it as an owner-only boundary from administrators.
+    Loopback is machine-local, not user-local. Under the CLI, anything that can open the dashboard's
+    TCP port can use the whole API, pairing a device for remote access included: on `127.0.0.1` that
+    is every account on the machine, and a wider bind extends it to that network. On macOS or Linux,
+    use `--ui-socket` in an owner-only directory and forward that socket over SSH, or use the
+    authenticated remote-access tunnel. Simplex Desktop already uses a private socket and opens no
+    TCP listener. A Windows named pipe has a weaker operating-system ACL guarantee; do not treat it
+    as an owner-only boundary from administrators.
 </Callout>
 
 ## On the machine running Simplex
@@ -145,24 +147,28 @@ enabled = true
 # relayHostKey = "SHA256:..."                              # pin a self-hosted relay
 ```
 
-It is off unless `enabled = true`, and it only runs once the solver is up — never while the setup wizard holds private keys. A tunnel failure is retried with backoff and never affects filling.
+Under the CLI it is off unless `enabled = true`. The desktop app turns it on by default, and stays off there only when the config has `enabled = false`. It only runs once the solver is up — never while the setup wizard holds private keys. A tunnel failure is retried with backoff and never affects filling.
+
+`enabled` must be `true` or `false`. With anything else, a quoted `"true"` included, the solver does not start: `simplex.tunnel.enabled must be true or false; got the string "true"`.
 
 The relay never sees your dashboard traffic. Your device's SSH session terminates inside Simplex, in an embedded SSH server that accepts only paired device keys and only a port forward to the UI: no shell, no command execution, no other destination. The relay just moves the encrypted bytes between the two.
 
 ### Pairing a device
 
-Open **Operations → Remote access** in the dashboard and turn it on.
+Open **Operations → Remote access** in the dashboard and turn it on. In the desktop app it is already on, and the same switch turns it off.
 
 <figure style={{ display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
 
 ![The Remote access panel, showing the relay connection details and one paired device](./images/remote-access-drawer.png)
 
-<figcaption>The Remote access panel: the tunnel switch, everything an SSH app needs to connect, the paired devices, and the pairing form.</figcaption>
+<figcaption>The Remote access panel: the tunnel switch, the paired devices, and the pairing card.</figcaption>
 </figure>
 
-Create a key in the device's SSH app, then paste its public key with a name — the private key never leaves the device. For apps that cannot generate keys, Simplex can generate the pair and show the private key once, with a QR code. The panel then lists everything the SSH app needs: host, port, username, host key fingerprint, and the local port forward.
+There are two ways to pair, and in both the device makes its own key and its private half never leaves it. Simplex does not generate a device's key.
 
-In the SSH app, save a connection to that host and port, add the local forward, accept the host key after checking it against the fingerprint shown, and open `http://localhost:8686` in the device's browser.
+**Pair device** is for an app that carries its own SSH client. Once the tunnel is connected the panel shows a QR code. The app scans it and pairs the key it made itself under the device's own name, and the device appears in the list as soon as it has. A code works once, for five minutes. Leaving the tab, closing the panel, or hiding or closing the page withdraws it, and a fresh code is shown when you come back. It pairs the first device that scans it, so show it only to the device you are pairing.
+
+**SSH client** is for a separate SSH client. Create an Ed25519 or ECDSA key in the client, then paste its public key with a name. RSA keys are not accepted, and a device that was paired with one can no longer connect: revoke it and pair a new key. The tab lists everything the client needs: host, port, username, host key fingerprint, and the local port forward. Save a connection to that host and port, add the local forward, accept the host key after checking it against the fingerprint shown, and open `http://localhost:8686` in the device's browser.
 
 <Callout type="warn">
     A paired device key opens the whole dashboard, Send and the treasury tools included. Keep it on

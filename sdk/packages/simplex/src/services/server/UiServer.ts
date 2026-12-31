@@ -1,9 +1,9 @@
-import { randomUUID } from "node:crypto"
-import { lstatSync, unlinkSync, type Stats } from "node:fs"
+import { createHash, createHmac, randomBytes } from "node:crypto"
+import { lstatSync, mkdirSync, readFileSync, unlinkSync, type Stats } from "node:fs"
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http"
 import { connect } from "node:net"
 import { tmpdir } from "node:os"
-import { resolve as resolvePath } from "node:path"
+import { join, resolve as resolvePath } from "node:path"
 import type { Duplex } from "node:stream"
 import { formatChainKey, parseChainKey } from "@/config/interpolated-curve"
 import { hyperbridgeBundlerUrl } from "@/config/bundlers"
@@ -21,7 +21,7 @@ import {
 	type VaultToml,
 } from "@/config/filler-toml"
 import { emitFillerToml, writeConfigFileAtomic } from "@/cli/init/emit-toml"
-import { formatUnits, isAddress } from "viem"
+import { formatUnits } from "viem"
 import { validateRpcUrls, type AllowlistConfig } from "@/services/FillerConfigService"
 import { withTimeout, PROBE_TIMEOUT_MS } from "@/cli/init/prompt-utils"
 import type { ActivityRecorder } from "@/data/recorder"
@@ -29,18 +29,20 @@ import type {
 	ActivityEvent,
 	BidStore,
 	LimitOrderFilter,
-	NotificationSettings,
-	OrderLeg,
 	StateStore,
-	StoredPushSubscription,
 } from "@/data/types"
 import { OrderbookRequestError } from "@/orderbook/client"
-import { LimitOrderValidationError, type CreateLimitOrderRequest } from "@/orderbook/limit-orders"
+import {
+	LimitOrderValidationError,
+	orderStoredBefore,
+	type CreateLimitOrderRequest,
+	type PostedLimitOrder,
+} from "@/orderbook/limit-orders"
 import { isProfitPeriod } from "@/orderbook/profitability"
 import type { LimitOrderController } from "@/simplex"
 import type { BalanceProvider } from "../BalanceProvider"
 import type { BridgeTopUp, TopUpPayToken } from "../BridgeTopUp"
-import { getLogger, type LogLevel } from "../Logger"
+import { getAuditLogger, getLogger, type LogLevel } from "../Logger"
 import { PendingOpOnNonceError, SubmittedUnconfirmedError } from "../submission"
 import { DEFAULT_TUNNEL_RELAY, parseRelayAddress, relayKey, type TunnelControls } from "../tunnel/TunnelService"
 import {
@@ -50,13 +52,13 @@ import {
 	isContainerized,
 	hostHeaderAllowed,
 	isTunnelled,
+	deviceOf,
 	markProvenance,
 	provenanceOf,
 	type Provenance,
 } from "./http-util"
 import { matchesLogQuery, type LogQuery, type LogTail } from "./LogStore"
 import { serveStatic } from "./static"
-import { NotificationService, type OperatorNotification, type PushDelivery } from "./NotificationService"
 import {
 	handleSetupRequest,
 	maskToml,
@@ -84,10 +86,11 @@ import {
 	type OrderHistoryDto,
 	type LedgerLeg,
 } from "./dto"
+import { filledTotal, fillLedger, orderLegs } from "./fill-ledger"
 
 const SSE_HEARTBEAT_INTERVAL_MS = 25_000
 
-/** Opens one self-cleaning SSE response shared by activity and native notifications. */
+/** Opens one self-cleaning SSE response. */
 function openSseStream(req: IncomingMessage, res: ServerResponse, clients: Set<ServerResponse>): void {
 	res.writeHead(200, {
 		"Content-Type": "text/event-stream",
@@ -142,7 +145,7 @@ export interface OperatorContext {
 	filler: PauseControl
 	/** `refresh` re-reads every chain now; absent, the snapshot is served as last refreshed. */
 	balances: Pick<BalanceProvider, "getSnapshot" | "on" | "off"> & Partial<Pick<BalanceProvider, "refresh">>
-	/** The running config; runtime edits (curves, allowlist, log level) are persisted back into it at configPath. */
+	/** The running config; runtime edits (curves, log level) are persisted back into it at configPath. */
 	/**
 	 * The running config. Typed as the file shape because `persistConfig`
 	 * regenerates the TOML from it: a `[simplex.signer]` block the binary parsed
@@ -156,7 +159,7 @@ export interface OperatorContext {
 		ActivityRecorder,
 		"recent" | "on" | "off" | "record" | "recordWalletTx" | "walletTxs" | "fills" | "orderHistory"
 	>
-	/** Durable operator state shared by pause and notification preferences. */
+	/** Durable operator state, where a pause is kept. */
 	state: StateStore
 	bids?: Pick<BidStore, "recent" | "stats" | "byCommitments">
 	/** The operator's limit orders. Always present: simplex prices from them. */
@@ -171,6 +174,7 @@ export interface OperatorContext {
 		| "orderbookSnapshot"
 		| "orderbookLevelOrders"
 		| "profitability"
+		| "fillHistory"
 	>
 	/** Persists an operator pause so it survives a restart. */
 	setPaused(paused: boolean): Promise<void>
@@ -194,8 +198,8 @@ export interface OperatorContext {
 		reconfigure(vaults: VaultToml[], sweepIntervalMs?: number): Promise<void>
 	}
 	rebalancing?: { checkTriggers(): Promise<unknown> }
-	/** Applies a new allowlist to the running filler (persistence handled by the server). */
-	applyAllowlist(allowlist: AllowlistConfig | undefined): void
+	/** Drops the order allowlist from the running filler; the next order is checked against none. */
+	clearAllowlist(): void
 	/** Applies rebalancing settings to the running filler; trigger checks read them live. */
 	applyRebalancing(rebalancing: FillerTomlConfig["rebalancing"]): void
 	/** First RPC URL for a running chain (state machine id) — backs the custom-token verify probe. */
@@ -309,6 +313,38 @@ Run <code>pnpm ui:build</code> (or a full <code>pnpm build</code>) and restart.<
  */
 const SUN_PATH_MAX_BYTES = process.platform === "darwin" ? 103 : 107
 
+/** The file in the data directory that holds the secret a server on a socket proves itself with. */
+const UI_SOCKET_KEY_FILENAME = "ui-socket.key"
+
+/** Signed ahead of the caller's nonce, so a proof is good for nothing but this question. */
+const UI_SOCKET_PROOF_CONTEXT = "simplex-ui-socket-proof:"
+
+/** What a nonce may be: long enough not to repeat, bounded so that signing one costs nothing. */
+const UI_SOCKET_NONCE = /^[A-Za-z0-9_-]{16,128}$/
+
+/** What the `requestId` of a limit-order create may be: a name the client makes up for one submission. */
+const CREATE_REQUEST_ID = /^[A-Za-z0-9_-]{8,64}$/
+
+/** How long a create that named itself is remembered once it has been answered. */
+const CREATE_MEMORY_MS = 10 * 60 * 1000
+
+/** One limit-order create that named itself with a `requestId`. */
+interface RememberedCreate {
+	/** What the create came to, shared with every repeat. Pending while it is being handled. */
+	outcome: Promise<PostedLimitOrder>
+	/** When it was answered. Unset while it is being handled. */
+	answeredAt?: number
+}
+
+/** `value` as JSON with each object's keys in order, so the same content reads the same however it was written. */
+function canonicalJson(value: unknown): string {
+	return JSON.stringify(value, (_key, inner: unknown) =>
+		inner !== null && typeof inner === "object" && !Array.isArray(inner)
+			? Object.fromEntries(Object.entries(inner).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
+			: inner,
+	)
+}
+
 /**
  * Windows names a pipe `\\.\pipe\name`, which is not a filesystem path.
  *
@@ -362,6 +398,13 @@ function assertSocketPathFits(path: string): void {
 export class UiServer {
 	private server: Server
 	private logger = getLogger("ui")
+	/**
+	 * For the lines the log level must not hide: what a paired device asked for,
+	 * and a change of the level itself. A device can change the level like any
+	 * other setting, and these are the lines that say what was done from a phone
+	 * its owner no longer holds.
+	 */
+	private audit = getAuditLogger("ui")
 	private mode: UiMode
 	private operator?: OperatorContext
 	private setup?: SetupContext
@@ -374,18 +417,21 @@ export class UiServer {
 	/** Open log tails, each mapped to the unsubscribe that detaches it from the buffer. */
 	private logClients = new Map<ServerResponse, () => void>()
 	private activityListener?: (event: ActivityEvent) => void
-	private notifications?: NotificationService
-	private notificationClients = new Set<ServerResponse>()
-	private notificationListener?: (notification: OperatorNotification) => void
-	private nativeNotificationReceipts = new Map<
-		string,
-		{ resolve: (received: boolean) => void; timer: NodeJS.Timeout }
-	>()
 	private boundLoopback = true
 	/** How connections this server accepted arrived; stamped onto each socket. */
 	private listenProvenance: Provenance = "tcp"
 	/** Set while a Unix socket is bound, so shutdown can take the path back down with it. */
 	private socketPath?: string
+	/**
+	 * Limit-order creates that carried a `requestId`, by that id and a digest of
+	 * their order fields: the ones being handled and the ones that stored an
+	 * order. In memory only, so a restart forgets them.
+	 */
+	private readonly creates = new Map<string, RememberedCreate>()
+	/** Where a server started on a socket keeps the secret it proves itself with; absent, it writes none. */
+	private readonly dataDir?: string
+	/** This run's secret and the file it was written to, from just before the socket is bound until it is taken down. */
+	private socketKey?: { secret: Buffer; path: string }
 	private deps: Required<SetupDeps>
 	/**
 	 * Chain ids aligned with `config.chains` rows. The TOML records no chain id
@@ -395,7 +441,6 @@ export class UiServer {
 	 */
 	private configuredChainIds?: number[]
 	private readonly version: string
-	private readonly notificationAckTimeoutMs: number
 	/** Whether the config file is saved encrypted. The setup wizard tells the operator which it is. */
 	readonly configEncrypted: boolean
 
@@ -407,24 +452,26 @@ export class UiServer {
 		operator?: OperatorContext
 		/** Binary version, required by setup mode before an operator context exists. */
 		version?: string
+		/**
+		 * The filler's data directory. Given, a server started on a socket writes a
+		 * fresh secret to `ui-socket.key` there and answers `/health?nonce=` with a
+		 * proof of it, which is how an application attaching to the socket tells this
+		 * process from another one answering on the same path.
+		 */
+		dataDir?: string
 		/** Test injection for the operator-mode network probes (chain editor, token verify). */
 		deps?: SetupDeps
-		/** Test-only override for how long a native test waits for Electron to confirm it invoked the OS API. */
-		notificationAckTimeoutMs?: number
 	}) {
 		this.mode = opts.mode
 		this.configEncrypted = opts.configEncrypted === true
+		this.dataDir = opts.dataDir
 		this.operator = opts.operator
 		this.setup = opts.setup
 		this.uiDistDir = opts.uiDistDir
 		this.version = opts.version ?? opts.operator?.version ?? "unknown"
-		this.notificationAckTimeoutMs = opts.notificationAckTimeoutMs ?? 5_000
 		this.deps = resolveSetupDeps(opts.deps)
 		if (this.mode === "operator") this.startState = "running"
-		if (this.operator) {
-			this.subscribeActivity()
-			this.subscribeNotifications()
-		}
+		if (this.operator) this.subscribeActivity()
 		this.server = createServer((req, res) => {
 			this.handle(req, res).catch((err) => {
 				this.logger.error({ err }, "Unhandled UI request error")
@@ -488,22 +535,34 @@ export class UiServer {
 			throw new Error("This UI server is already listening; build a second UiServer for a second address")
 		}
 		await this.clearStaleSocket(path)
-		await new Promise<void>((resolve, reject) => {
-			this.server.once("error", reject)
-			this.listenPrivate(path, () => {
-				// Assigned here, not before the bind: these describe how requests on this
-				// server are judged, so they must describe a listener that came up. The
-				// callback runs before the loop can deliver a connection, so nothing is
-				// ever served under the previous values.
-				//
-				// A socket file is reachable by strictly fewer callers than loopback is, so
-				// the loopback branch of the host rule is the right default for anything
-				// that consults it — though `handle` skips that check outright here.
-				this.boundLoopback = true
-				this.listenProvenance = "unix"
-				resolve()
+		// After the check above, so a start that finds another instance serving here
+		// leaves that instance's key alone, and before the bind, so the file is in
+		// place by the time anything can connect.
+		const earlierKey = this.writeSocketKey()
+		try {
+			await new Promise<void>((resolve, reject) => {
+				this.server.once("error", reject)
+				this.listenPrivate(path, () => {
+					// Assigned here, not before the bind: these describe how requests on this
+					// server are judged, so they must describe a listener that came up. The
+					// callback runs before the loop can deliver a connection, so nothing is
+					// ever served under the previous values.
+					//
+					// A socket file is reachable by strictly fewer callers than loopback is, so
+					// the loopback branch of the host rule is the right default for anything
+					// that consults it — though `handle` skips that check outright here.
+					this.boundLoopback = true
+					this.listenProvenance = "unix"
+					resolve()
+				})
 			})
-		})
+		} catch (err) {
+			// The address was not this server's to take. A named pipe is only found to
+			// be held here, by the bind, and its holder wrote the key that was in the
+			// file, so the file goes back to what it held.
+			this.removeSocketKey(earlierKey)
+			throw err
+		}
 		this.socketPath = path
 		try {
 			this.assertSocketIsPrivate(path)
@@ -682,19 +741,6 @@ export class UiServer {
 		}
 		for (const client of this.sseClients) client.end()
 		this.sseClients.clear()
-		if (this.notificationListener && this.notifications) {
-			this.notifications.off("notification", this.notificationListener)
-		}
-		this.notificationListener = undefined
-		this.notifications?.stop()
-		this.notifications = undefined
-		for (const { resolve, timer } of this.nativeNotificationReceipts.values()) {
-			clearTimeout(timer)
-			resolve(false)
-		}
-		this.nativeNotificationReceipts.clear()
-		for (const client of this.notificationClients) client.end()
-		this.notificationClients.clear()
 		for (const [client, unsubscribe] of this.logClients) {
 			unsubscribe()
 			client.end()
@@ -717,9 +763,11 @@ export class UiServer {
 	 * Removes the socket file on the way out, so the next run has nothing to
 	 * recover. `server.close()` unlinks too, but only once it has drained every
 	 * connection; doing it here frees the path the moment we stop serving and
-	 * covers a close that never completes.
+	 * covers a close that never completes. The key written for the socket goes
+	 * with it.
 	 */
 	private unlinkSocket(): void {
+		this.removeSocketKey()
 		const path = this.socketPath
 		if (!path) return
 		this.socketPath = undefined
@@ -733,6 +781,78 @@ export class UiServer {
 		}
 	}
 
+	/**
+	 * Writes this run's secret to `ui-socket.key` in the data directory, and
+	 * returns what the file held before.
+	 *
+	 * A socket path is an address: whatever binds it first answers on it. An
+	 * application that attaches to the path (the desktop app) reads the secret
+	 * from the data directory and asks `/health` for a proof of it, which only the
+	 * process that wrote the file can give. The file is owner-only and renamed
+	 * into place, so a reader never sees part of one, and a start that cannot
+	 * write it fails rather than serve a socket nobody can check.
+	 */
+	private writeSocketKey(): string | undefined {
+		if (!this.dataDir) return undefined
+		const secret = randomBytes(32)
+		const path = join(this.dataDir, UI_SOCKET_KEY_FILENAME)
+		let earlier: string | undefined
+		try {
+			mkdirSync(this.dataDir, { recursive: true })
+			earlier = readFileSync(path, "utf8")
+		} catch {
+			// No earlier file, or none that can be read: there is nothing to put back.
+		}
+		try {
+			writeConfigFileAtomic(path, `${secret.toString("hex")}\n`)
+		} catch (err) {
+			throw new Error(`Could not write the UI socket key to ${path}: ${err instanceof Error ? err.message : err}`)
+		}
+		this.socketKey = { secret, path }
+		return earlier
+	}
+
+	/**
+	 * Takes the key file down with the socket it spoke for, or puts back what it
+	 * held before when the socket never came up. Best effort, and only while the
+	 * file still holds this run's secret: a run started after this one stopped
+	 * listening has written its own there, and that one stays.
+	 */
+	private removeSocketKey(earlier?: string): void {
+		const key = this.socketKey
+		if (!key) return
+		this.socketKey = undefined
+		try {
+			if (readFileSync(key.path, "utf8").trim() !== key.secret.toString("hex")) return
+			if (earlier === undefined) unlinkSync(key.path)
+			else writeConfigFileAtomic(key.path, earlier)
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+				this.logger.debug({ err, path: key.path }, "Could not remove the UI socket key")
+			}
+		}
+	}
+
+	/**
+	 * `{ proof }` for a `GET /health?nonce=` asked on the socket, and nothing for
+	 * any other request, so every other answer is unchanged.
+	 *
+	 * The proof is an HMAC-SHA256 of the caller's nonce under the secret in the
+	 * data directory. It shows the answer comes from the process that wrote that
+	 * file without putting the secret on a socket some other process may be
+	 * answering. Only on the socket: a port and a paired device have no key file
+	 * to check it against.
+	 */
+	private socketProof(req: IncomingMessage, provenance: Provenance | undefined): { proof?: string } {
+		if (provenance !== "unix" || !this.socketKey || req.method !== "GET") return {}
+		const nonce = new URL(req.url ?? "/", "http://localhost").searchParams.get("nonce")
+		if (nonce === null || !UI_SOCKET_NONCE.test(nonce)) return {}
+		const proof = createHmac("sha256", this.socketKey.secret)
+			.update(`${UI_SOCKET_PROOF_CONTEXT}${nonce}`, "utf8")
+			.digest("hex")
+		return { proof }
+	}
+
 	/** Flips a live init-mode server into operator mode; the listener keeps running. */
 	enterOperatorMode(ctx: OperatorContext): void {
 		this.operator = ctx
@@ -740,7 +860,6 @@ export class UiServer {
 		this.startState = "running"
 		this.startError = undefined
 		this.subscribeActivity()
-		this.subscribeNotifications()
 		this.logger.info("Setup complete — UI now in operator mode")
 	}
 
@@ -754,51 +873,6 @@ export class UiServer {
 			}
 		}
 		this.operator.activity.on("event", this.activityListener)
-	}
-
-	/** One alert source feeds native desktop SSE and every stored browser Push subscription. */
-	private subscribeNotifications(): void {
-		if (this.notifications || !this.operator) return
-		this.notifications = new NotificationService(
-			this.operator.state,
-			this.operator.balances,
-			this.operator.activity,
-			this.logger,
-		)
-		this.notificationListener = (notification) => {
-			const frame = `data: ${JSON.stringify(notification)}\n\n`
-			for (const client of this.notificationClients) client.write(frame)
-		}
-		this.notifications.on("notification", this.notificationListener)
-	}
-
-	/** Resolves only when Electron confirms it passed a native test alert to the operating system. */
-	private waitForNativeNotificationReceipt(receiptId: string): Promise<boolean> {
-		return new Promise((resolve) => {
-			const timer = setTimeout(() => {
-				this.nativeNotificationReceipts.delete(receiptId)
-				resolve(false)
-			}, this.notificationAckTimeoutMs)
-			timer.unref()
-			this.nativeNotificationReceipts.set(receiptId, { resolve, timer })
-		})
-	}
-
-	private cancelNativeNotificationReceipt(receiptId: string): void {
-		const pending = this.nativeNotificationReceipts.get(receiptId)
-		if (!pending) return
-		this.nativeNotificationReceipts.delete(receiptId)
-		clearTimeout(pending.timer)
-		pending.resolve(false)
-	}
-
-	private acknowledgeNativeNotification(receiptId: string): boolean {
-		const pending = this.nativeNotificationReceipts.get(receiptId)
-		if (!pending) return false
-		this.nativeNotificationReceipts.delete(receiptId)
-		clearTimeout(pending.timer)
-		pending.resolve(true)
-		return true
 	}
 
 	/** Reported by /api/setup/start-status while save-and-start boots the filler. */
@@ -833,6 +907,23 @@ export class UiServer {
 
 		const provenance = provenanceOf(req.socket)
 
+		// A paired device acts with the operator's privileges from somewhere else, so
+		// each change it asks for is logged against it: which device, which route and
+		// how it was answered. Never the body or a header, which carry keys and
+		// recipients. Registered ahead of the guards so a refused request is logged
+		// too, and on `close`, which fires once whether the answer went out or the
+		// channel dropped first (there is no status then). Written whatever the log
+		// level is: the level is one of the things a device can change.
+		if (provenance === "tunnel" && method !== "GET" && method !== "HEAD") {
+			const device = deviceOf(req.socket)
+			res.once("close", () => {
+				this.audit.info(
+					{ device, method, path, status: res.headersSent ? res.statusCode : undefined },
+					"Change requested from a paired device",
+				)
+			})
+		}
+
 		// DNS-rebinding defense: an attacker page resolving its own domain to
 		// this address becomes same-origin and could drive every endpoint,
 		// including /api/send. A rebound origin always carries its DNS name in
@@ -845,6 +936,28 @@ export class UiServer {
 		// URL's authority), which would make an arbitrary base URL a 403.
 		if (provenance !== "unix" && !hostHeaderAllowed(req.headers.host, this.boundLoopback)) {
 			return sendJson(res, 403, { error: "Host header is not allowed" })
+		}
+
+		// Cross-site defense: a page on another site cannot read this API's answers,
+		// since no CORS headers are ever emitted, but a GET it makes the browser send
+		// still runs here, and some start work: a balance refresh, a trigger check.
+		// A browser says where a request comes from in Sec-Fetch-Site, so on the API
+		// anything other than this UI's own pages (`same-origin`) or the address bar
+		// (`none`) is refused. A client that sends no such header (an app, curl, the
+		// desktop shell) is unaffected.
+		//
+		// Only the API: static paths and /health stay open, or a link to the
+		// dashboard from another site would be refused. And not on a Unix socket,
+		// which no browser can open.
+		const fetchSite = req.headers["sec-fetch-site"]
+		if (
+			provenance !== "unix" &&
+			path.startsWith("/api/") &&
+			fetchSite !== undefined &&
+			fetchSite !== "same-origin" &&
+			fetchSite !== "none"
+		) {
+			return sendJson(res, 403, { error: "Cross-site requests are not allowed" })
 		}
 
 		// CSRF hygiene: a cross-origin page can't set this header without a
@@ -872,6 +985,7 @@ export class UiServer {
 				...(this.configEncrypted ? { configEncrypted: true } : {}),
 				// The web UI reads this before it sends any error report.
 				...(errorReportingDisabled(process.env[ERROR_REPORTING_ENV]) ? { errorReporting: false } : {}),
+				...this.socketProof(req, provenance),
 			})
 		}
 
@@ -1021,147 +1135,6 @@ export class UiServer {
 			return sendJson(res, 200, balances.getSnapshot())
 		}
 
-		if (path === "/api/notifications") {
-			if (this.mode !== "operator" || !this.notifications)
-				return sendJson(res, 409, { error: "Filler is not running" })
-			if (method === "GET") {
-				try {
-					return sendJson(res, 200, await this.notifications.status())
-				} catch (err) {
-					return sendJson(res, 503, {
-						error: `Notifications are temporarily unavailable: ${err instanceof Error ? err.message : String(err)}`,
-					})
-				}
-			}
-			if (method !== "PUT") return sendJson(res, 405, { error: "Method not allowed" })
-			let body: Partial<NotificationSettings>
-			try {
-				body = JSON.parse(await readBody(req)) as Partial<NotificationSettings>
-			} catch {
-				return sendJson(res, 400, { error: "Invalid JSON body" })
-			}
-			const threshold = body.lowLiquidityThresholdUsd
-			if (
-				threshold !== null &&
-				(typeof threshold !== "number" || !Number.isFinite(threshold) || threshold <= 0)
-			) {
-				return sendJson(res, 400, { error: "lowLiquidityThresholdUsd must be a positive number or null" })
-			}
-			if (typeof body.swaps !== "boolean") return sendJson(res, 400, { error: "swaps must be a boolean" })
-			try {
-				return sendJson(
-					res,
-					200,
-					await this.notifications.updateSettings({ lowLiquidityThresholdUsd: threshold, swaps: body.swaps }),
-				)
-			} catch (err) {
-				return sendJson(res, 503, {
-					error: `Notifications are temporarily unavailable: ${err instanceof Error ? err.message : String(err)}`,
-				})
-			}
-		}
-
-		if (path === "/api/notifications/subscription") {
-			if (this.mode !== "operator" || !this.notifications)
-				return sendJson(res, 409, { error: "Filler is not running" })
-			if (method !== "POST" && method !== "DELETE") return sendJson(res, 405, { error: "Method not allowed" })
-			let body: StoredPushSubscription | { endpoint?: unknown }
-			try {
-				body = JSON.parse(await readBody(req)) as StoredPushSubscription | { endpoint?: unknown }
-			} catch {
-				return sendJson(res, 400, { error: "Invalid JSON body" })
-			}
-			try {
-				if (method === "DELETE") {
-					if (typeof body.endpoint !== "string") return sendJson(res, 400, { error: "endpoint is required" })
-					return sendJson(res, 200, await this.notifications.unsubscribe(body.endpoint))
-				}
-				return sendJson(res, 200, await this.notifications.subscribe(body as StoredPushSubscription))
-			} catch (err) {
-				const message = err instanceof Error ? err.message : String(err)
-				return sendJson(res, message === "Invalid push subscription" ? 400 : 503, { error: message })
-			}
-		}
-
-		if (path === "/api/notifications/test") {
-			if (this.mode !== "operator" || !this.notifications)
-				return sendJson(res, 409, { error: "Filler is not running" })
-			if (method !== "POST") return sendJson(res, 405, { error: "Method not allowed" })
-			try {
-				const raw = await readBody(req)
-				const body = raw ? (JSON.parse(raw) as { endpoint?: unknown; native?: unknown }) : {}
-				if (body.endpoint !== undefined && typeof body.endpoint !== "string") {
-					return sendJson(res, 400, { error: "endpoint must be a string" })
-				}
-				if (body.native !== undefined && typeof body.native !== "boolean") {
-					return sendJson(res, 400, { error: "native must be a boolean" })
-				}
-				const endpoint = body.endpoint as string | undefined
-				const native = body.native === true
-				if ((endpoint ? 1 : 0) + (native ? 1 : 0) !== 1) {
-					return sendJson(res, 400, {
-						error: "Select exactly one browser endpoint or the native desktop client",
-					})
-				}
-				const nativeClients = native ? this.notificationClients.size : 0
-				if (native && nativeClients === 0) {
-					return sendJson(res, 409, { error: "No connected notification device was found", nativeClients })
-				}
-				const receiptId = native ? randomUUID() : undefined
-				const nativeReceipt = receiptId ? this.waitForNativeNotificationReceipt(receiptId) : undefined
-				let delivery: PushDelivery
-				try {
-					delivery = await this.notifications.test({ endpoint, native, push: !native, receiptId })
-				} catch (err) {
-					if (receiptId) this.cancelNativeNotificationReceipt(receiptId)
-					return sendJson(res, 503, {
-						error: `Notifications are temporarily unavailable: ${err instanceof Error ? err.message : String(err)}`,
-					})
-				}
-				const nativeReceived = nativeReceipt && (await nativeReceipt) ? 1 : 0
-				if (delivery.pushSent + nativeReceived === 0) {
-					return sendJson(res, delivery.pushFailed > 0 ? 502 : 409, {
-						error:
-							delivery.pushFailed > 0
-								? "The notification service could not deliver to this device"
-								: endpoint
-									? "This browser is no longer subscribed"
-									: "The desktop app did not confirm displaying the notification",
-						...delivery,
-						nativeClients,
-						nativeReceived,
-					})
-				}
-				return sendJson(res, 200, { sent: true, ...delivery, nativeClients, nativeReceived })
-			} catch (err) {
-				return sendJson(res, 400, { error: err instanceof Error ? err.message : "Invalid JSON body" })
-			}
-		}
-
-		if (path === "/api/notifications/receipt") {
-			if (this.mode !== "operator" || !this.notifications)
-				return sendJson(res, 409, { error: "Filler is not running" })
-			if (method !== "POST") return sendJson(res, 405, { error: "Method not allowed" })
-			try {
-				const body = JSON.parse(await readBody(req)) as { receiptId?: unknown }
-				if (typeof body.receiptId !== "string") return sendJson(res, 400, { error: "receiptId is required" })
-				if (!this.acknowledgeNativeNotification(body.receiptId)) {
-					return sendJson(res, 404, { error: "Notification receipt was not found" })
-				}
-				return sendJson(res, 204, {})
-			} catch (err) {
-				return sendJson(res, 400, { error: err instanceof Error ? err.message : "Invalid JSON body" })
-			}
-		}
-
-		if (path === "/api/notifications/stream") {
-			if (this.mode !== "operator" || !this.notifications)
-				return sendJson(res, 409, { error: "Filler is not running" })
-			if (method !== "GET") return sendJson(res, 405, { error: "Method not allowed" })
-			openSseStream(req, res, this.notificationClients)
-			return
-		}
-
 		if (path === "/api/activity/orders") {
 			if (this.mode !== "operator") return sendJson(res, 409, { error: "Filler is not running" })
 			if (method !== "GET") return sendJson(res, 405, { error: "Method not allowed" })
@@ -1178,7 +1151,11 @@ export class UiServer {
 			const page = Math.max(1, Number(params.get("page") ?? 1) || 1)
 			const pageSize = Math.min(Math.max(Number(params.get("pageSize") ?? 20) || 20, 1), 100)
 			const activity = this.operator!.activity
-			const [history, newest] = await Promise.all([activity.orderHistory(page, pageSize), activity.recent(100)])
+			const [history, newest, settled] = await Promise.all([
+				activity.orderHistory(page, pageSize),
+				activity.recent(100),
+				this.operator!.limitOrders.fillHistory(),
+			])
 			const commitments = history.orders.map((order) => order.orderId)
 			const bids = this.operator!.bids ? await this.operator!.bids.byCommitments(commitments) : []
 			const bidsByOrder = new Map<string, typeof bids>()
@@ -1192,7 +1169,11 @@ export class UiServer {
 				pageSize: history.pageSize,
 				total: history.total,
 				network: runningNetwork(this.operator!.chains),
-				orders: history.orders.map((order) => ({ ...order, bids: bidsByOrder.get(order.orderId) ?? [] })),
+				orders: history.orders.map((order) => ({
+					...order,
+					bids: bidsByOrder.get(order.orderId) ?? [],
+					filled: filledTotal(order.events, settled),
+				})),
 				other: newest.filter((event) => event.orderId === null),
 			}
 			return sendJson(res, 200, dto)
@@ -1204,7 +1185,12 @@ export class UiServer {
 			const params = new URL(req.url ?? "/", "http://localhost").searchParams
 			const limit = Math.min(Math.max(Number(params.get("limit") ?? 100), 1), 500)
 			const activity = this.operator!.activity
-			const [walletTxs, fillTxs] = await Promise.all([activity.walletTxs(limit), activity.fills(limit)])
+			const [walletTxs, fillTxs, settled] = await Promise.all([
+				activity.walletTxs(limit),
+				activity.fills(limit),
+				this.operator!.limitOrders.fillHistory(),
+			])
+			const fillLegs = fillLedger(fillTxs, settled)
 			const chainRegistry = new ChainConfigService({})
 			const vaultLabel = (chainId: number | null, address: string | null): string | null => {
 				if (chainId === null || !address) return null
@@ -1221,41 +1207,36 @@ export class UiServer {
 				symbol && amount
 					? { symbol, amount, decimals: null, icon: vault ? underlyingOf(symbol) : symbol, vault }
 					: null
-			const orderLeg = (leg: OrderLeg | undefined): LedgerLeg | null =>
-				leg
-					? {
-							symbol: leg.symbol ?? leg.token,
-							amount: leg.amount,
-							decimals: leg.decimals,
-							icon: leg.symbol ?? "",
-							vault: false,
-						}
-					: null
 			const txs: WalletTxDto[] = [
 				...walletTxs.map(({ tokenIn, amountIn, ...tx }) => {
 					const vaultTx = tx.kind === "sweep" || tx.kind === "redeem"
 					return {
 						...tx,
 						id: `wallet-${tx.id}`,
+						orderId: null,
 						label: vaultTx ? vaultLabel(tx.chainId, tx.to) : null,
 						in: legOf(tokenIn, amountIn, tx.kind === "sweep"),
 						out: legOf(tx.token, tx.amount, tx.kind === "redeem"),
 					}
 				}),
-				...fillTxs.map((event) => ({
-					id: `fill-${event.id}`,
-					ts: event.ts,
-					kind: "fill" as const,
-					chainId: event.chainId,
-					token: null,
-					amount: null,
-					to: null,
-					txHash: event.txHash as string,
-					sponsored: null,
-					label: null,
-					in: orderLeg(event.order?.inputs[0]),
-					out: orderLeg(event.order?.outputs[0]),
-				})),
+				// What each fill moved, not the size of its order: a fill that settled part of
+				// an order moved less than the order names.
+				...fillTxs.flatMap((event) =>
+					(fillLegs.get(event.id) ?? [orderLegs(event)]).map((legs, position) => ({
+						id: position === 0 ? `fill-${event.id}` : `fill-${event.id}-${position}`,
+						ts: event.ts,
+						kind: "fill" as const,
+						chainId: event.chainId,
+						token: null,
+						amount: null,
+						to: null,
+						txHash: event.txHash as string,
+						orderId: event.orderId,
+						sponsored: null,
+						label: null,
+						...legs,
+					})),
+				),
 			]
 				.sort((a, b) => b.ts - a.ts)
 				.slice(0, limit)
@@ -1291,15 +1272,21 @@ export class UiServer {
 				toml: maskToml(op.config),
 				logLevel: op.config.simplex.logging ?? "info",
 				vaultConfigured: Boolean(op.vault),
-				allowlistUsers: op.config.allowlist?.users ?? [],
 				vaults: op.config.vault?.vaults ?? [],
 				sendTokens: this.sendTokenOptions(op),
 				knownVaults: this.knownVaultCatalog(op),
 				tunnel: op.tunnel
 					? { enabled: op.tunnel.status().enabled, devices: op.tunnel.status().devices.length }
 					: undefined,
+				allowlist: allowlistInForce(op.config.allowlist),
 			}
 			return sendJson(res, 200, configDto)
+		}
+
+		if (path === "/api/allowlist") {
+			if (this.mode !== "operator") return sendJson(res, 409, { error: "Filler is not running" })
+			if (method !== "DELETE") return sendJson(res, 405, { error: "Method not allowed" })
+			return this.handleAllowlistClear(req, res)
 		}
 
 		if (path === "/api/chains/enable-fills") {
@@ -1343,12 +1330,6 @@ export class UiServer {
 			if (method !== "GET") return sendJson(res, 405, { error: "Method not allowed" })
 			if (!this.operator!.logs) return sendJson(res, 409, { error: LOGS_UNAVAILABLE })
 			return await this.streamLogs(req, res)
-		}
-
-		if (path === "/api/allowlist") {
-			if (this.mode !== "operator") return sendJson(res, 409, { error: "Filler is not running" })
-			if (method !== "PUT") return sendJson(res, 405, { error: "Method not allowed" })
-			return this.handleAllowlist(req, res)
 		}
 
 		if (path === "/api/bridge-top-up" || path.startsWith("/api/bridge-top-up/")) {
@@ -1413,6 +1394,36 @@ export class UiServer {
 			return sendJson(res, 405, { error: "Method not allowed" })
 		}
 
+		if (path === "/api/tunnel/pairing") {
+			if (this.mode !== "operator") return sendJson(res, 409, { error: "Filler is not running" })
+			const tunnel = this.operator!.tunnel
+			if (!tunnel) return sendJson(res, 404, { error: "Remote access is not available in this filler" })
+			if (method === "DELETE") {
+				// Another dashboard may have replaced the caller's code with one it is showing, so
+				// the request says which code it means, and any other is left standing.
+				const named = new URL(req.url ?? "/", "http://localhost").searchParams.get("expiresAt") ?? ""
+				const expiresAt = Number(named)
+				// Digits and nothing else, since `Number` reads an empty value as 0.
+				if (!/^\d+$/.test(named) || !Number.isSafeInteger(expiresAt)) {
+					return sendJson(res, 400, { error: "expiresAt must name the pairing code to withdraw" })
+				}
+				return sendJson(res, 200, { cancelled: tunnel.cancelPairing(expiresAt) })
+			}
+			if (method !== "POST") return sendJson(res, 405, { error: "Method not allowed" })
+			// A code names the port the relay leased, so there is none to give before
+			// the tunnel is up. That is the tunnel's state, not a mistake in the request.
+			if (tunnel.status().state !== "connected") {
+				return sendJson(res, 409, {
+					error: "Remote access is not connected yet. Turn it on and wait for it to connect.",
+				})
+			}
+			try {
+				return sendJson(res, 201, tunnel.offerPairing())
+			} catch (err) {
+				return sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) })
+			}
+		}
+
 		if (path === "/api/tunnel/devices" || path === "/api/tunnel/devices/revoke") {
 			if (this.mode !== "operator") return sendJson(res, 409, { error: "Filler is not running" })
 			if (method !== "POST") return sendJson(res, 405, { error: "Method not allowed" })
@@ -1427,8 +1438,10 @@ export class UiServer {
 			if (path === "/api/tunnel/devices") {
 				if (typeof body.label !== "string" || !body.label.trim())
 					return sendJson(res, 400, { error: "label is required" })
-				if (body.publicKey !== undefined && typeof body.publicKey !== "string") {
-					return sendJson(res, 400, { error: "publicKey must be a string" })
+				// The device's own public key, always: Simplex does not make a device's
+				// key pair, so a private key is never generated, shown or sent from here.
+				if (typeof body.publicKey !== "string" || !body.publicKey.trim()) {
+					return sendJson(res, 400, { error: "publicKey is required" })
 				}
 				try {
 					return sendJson(res, 201, tunnel.addDevice(body.label, body.publicKey))
@@ -1461,7 +1474,7 @@ export class UiServer {
 			}
 			if (!this.operator) return sendJson(res, 409, { error: "Filler is not running" })
 			this.beginStopping()
-			this.logger.warn("Graceful stop requested from the UI")
+			this.logger.warn({ device: deviceOf(req.socket) }, "Graceful stop requested from the UI")
 			sendJson(res, 202, { stopping: true })
 			// Let the response flush before draining the filler and exiting.
 			setTimeout(() => void this.operator!.stop(), 100)
@@ -1514,7 +1527,8 @@ export class UiServer {
 	/**
 	 * Runs one limit-order operation and maps its failures onto status codes: an
 	 * operator mistake is a 400, an orderbook that could not be reached is a 502,
-	 * and an operation resolving null is a 404.
+	 * and an operation resolving null is a 404. A create that stored its order and then failed to
+	 * post it is a 202 with that order, which reconciliation posts later.
 	 */
 	private async handleLimitOrders(res: ServerResponse, run: () => Promise<unknown>): Promise<void> {
 		try {
@@ -1522,6 +1536,13 @@ export class UiServer {
 			if (payload === null || payload === undefined) return sendJson(res, 404, { error: "Not found" })
 			return sendJson(res, 200, payload)
 		} catch (err) {
+			const order = orderStoredBefore(err)
+			if (order) {
+				this.logger.warn({ id: order.id, err }, "Limit order stored, but it could not be posted yet")
+				const message = err instanceof Error ? err.message : String(err)
+				const result = { kind: "failed", code: "REQUEST_FAILED", message, retryable: true } as const
+				return sendJson(res, 202, { order, result } satisfies PostedLimitOrder)
+			}
 			if (err instanceof LimitOrderValidationError) return sendJson(res, 400, { error: err.message })
 			if (err instanceof OrderbookRequestError) return sendJson(res, 502, { error: err.message })
 			throw err
@@ -1535,7 +1556,63 @@ export class UiServer {
 		} catch {
 			return sendJson(res, 400, { error: "Invalid JSON body" })
 		}
-		return this.handleLimitOrders(res, () => this.operator!.limitOrders.create(body))
+		const requestId = (body as { requestId?: unknown } | null)?.requestId
+		if (requestId === undefined) {
+			return this.handleLimitOrders(res, () => this.operator!.limitOrders.create(body))
+		}
+		if (typeof requestId !== "string" || !CREATE_REQUEST_ID.test(requestId)) {
+			return sendJson(res, 400, {
+				error: "requestId must be 8 to 64 characters, each a letter, a digit, '_' or '-'",
+			})
+		}
+		// The id names the request and is no part of the order.
+		const { requestId: _named, ...order } = body as CreateLimitOrderRequest & { requestId: string }
+		return this.handleLimitOrders(res, () => this.createOnce(requestId, order))
+	}
+
+	/**
+	 * Runs one create under its `requestId`, or answers with what the earlier
+	 * create under that id came to.
+	 *
+	 * A create is not safe to send twice: each one stores an order, and both rest
+	 * on the same balance. A client that cannot tell whether its request arrived
+	 * names it and sends it again, and the repeat gets the first one's answer and
+	 * stores nothing. A repeat that arrives while the first is being handled waits
+	 * for it.
+	 *
+	 * A create is remembered when it stored an order, whatever became of the
+	 * posting, and for ten minutes from its answer. One that stored nothing is
+	 * forgotten, so a request that was refused can be corrected and sent again
+	 * under the same id. The id with other order fields is another order: it runs,
+	 * and is remembered beside the first.
+	 */
+	private createOnce(requestId: string, order: CreateLimitOrderRequest): Promise<PostedLimitOrder> {
+		// A digest of the fields, so that what is kept does not grow with the body.
+		const key = `${requestId}:${createHash("sha256").update(canonicalJson(order)).digest("hex")}`
+		const earlier = this.creates.get(key)
+		if (earlier && (earlier.answeredAt === undefined || Date.now() - earlier.answeredAt < CREATE_MEMORY_MS)) {
+			this.logger.info({ requestId }, "Limit order create sent again; answering with the first one's result")
+			return earlier.outcome
+		}
+
+		// Only what has lapsed is dropped, however many there are: forgetting one sooner would let its
+		// repeat store a second order. Each stands for an order in the store, which holds far more.
+		for (const [held, { answeredAt }] of this.creates) {
+			if (answeredAt !== undefined && Date.now() - answeredAt >= CREATE_MEMORY_MS) this.creates.delete(held)
+		}
+		const outcome = this.operator!.limitOrders.create(order)
+		const remembered: RememberedCreate = { outcome }
+		this.creates.set(key, remembered)
+		const answered = (stored: boolean) => {
+			remembered.answeredAt = Date.now()
+			if (!stored && this.creates.get(key) === remembered) this.creates.delete(key)
+		}
+		outcome.then(
+			() => answered(true),
+			// A create that failed has still stored its order when the failure came after the row was written.
+			(err) => answered(orderStoredBefore(err) !== undefined),
+		)
+		return outcome
 	}
 
 	/**
@@ -1622,7 +1699,7 @@ export class UiServer {
 		} catch (err) {
 			return sendJson(res, 409, { error: err instanceof Error ? err.message : String(err) })
 		}
-		this.logger.info({ chainId }, "Fills enabled by operator")
+		this.logger.info({ chainId, device: deviceOf(req.socket) }, "Fills enabled by operator")
 		return sendJson(res, 200, op.balances.refresh ? await op.balances.refresh() : op.balances.getSnapshot())
 	}
 
@@ -1719,7 +1796,7 @@ export class UiServer {
 		}
 		this.configuredChainIds = chainIds
 		const persisted = this.persistConfig()
-		this.logger.warn({ chains: chainIds, removed }, "Chain set updated by operator")
+		this.logger.warn({ chains: chainIds, removed, device: deviceOf(req.socket) }, "Chain set updated by operator")
 		return sendJson(res, 200, { applied: false, restartNeeded: true, persisted, chains: chainIds, removed })
 	}
 
@@ -1803,6 +1880,30 @@ export class UiServer {
 		return sendJson(res, 200, { ...tunnel.status(), persisted })
 	}
 
+	/**
+	 * DELETE /api/allowlist. The dashboard does not edit the allowlist, but it can take
+	 * one away: Simplex Desktop encrypts its config, so there an allowlist cannot be
+	 * removed by editing the file.
+	 */
+	private handleAllowlistClear(req: IncomingMessage, res: ServerResponse): void {
+		const op = this.operator!
+		const inForce = allowlistInForce(op.config.allowlist)
+		if (!inForce) return sendJson(res, 200, { cleared: false })
+		// Written whatever the log level is: from here on the solver fills for everyone.
+		this.audit.warn(
+			{
+				users: inForce.users.length,
+				sources: Object.keys(inForce.bySource).length,
+				device: deviceOf(req.socket),
+			},
+			"Order allowlist cleared from the UI",
+		)
+		op.clearAllowlist()
+		op.config.allowlist = undefined
+		const persisted = this.persistConfig()
+		return sendJson(res, 200, { cleared: true, persisted })
+	}
+
 	private async handleLogLevel(req: IncomingMessage, res: ServerResponse): Promise<void> {
 		let body: { level?: string }
 		try {
@@ -1814,10 +1915,13 @@ export class UiServer {
 		if (!level || !(LOG_LEVELS as readonly string[]).includes(level)) {
 			return sendJson(res, 400, { error: `level must be one of ${LOG_LEVELS.join(", ")}` })
 		}
+		// Said before the level moves, and whatever it is or is about to be: under
+		// either this could be one of the lines left out, and it is the one that
+		// says why the log goes quiet from here on.
+		this.audit.warn({ level, device: deviceOf(req.socket) }, "Log level changed from the UI")
 		this.operator!.setLogLevel(level as LogLevel)
 		this.operator!.config.simplex.logging = level
 		const persisted = this.persistConfig()
-		this.logger.warn({ level }, "Log level changed from the UI")
 		return sendJson(res, 200, { level, persisted })
 	}
 
@@ -1996,13 +2100,19 @@ export class UiServer {
 				const params = parse(body)
 				if (typeof params === "string") return sendJson(res, 400, { error: params })
 				const state = await topUp.start(params)
-				this.logger.warn({ ...params, id: state.id }, "BRIDGE top-up started from the UI")
+				this.logger.warn(
+					{ ...params, id: state.id, device: deviceOf(req.socket) },
+					"BRIDGE top-up started from the UI",
+				)
 				return sendJson(res, 200, state)
 			}
 			if (path === "/api/bridge-top-up/reclaim") {
 				if (method !== "POST") return sendJson(res, 405, { error: "Method not allowed" })
 				const state = await topUp.reclaim()
-				this.logger.warn({ id: state.id }, "BRIDGE top-up reclaim started from the UI")
+				this.logger.warn(
+					{ id: state.id, device: deviceOf(req.socket) },
+					"BRIDGE top-up reclaim started from the UI",
+				)
 				return sendJson(res, 200, state)
 			}
 			return sendJson(res, 404, { error: "Not found" })
@@ -2031,6 +2141,8 @@ export class UiServer {
 		}
 		// Narrowed here, once, because the closure below loses the narrowing of `body`.
 		const { chain, token, amount, to } = { chain: body.chain, token: body.token, amount: body.amount, to: body.to }
+		// Written last on each line below, so a `device` in the body cannot stand in for it.
+		const device = deviceOf(req.socket)
 		const recordSend = async (txHash: string, sponsored: boolean) => {
 			const symbol =
 				(this.sendTokenOptions(op)[chain] ?? []).find(
@@ -2057,7 +2169,7 @@ export class UiServer {
 				amount: body.amount,
 				to: body.to as `0x${string}`,
 			})
-			this.logger.warn({ ...body, ...result }, "Operator send submitted from the UI")
+			this.logger.warn({ ...body, ...result, device }, "Operator send submitted from the UI")
 			await recordSend(result.txHash, result.sponsored)
 			return sendJson(res, 200, result)
 		} catch (err) {
@@ -2065,7 +2177,10 @@ export class UiServer {
 				// Nothing new was sent: the bundler holds an earlier op from this wallet on the
 				// nonce and refused this one. That op may still land, so this is pending rather
 				// than a failure, and the message tells the operator to wait instead of retrying.
-				this.logger.warn({ ...body }, "Operator send refused: an earlier sponsored op is still pending")
+				this.logger.warn(
+					{ ...body, device },
+					"Operator send refused: an earlier sponsored op is still pending",
+				)
 				return sendJson(res, 202, {
 					pending: true,
 					sponsored: true,
@@ -2079,7 +2194,7 @@ export class UiServer {
 				const submission = err.submission
 				const sponsored = submission.kind === "userOp"
 				const hash = sponsored ? submission.userOpHash : submission.txHash
-				this.logger.warn({ ...body, sponsored, hash }, "Operator send submitted but not confirmed")
+				this.logger.warn({ ...body, sponsored, hash, device }, "Operator send submitted but not confirmed")
 				// A native tx has a hash from the moment the node accepted it, so it is recorded
 				// like a confirmed send. A sponsored UserOp has none until it lands (WalletTx.txHash
 				// is required), so it gets no row.
@@ -2137,6 +2252,10 @@ export class UiServer {
 				...(body.sweepIntervalMs ? { sweepIntervalMs: body.sweepIntervalMs } : {}),
 			}
 			const persisted = this.persistConfig()
+			this.logger.warn(
+				{ vaultCount: body.vaults.length, device: deviceOf(req.socket) },
+				"Vault treasury saved from the UI for the next start",
+			)
 			return sendJson(res, 200, { applied: false, restartNeeded: true, persisted })
 		}
 
@@ -2152,7 +2271,10 @@ export class UiServer {
 				? { vaults: body.vaults, ...(body.sweepIntervalMs ? { sweepIntervalMs: body.sweepIntervalMs } : {}) }
 				: undefined
 		const persisted = this.persistConfig()
-		this.logger.warn({ vaultCount: body.vaults.length }, "Vault treasury updated from the UI")
+		this.logger.warn(
+			{ vaultCount: body.vaults.length, device: deviceOf(req.socket) },
+			"Vault treasury updated from the UI",
+		)
 		return sendJson(res, 200, { applied: true, restartNeeded: false, persisted })
 	}
 
@@ -2191,40 +2313,22 @@ export class UiServer {
 		const persisted = this.persistConfig()
 		// The trigger loop only runs when rebalancing was configured at boot.
 		const applied = Boolean(op.rebalancing)
-		this.logger.warn({ trigger, chains: entries.length }, "Rebalancing settings updated from the UI")
+		this.logger.warn(
+			{ trigger, chains: entries.length, device: deviceOf(req.socket) },
+			"Rebalancing settings updated from the UI",
+		)
 		return sendJson(res, 200, { applied, restartNeeded: !applied, persisted })
 	}
+}
 
-	private async handleAllowlist(req: IncomingMessage, res: ServerResponse): Promise<void> {
-		let body: { users?: string[] }
-		try {
-			body = JSON.parse(await readBody(req))
-		} catch {
-			return sendJson(res, 400, { error: "Invalid JSON body" })
-		}
-		if (!Array.isArray(body.users)) {
-			return sendJson(res, 400, { error: "Provide users as an array (empty to accept all users)" })
-		}
-		const users = body.users.map((u) => String(u).trim()).filter(Boolean)
-		const invalid = users.find((u) => !isAddress(u))
-		if (invalid) {
-			return sendJson(res, 400, { error: `Invalid address: ${invalid}` })
-		}
-
-		const op = this.operator!
-		// An empty list means "no allowlist" (accept everyone) — a present-but-empty
-		// allowlist would reject every order.
-		const bySource = op.config.allowlist?.bySource
-		const allowlist: AllowlistConfig | undefined =
-			users.length > 0 || (bySource && Object.keys(bySource).length > 0)
-				? { ...(users.length > 0 ? { users } : {}), ...(bySource ? { bySource } : {}) }
-				: undefined
-		op.applyAllowlist(allowlist)
-		op.config.allowlist = allowlist
-		const persisted = this.persistConfig()
-		this.logger.warn({ userCount: users.length }, "Allowlist updated from the UI")
-		return sendJson(res, 200, { users, persisted })
-	}
+/**
+ * The allowlist the filler is holding orders to, or undefined when it holds them to
+ * none. Read the way `FillerConfigService` reads it: a list that is set is in force
+ * even when it is empty, and then it leaves no user to fill for.
+ */
+function allowlistInForce(allowlist: AllowlistConfig | undefined): ConfigDto["allowlist"] {
+	if (!allowlist?.users && !allowlist?.bySource) return undefined
+	return { users: allowlist.users ?? [], bySource: allowlist.bySource ?? {} }
 }
 
 /** Catalog label for a chain id, falling back to the bare id for unlisted chains. */

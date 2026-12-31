@@ -1,7 +1,12 @@
 import { describe, expect, it, vi } from "vitest"
 import type { HexString } from "@hyperbridge/sdk"
 import { OrderbookRequestError } from "@/orderbook/client"
-import { initialOrderNonce, LimitOrderValidationError, type CreateLimitOrderRequest } from "@/orderbook/limit-orders"
+import {
+	initialOrderNonce,
+	LimitOrderValidationError,
+	orderStoredBefore,
+	type CreateLimitOrderRequest,
+} from "@/orderbook/limit-orders"
 import type { CancelOrderResult } from "@/orderbook/types"
 import type { DelegationService } from "@/services/DelegationService"
 import {
@@ -228,6 +233,95 @@ describe("LimitOrderService.create validation", () => {
 		await rejects({ amountIn: "0" }, /amountIn must be greater than zero/)
 		await rejects({ amountOut: "1.5e3" }, /amountOut must be an amount in whole tokens/)
 		await rejects({ amountOut: "0.0000000000000000001" }, /more than 18 decimal places/)
+	})
+})
+
+describe("what a create that fails leaves behind", () => {
+	/** Lets a test take the fill chain's EntryPoint away, or break the op builder. */
+	function internalsOf(service: unknown) {
+		return service as {
+			configService: { getEntryPointAddress: () => HexString | undefined }
+			contractService: { prepareLimitOrderUserOp: () => Promise<never> }
+		}
+	}
+
+	it("refuses a fill chain with no EntryPoint before anything is stored or delegated", async () => {
+		// The posting is signed for the EntryPoint, so this is found out when the order is
+		// posted at the latest. Refused there, the operator is told no and the order exists.
+		const client = fakeClient([])
+		const setupDelegation = vi.fn(async () => true)
+		const { service, store } = makeService(client, undefined, {}, undefined, undefined, {
+			isDelegated: async () => true,
+			setupDelegation,
+		} as unknown as DelegationService)
+		internalsOf(service).configService.getEntryPointAddress = () => undefined
+
+		const refusal = await service.create(REQUEST).catch((err: unknown) => err)
+
+		expect(refusal).toBeInstanceOf(LimitOrderValidationError)
+		expect((refusal as Error).message).toBe(`No EntryPoint is configured for ${CHAIN}`)
+		expect(await store.list()).toEqual([])
+		expect(client.submitted).toEqual([])
+		expect(setupDelegation).not.toHaveBeenCalled()
+		expect(orderStoredBefore(refusal)).toBeUndefined()
+	})
+
+	it("still stores a same-asset order there, which is never posted and signs for none", async () => {
+		const { service } = makeService(fakeClient([]))
+		internalsOf(service).configService.getEntryPointAddress = () => undefined
+
+		const { order, result } = await service.create({ ...REQUEST, tokenOut: "USDC", amountOut: "999" })
+
+		expect(result).toEqual({ kind: "unposted" })
+		expect(order.status).toBe("open")
+	})
+
+	it("refuses amounts whose rate rounds to zero before anything is stored", async () => {
+		// 1,000 cNGN for 10^22 USDC is a tenth of the smallest rate there is. The op
+		// builder refuses a zero rate, which is after the row would have been written.
+		const client = fakeClient([])
+		const { service, store } = makeService(client)
+
+		const refusal = await service
+			.create({ ...REQUEST, amountIn: `1${"0".repeat(22)}`, amountOut: "1000" })
+			.catch((err: unknown) => err)
+
+		expect(refusal).toBeInstanceOf(LimitOrderValidationError)
+		expect((refusal as Error).message).toMatch(/rate they imply rounds to zero/)
+		expect(await store.list()).toEqual([])
+		expect(client.submitted).toEqual([])
+
+		// A same-asset order is never signed, but no fill can be priced at a zero rate either.
+		const unpriceable = await service
+			.create({ ...REQUEST, tokenOut: "USDC", amountIn: `1${"0".repeat(22)}`, amountOut: "1000" })
+			.catch((err: unknown) => err)
+
+		expect(unpriceable).toBeInstanceOf(LimitOrderValidationError)
+		expect((unpriceable as Error).message).toMatch(/rate they imply rounds to zero/)
+		expect(await store.list()).toEqual([])
+	})
+
+	it("marks a failure that comes after the row is written with the order it left", async () => {
+		// Nothing refuses a request once its row exists, but the posting can still fail:
+		// a signer that does not answer. The order stays to be posted again, and whoever
+		// would send the request again can read that off the error.
+		const client = fakeClient([])
+		const { service, store } = makeService(client)
+		const unanswered = new Error("the signer did not answer")
+		internalsOf(service).contractService.prepareLimitOrderUserOp = async () => {
+			throw unanswered
+		}
+
+		const failure = await service.create(REQUEST).catch((err: unknown) => err)
+
+		expect(failure).toBe(unanswered)
+		const left = await store.list()
+		expect(left).toHaveLength(1)
+		expect(left[0]).toMatchObject({ status: "open", commitment: null })
+		expect(orderStoredBefore(failure)).toEqual(left[0])
+		// An error from anywhere else says nothing of the kind.
+		expect(orderStoredBefore(new Error("the signer did not answer"))).toBeUndefined()
+		expect(orderStoredBefore("the signer did not answer")).toBeUndefined()
 	})
 })
 
@@ -958,6 +1052,35 @@ describe("reposting when the old entry will not come down", () => {
 		expect(client.submitted).toEqual(["0x00"])
 	})
 
+	it("leaves an order to a posting of it that is already under way", async () => {
+		const client = fakeClient([
+			{ kind: "accepted", order: postedOrder({ commitment: "0xa1" }), surfaced: true },
+			{ kind: "accepted", order: postedOrder({ commitment: "0xa2" }), surfaced: true },
+		])
+		const { service, store } = makeService(client)
+		const { order } = await service.create(REQUEST)
+
+		// A fill's resize has the old entry down and is waiting on the orderbook to take the new one.
+		const submit = client.submitOrder
+		let asked = false
+		let answer = () => {}
+		client.submitOrder = (userOp) =>
+			new Promise((resolve) => {
+				client.submitOrder = submit
+				asked = true
+				answer = () => resolve(submit(userOp))
+			})
+		const resizing = settleFill(service, order.id, 500_000n * ONE)
+		await vi.waitFor(() => expect(asked).toBe(true))
+
+		// A second repost alongside it would put up an entry of its own.
+		expect(await service.repost(order)).toMatchObject({ status: "resizing", commitment: "0xa1" })
+		answer()
+		await resizing
+		expect(client.submitted).toEqual(["0x00", "0x01"])
+		expect(await store.get(order.id)).toMatchObject({ status: "open", commitment: "0xa2" })
+	})
+
 	it.each(["filled", "cancelled", "expired", "rejected"] as const)(
 		"leaves a row that went %s while the old entry was coming down",
 		async (status) => {
@@ -986,6 +1109,143 @@ describe("reposting when the old entry will not come down", () => {
 
 		expect(await service.repost(created.order)).toBeNull()
 		expect((await store.get(created.order.id))?.status).toBe("cancelled")
+	})
+
+	describe("after a fill lowered what is left", () => {
+		const filledDown = async () => {
+			const posting = (commitment: HexString, whole: bigint) =>
+				postedOrder({ commitment, quotedAmount: (whole * ONE).toString() })
+			const first = posting("0xa1", 1_500_000n)
+			const second = posting("0xa2", 1_000_000n)
+			const client = fakeClient(
+				[
+					{ kind: "accepted", order: first, surfaced: true },
+					{ kind: "accepted", order: second, surfaced: true },
+				],
+				[{ kind: "failed", message: "connect ECONNREFUSED" }],
+			)
+			const { service, store } = makeService(client)
+			const paid: bigint[] = []
+			const contracts = (service as any).contractService
+			const prepare = contracts.prepareLimitOrderUserOp
+			contracts.prepareLimitOrderUserOp = async (params: { orderNonce: bigint; outputAmount: bigint }) => {
+				paid.push(params.outputAmount)
+				return prepare(params)
+			}
+			const { order } = await service.create(REQUEST)
+			client.entries = [first]
+			await settleFill(service, order.id, 500_000n * ONE)
+			return { client, service, store, id: order.id, paid, second }
+		}
+
+		it("is put right by the next reconciliation, at the new size, once", async () => {
+			const { client, service, store, id, paid, second } = await filledDown()
+			// The withdrawal failed, so the old entry is still up at the size before the fill.
+			expect(await store.get(id)).toMatchObject({
+				status: "open",
+				commitment: "0xa1",
+				remaining: (1_000_000n * ONE).toString(),
+			})
+			expect(client.submitted).toEqual(["0x00"])
+
+			expect(await service.reconcile()).toEqual({ cancelled: 0, reposted: 1, underFunded: 0 })
+			expect(paid).toEqual([1_500_000n * ONE, 1_000_000n * ONE])
+			expect(await store.get(id)).toMatchObject({ status: "open", commitment: "0xa2", lastError: null })
+
+			client.entries = [second]
+			expect(await service.reconcile()).toEqual({ cancelled: 0, reposted: 0, underFunded: 0 })
+			expect(client.submitted).toHaveLength(2)
+		})
+
+		it("is not counted as reposted while the old entry still will not come down", async () => {
+			const { client, service, store, id } = await filledDown()
+			client.cancelOrder = async () => ({ kind: "failed", message: "connect ECONNREFUSED" })
+
+			expect(await service.reconcile()).toMatchObject({ reposted: 0 })
+			expect(client.submitted).toEqual(["0x00"])
+			expect(await store.get(id)).toMatchObject({ status: "open", commitment: "0xa1" })
+		})
+
+		it("is left to a repost in flight, and taken over once that one must have died", async () => {
+			const { client, service, store, id } = await filledDown()
+			await store.setStatus(id, "resizing")
+
+			expect(await service.reconcile()).toMatchObject({ reposted: 0 })
+			expect(client.submitted).toEqual(["0x00"])
+
+			const later = new Date(Date.now() + 10 * 60 * 1000)
+			expect(await service.reconcile(later)).toMatchObject({ reposted: 1 })
+			expect(await store.get(id)).toMatchObject({ status: "open", commitment: "0xa2" })
+		})
+
+		it("is taken over from a dead repost while the orderbook reports the entry under-funded", async () => {
+			vi.useFakeTimers({ toFake: ["Date"] })
+			try {
+				const { client, service, store, id } = await filledDown()
+				await store.setStatus(id, "resizing")
+				client.entries = [{ ...client.entries[0], resized: true, advertisedSize: "1" }]
+
+				// Passes a minute apart, each on the clock the row is stamped with.
+				for (let pass = 0; pass < 2; pass++) {
+					expect(await service.reconcile()).toEqual({ cancelled: 0, reposted: 0, underFunded: 0 })
+					vi.setSystemTime(Date.now() + 61_000)
+				}
+				expect(client.submitted).toEqual(["0x00"])
+
+				expect(await service.reconcile()).toMatchObject({ reposted: 1 })
+				expect(await store.get(id)).toMatchObject({ status: "open", commitment: "0xa2" })
+			} finally {
+				vi.useRealTimers()
+			}
+		})
+
+		it("is left to a resize still signing its withdrawal, however long that takes", async () => {
+			// A remote signer has no deadline, so a resize can hold the row long past the grace
+			// period and still go on to post. Taken over meanwhile, the order would end up with
+			// two entries and a row that records one of them.
+			const first = postedOrder({ commitment: "0xa1", quotedAmount: (1_500_000n * ONE).toString() })
+			const second = postedOrder({ commitment: "0xa2", quotedAmount: (1_000_000n * ONE).toString() })
+			const client = fakeClient([
+				{ kind: "accepted", order: first, surfaced: true },
+				{ kind: "accepted", order: second, surfaced: true },
+			])
+			const { service, store } = makeService(client)
+			const { order } = await service.create(REQUEST)
+			client.entries = [first]
+
+			// The next signature, which is the one on the resize's withdrawal, waits to be released.
+			const signer = (service as any).signer
+			const signTypedData = signer.signTypedData
+			let signing = false
+			let sign = () => {}
+			signer.signTypedData = (payload: unknown) =>
+				new Promise((resolve) => {
+					signer.signTypedData = signTypedData
+					signing = true
+					sign = () => resolve(signTypedData(payload))
+				})
+			const resizing = settleFill(service, order.id, 500_000n * ONE)
+			await vi.waitFor(() => expect(signing).toBe(true))
+
+			const later = new Date(Date.now() + 10 * 60 * 1000)
+			expect(await service.reconcile(later)).toEqual({ cancelled: 0, reposted: 0, underFunded: 0 })
+			expect(client.submitted).toEqual(["0x00"])
+
+			sign()
+			await resizing
+			expect(client.submitted).toEqual(["0x00", "0x01"])
+			expect(await store.get(order.id)).toMatchObject({ status: "open", commitment: "0xa2", orderNonce: "1" })
+		})
+
+		it("is left up while the chain has no EntryPoint to sign a new one for", async () => {
+			const { client, service, store, id } = await filledDown()
+			const cancel = vi.spyOn(client, "cancelOrder")
+			;(service as any).configService.getEntryPointAddress = () => undefined
+
+			expect(await service.reconcile()).toMatchObject({ reposted: 0 })
+			expect(cancel).not.toHaveBeenCalled()
+			expect(await store.get(id)).toMatchObject({ status: "open", commitment: "0xa1" })
+		})
 	})
 })
 

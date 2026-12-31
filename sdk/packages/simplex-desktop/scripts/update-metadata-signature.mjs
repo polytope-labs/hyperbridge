@@ -83,9 +83,6 @@ function assertTag(tag) {
  *
  * Installers of earlier releases trust the list they were built with, so a release that changes the
  * list is signed with a key that is on both the old list and the new one.
- *
- * The list must also hold a second, different key. Installers built with a single key cannot be
- * moved to another one if that key is lost or stolen, so no release is signed without a spare.
  */
 function trustedSigningKey(signingKey, publicKeys) {
 	const privateKey = parseUpdateSigningKey(signingKey)
@@ -94,16 +91,10 @@ function trustedSigningKey(signingKey, publicKeys) {
 	if (!trusted.some((key) => key.equals(own))) {
 		throw new Error("SIMPLEX_UPDATE_SIGNING_KEY is not the pair of a trusted release public key")
 	}
-	if (!trusted.some((key) => !key.equals(own))) {
-		throw new Error("The release public keys must hold a spare key beside the one that signs releases")
-	}
 	return privateKey
 }
 
-/**
- * Fails unless the signing key is the pair of a trusted public key, the list holds a spare beside
- * it, and the key makes a signature its public half accepts.
- */
+/** Fails unless the signing key is the pair of a trusted public key and makes a signature that key accepts. */
 export function checkUpdateSigningKey({
 	signingKey = process.env.SIMPLEX_UPDATE_SIGNING_KEY,
 	publicKeys = committedUpdatePublicKeys(),
@@ -114,10 +105,7 @@ export function checkUpdateSigningKey({
 	}
 }
 
-/**
- * Writes `<name>.yml.sig` beside every channel file, signed with a key the installers trust. Fails
- * when the installers trust no spare key beside it.
- */
+/** Writes `<name>.yml.sig` beside every channel file, signed with a key the installers trust. */
 export async function signUpdateMetadata(
 	directory,
 	tag,

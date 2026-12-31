@@ -74,8 +74,7 @@ remove the SmartScreen warning on an unsigned installer.
 - The trusted public keys are the `publicKeys` list in `src/update-metadata-key.json`, each as
   base64 DER SubjectPublicKeyInfo. The app bundles the list and accepts a signature from any key on
   it.
-- The list must hold a spare beside the key that signs releases: `sign` and `check-key` fail
-  without one. The list holds one key today, so no release can be signed until a spare is added.
+- The list holds one key, with no spare.
 - The private key that signs releases is the `SIMPLEX_UPDATE_SIGNING_KEY` secret of the
   `simplex-desktop-release` environment, as base64 DER PKCS#8. It must be the pair of a key on the
   list.
@@ -99,18 +98,13 @@ signing key to `<file>`. The same script signs with `sign <directory> <tag>`, ch
 An installed app trusts the keys it was built with and no others, so a release reaches it only when
 that release is signed with one of those keys.
 
-A spare key on the list, with its private half kept offline, is what makes a lost or stolen signing
-key replaceable. It helps only the installs that were built with it, so it belongs in the first
-release that ships:
+- A signing key that is still held, such as a stolen one, is replaced over two releases: one signed
+  with it whose list holds the new key, then releases signed with the new key. An install keeps
+  trusting the old key until it has installed a release whose list leaves it out.
+- A lost signing key cannot be replaced, because the list holds no spare. Every install then has to
+  be reinstalled by hand with a build that trusts a new key, on every platform. Keep the signing
+  key backed up.
 
-1. Put the spare's private half in the secret.
-2. On the list, replace the lost or stolen key with a newly generated spare.
-3. Release. Every install accepts that release, because the old spare signed it, and stops trusting
-   the removed key once it has installed it.
-
-An install keeps trusting a stolen key until it has installed such a release.
-
-The app looks only at the newest release of its channel. An install that never installed a release
-signed with the old spare therefore loses its updates at the following replacement: the newest
-release is then signed with a key it does not know, and it has to be reinstalled by hand. The same
-holds for every install when the only key on a list is lost.
+The app looks only at the newest release of its channel. An install that skips the release that
+introduced a key therefore loses its updates once releases are signed with that key, and has to be
+reinstalled by hand.

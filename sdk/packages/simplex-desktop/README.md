@@ -392,19 +392,17 @@ private key that signs releases as a secret in the same `simplex-desktop-release
 
 On a release only the `sign-metadata` job reads this secret. It runs after the release assets are
 assembled and checked in a job without secrets, installs no dependencies, pins its actions to
-commits, and fails unless the secret is the pair of a committed public key and the list holds a
-spare beside it. A credentialed manual dispatch checks the secret the same way without signing a
-release.
+commits, and fails unless the secret is the pair of a committed public key. A credentialed manual
+dispatch checks the secret the same way without signing a release.
 
 An installed app trusts the keys it was built with and no others, so a release reaches it only when
-it is signed with one of those keys. Keep two keys on the list: the one in the secret, and a spare
-whose private half is stored offline. `node scripts/update-metadata-signature.mjs generate
-<signing-key-file>` creates a pair. The spare helps only the installs built with it, so add it
-before the first release ships. If the signing key is lost or stolen, put the spare in the secret,
-replace the lost key on the list with a newly generated spare, and release: every install accepts
-that release and stops trusting the removed key once it has installed it. An install that skips
-that release loses its updates at the following replacement, because the app looks only at the
-newest release, and has to be reinstalled by hand.
+it is signed with one of those keys. The list holds one key and there is no spare, so keep the
+signing key backed up. If it is lost, no existing install can be updated: each has to be reinstalled
+by hand with a build that trusts a new key. A key that is still held, such as a stolen one, can be
+replaced. `node scripts/update-metadata-signature.mjs generate <signing-key-file>` creates a pair;
+sign one release with the old key whose list holds the new one, then sign with the new key. An
+install that skips that release has to be reinstalled by hand, because the app looks only at the
+newest release.
 
 Configure the `simplex-desktop-release` environment to allow only the `main` branch and tags matching
 `simplex-desktop-v*`, and require release-maintainer approval. Unsigned builds use a separate,
@@ -422,7 +420,7 @@ the corresponding environment secrets (and variables if the Azure resource ident
 manual dispatch, and revoke the old certificate, API key, or service-principal secret only after both
 native signature jobs and clean-machine installation checks pass. Never reuse or move an existing release
 tag. These steps do not apply to `SIMPLEX_UPDATE_SIGNING_KEY`: a key that installed apps do not already
-trust stops their updates, so replace it only with the spare, as described above.
+trust stops their updates, so replace it only as described above.
 
 Apple Developer Program enrollment, creation of the Developer ID certificate and App Store Connect
 key, and creation of the Azure Trusted Signing account/profile are operational prerequisites. Download

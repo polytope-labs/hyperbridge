@@ -171,6 +171,7 @@ function baseOperator(overrides: Partial<OperatorContext> = {}): TestOperator {
 		limitOrders: {
 			list: async () => ({ orders: [] }),
 			get: async () => null,
+			fillHistory: async () => [],
 			create: async () => {
 				throw new Error("not wired for this test")
 			},
@@ -1021,6 +1022,192 @@ describe("UiServer (operator mode)", () => {
 			txHash: "0xf1",
 			orderId: "0xorder",
 		})
+	})
+
+	it("says what the solver's fills of an order moved in all, for the order history", async () => {
+		const e18 = (whole: string) => `${whole}${"0".repeat(18)}`
+		const settlement = (id: number, commitment: string, transactionHash: string, paid: string, taken: string) => ({
+			id,
+			limitOrderId: "limit-1",
+			book: "USDT-cNGN",
+			base: "USDT",
+			quote: "cNGN",
+			side: "BID" as const,
+			price: e18("1480"),
+			amount: paid,
+			amountIn: taken,
+			filledAt: "2026-12-31 16:42:41",
+			commitment,
+			transactionHash,
+			logIndex: id,
+		})
+		const settled = [
+			settlement(1, "0xtwice", "0xf1", e18("1480"), e18("1")),
+			settlement(2, "0xtwice", "0xf2", e18("2960"), e18("2")),
+			settlement(3, "0xmixed", "0xf3", e18("1480"), e18("1")),
+		]
+		const { base, operator } = await startServer({
+			limitOrders: { fillHistory: async () => settled } as unknown as OperatorContext["limitOrders"],
+		})
+		const activity = operator.data.activity
+		const [usdt, cngn] = [`0x${"a1".repeat(20)}`, `0x${"a3".repeat(20)}`]
+		const order = {
+			user: `0x${"01".repeat(20)}`,
+			source: "EVM-56",
+			destination: "EVM-8453",
+			placedTxHash: null,
+			referrer: null,
+			inputs: [{ token: usdt, amount: "208895500", symbol: "USDT", decimals: 6 }],
+			outputs: [{ token: cngn, amount: "300600624500", symbol: "CNGN", decimals: 6 }],
+			deadline: "1",
+		}
+		const logged = (released: string, credited: string) => ({
+			inputs: [{ token: usdt, amount: released }],
+			outputs: [{ token: cngn, amount: credited }],
+		})
+		const fill = { type: "filled" as const, chainId: 8453, order }
+		// Seen and never filled by this solver.
+		await activity.record({ type: "detected", orderId: "0xseen", order })
+		// Filled from before a fill kept amounts of its own: what it came to is not known.
+		await activity.record({ ...fill, orderId: "0xlegacy", txHash: "0xf0" })
+		// Filled twice, a part each time, and both settled.
+		await activity.record({ ...fill, orderId: "0xtwice", txHash: "0xf1", fill: logged("1000000", "1439000000") })
+		await activity.record({ ...fill, orderId: "0xtwice", txHash: "0xf2", fill: logged("2000000", "2878000000") })
+		// Filled twice, one settled and one known by its log alone: added at the finer precision.
+		await activity.record({ ...fill, orderId: "0xmixed", txHash: "0xf3", fill: logged("1000000", "1439000000") })
+		await activity.record({ ...fill, orderId: "0xmixed", txHash: "0xf4", fill: logged("500000", "719500000") })
+
+		const history = await (await fetch(`${base}/api/activity/history`)).json()
+		const filled = Object.fromEntries(
+			(history.orders as Array<{ orderId: string; filled: unknown }>).map((row) => [row.orderId, row.filled]),
+		)
+		const shown = (symbol: string, amount: string) => ({ symbol, amount, decimals: 18, icon: symbol, vault: false })
+		expect(filled).toEqual({
+			"0xseen": null,
+			"0xlegacy": null,
+			"0xtwice": { in: shown("USDT", e18("3")), out: shown("cNGN", e18("4440")) },
+			"0xmixed": { in: shown("USDT", "1500000000000000000"), out: shown("cNGN", "2199500000000000000000") },
+		})
+	})
+
+	it("shows a fill at what it moved, and not at the size of its order", async () => {
+		const e18 = (whole: string) => `${whole}${"0".repeat(18)}`
+		let nextId = 1
+		// A settlement against the operator's bid on USDT-cNGN: what was charged, what was released.
+		const settlement = (commitment: string, transactionHash: string | null, logIndex: number, paid: string, taken: string | null) => ({
+			id: nextId++,
+			limitOrderId: "limit-1",
+			book: "USDT-cNGN",
+			base: "USDT",
+			quote: "cNGN",
+			side: "BID" as const,
+			price: e18("1480"),
+			amount: paid,
+			amountIn: taken,
+			filledAt: "2026-12-31 16:42:41",
+			commitment,
+			transactionHash,
+			logIndex,
+		})
+		const settled = [
+			settlement("0xpart", "0xf1", 4, e18("97041"), e18("65")),
+			// Two fills of one order in one transaction, recorded out of order.
+			settlement("0xtwice", "0xf5", 9, e18("2960"), e18("2")),
+			settlement("0xtwice", "0xf5", 6, e18("1480"), e18("1")),
+			// A sell settles the other way round: it pays the base and takes the quote.
+			{ ...settlement("0xsold", "0xf6", 1, e18("3"), e18("4446")), side: "ASK" as const },
+			// Not this fill: another transaction of the same order, one with no transaction on
+			// record, and one from before what a fill took in was kept.
+			settlement("0xsecond", "0xelsewhere", 1, e18("1"), e18("1")),
+			settlement("0xsecond", null, 1, e18("1"), e18("1")),
+			settlement("0xboth", "0xf3", 1, e18("1"), null),
+		]
+		const { base, operator } = await startServer({
+			limitOrders: { fillHistory: async () => settled } as unknown as OperatorContext["limitOrders"],
+		})
+		const activity = operator.data.activity
+		const [usdt, usdc, cngn] = [`0x${"a1".repeat(20)}`, `0x${"a2".repeat(20)}`, `0x${"a3".repeat(20)}`]
+		const leg = (token: string, symbol: string, amount: string) => ({ token, amount, symbol, decimals: 6 })
+		const summary = (inputs: ReturnType<typeof leg>[], outputs: ReturnType<typeof leg>[]) => ({
+			user: `0x${"01".repeat(20)}`,
+			source: "EVM-8453",
+			destination: "EVM-8453",
+			placedTxHash: null,
+			referrer: null,
+			inputs,
+			outputs,
+			deadline: "1",
+		})
+		const one = summary([leg(usdt, "USDT", "208895500")], [leg(cngn, "cNGN", "300600624500")])
+		const two = summary(
+			[leg(usdt, "USDT", "100000000"), leg(usdc, "USDC", "50000000")],
+			[leg(cngn, "cNGN", "148000000000"), leg(cngn, "cNGN", "74000000000")],
+		)
+		const logged = (inputs: Array<[string, string]>, outputs: Array<[string, string]>) => ({
+			inputs: inputs.map(([token, amount]) => ({ token, amount })),
+			outputs: outputs.map(([token, amount]) => ({ token, amount })),
+		})
+		const fill = { type: "filled" as const, chainId: 8453 }
+		// A fill from before any of its own amounts were kept: all there is to show is the order.
+		await activity.record({ ...fill, orderId: "0xlegacy", txHash: "0xf0", order: one })
+		// A fill that settled under a third of its order, above the order's rate: it was charged
+		// more than the order was credited with.
+		await activity.record({
+			...fill,
+			orderId: "0xpart",
+			txHash: "0xF1",
+			order: one,
+			fill: logged([[usdt, "65000000"]], [[cngn, "93535000000"]]),
+		})
+		// Fills that are not settled show what their logs report. One of the second leg alone,
+		// the first reported at zero, and one of both legs.
+		await activity.record({
+			...fill,
+			orderId: "0xsecond",
+			txHash: "0xf2",
+			order: two,
+			fill: logged([[usdt, "0"], [usdc, "20000000"]], [[cngn, "0"], [cngn, "29600000000"]]),
+		})
+		await activity.record({
+			...fill,
+			orderId: "0xboth",
+			txHash: "0xf3",
+			order: two,
+			fill: logged([[usdt, "10000000"], [usdc, "5000000"]], [[cngn, "14800000000"], [cngn, "7400000000"]]),
+		})
+		// One whose order is not known yet: the tokens go by their addresses.
+		await activity.record({ ...fill, orderId: "0xunnamed", txHash: "0xf4", fill: logged([[usdt, "7"]], [[cngn, "9"]]) })
+		// Two fills of one order in one transaction, and a sell.
+		await activity.record({ ...fill, orderId: "0xtwice", txHash: "0xf5", order: one })
+		await activity.record({ ...fill, orderId: "0xtwice", txHash: "0xf5", order: one })
+		await activity.record({ ...fill, orderId: "0xsold", txHash: "0xf6" })
+
+		const history = await (await fetch(`${base}/api/wallet/history`)).json()
+		const rows = (history.txs as Array<{ id: string; orderId: string; in: unknown; out: unknown }>).map((row) => [
+			row.orderId,
+			row.id.replace(/^fill-\d+/, "fill"),
+			row.in,
+			row.out,
+		])
+		const shown = (symbol: string, amount: string, decimals: number | null = 6) => ({
+			symbol,
+			amount,
+			decimals,
+			icon: decimals === null ? "" : symbol,
+			vault: false,
+		})
+		// Newest first.
+		expect(rows).toEqual([
+			["0xsold", "fill", shown("cNGN", e18("4446"), 18), shown("USDT", e18("3"), 18)],
+			["0xtwice", "fill", shown("USDT", e18("2"), 18), shown("cNGN", e18("2960"), 18)],
+			["0xtwice", "fill", shown("USDT", e18("1"), 18), shown("cNGN", e18("1480"), 18)],
+			["0xunnamed", "fill", shown(usdt, "7", null), shown(cngn, "9", null)],
+			["0xboth", "fill", shown("USDT", "10000000"), shown("cNGN", "14800000000")],
+			["0xboth", "fill-1", shown("USDC", "5000000"), shown("cNGN", "7400000000")],
+			["0xsecond", "fill", shown("USDC", "20000000"), shown("cNGN", "29600000000")],
+			["0xpart", "fill", shown("USDT", e18("65"), 18), shown("cNGN", e18("97041"), 18)],
+			["0xlegacy", "fill", shown("USDT", "208895500"), shown("cNGN", "300600624500")],
+		])
 	})
 
 	it("updates rebalancing settings at runtime and persists them", async () => {

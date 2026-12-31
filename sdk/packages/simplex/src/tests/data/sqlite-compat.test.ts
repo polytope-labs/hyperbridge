@@ -186,6 +186,31 @@ describe("SqliteDataStore: data directories written by better-sqlite3", () => {
 		expect(await store.activity.attachOrder("0xorder1", summary)).toEqual([])
 	})
 
+	it("keeps a fill's log amounts in a database from before there was a column for them", async () => {
+		const { store, dir } = openLegacyStore()
+
+		// Rows from before the column have none.
+		expect((await store.activity.recent()).map((e) => e.fill)).toEqual([null, null, null])
+
+		const fill = {
+			inputs: [{ token: `0x${"03".repeat(20)}`, amount: "400000" }],
+			outputs: [{ token: `0x${"04".repeat(20)}`, amount: "399600" }],
+		}
+		const recorded = await store.activity.record({ type: "filled", orderId: "0xorder3", chainId: 1, txHash: "0xf3", fill })
+		expect(recorded.fill).toEqual(fill)
+		await store.activity.record({ type: "skipped", orderId: "0xorder4", reason: "unprofitable" })
+
+		// Written to disk, and read back by a store that finds the column already there.
+		await store.close?.()
+		const reopened = new SqliteDataStore(dir)
+		stores.push(reopened)
+		expect((await reopened.activity.fills()).map((e) => [e.orderId, e.fill])).toEqual([
+			["0xorder3", fill],
+			["0xorder1", null],
+		])
+		expect((await reopened.activity.recent(1))[0]).toMatchObject({ type: "skipped", fill: null })
+	})
+
 	it("reads a legacy wallet ledger row and fills in the columns added later", async () => {
 		const { store } = openLegacyStore()
 

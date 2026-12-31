@@ -229,6 +229,28 @@ export interface OrderSummary {
 	deadline: string
 }
 
+/** A token and how much of it one fill moved, as the fill's log counts it. */
+export interface FillLeg {
+	/** 20-byte token address; the zero address is the chain's native asset. */
+	token: string
+	/** Raw on-chain amount as a decimal string (bigint-safe). */
+	amount: string
+}
+
+/**
+ * What a fill's log reports, leg by leg in the order's own leg order. A fill that settled part
+ * of an order moved less than the order names, and a leg it left alone is there with a zero amount.
+ */
+export interface FillAmounts {
+	/** The escrow released to the filler. */
+	inputs: FillLeg[]
+	/**
+	 * What the fill credited the order with. The filler paid at least this: a bid above the
+	 * order's rate pays the difference on top, which the log does not count.
+	 */
+	outputs: FillLeg[]
+}
+
 export interface ActivityEvent {
 	id: number
 	ts: number
@@ -244,6 +266,11 @@ export interface ActivityEvent {
 	txHash: string | null
 	/** The order this event concerns, when known; null for rebalances and legacy rows. */
 	order: OrderSummary | null
+	/**
+	 * What the log of this filler's fill reports, on a `filled` row. Null on every other row,
+	 * and on a fill recorded before this was kept.
+	 */
+	fill?: FillAmounts | null
 }
 
 export type ActivityInsert = Partial<Omit<ActivityEvent, "id" | "ts" | "type">> & { type: ActivityType }
@@ -481,6 +508,10 @@ export interface LimitOrderFillRecord {
 	amount: string
 	amountIn: string | null
 	filledAt: string
+	/** The swap order the fill settled, and where its log is: what ties the fill to its `filled` event. */
+	commitment: string
+	transactionHash: string | null
+	logIndex: number | null
 }
 
 /**

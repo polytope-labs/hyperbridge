@@ -113,7 +113,7 @@ curl -s "$SIMPLEX/api/wallet/history?limit=50"
 
 | Field | Description |
 |---|---|
-| `id` | `wallet-` or `fill-` followed by a number. |
+| `id` | `wallet-` or `fill-` followed by a number. A fill with more than one entry, because it moved more than one leg of its order, has the later ones end in their position, as in `fill-17-1`. |
 | `ts` | When it happened, in milliseconds since the Unix epoch. |
 | `kind` | `send`, `sweep` (a deposit into a vault), `redeem` (a withdrawal from a vault) or `fill`. |
 | `chainId`, `txHash` | Where the transaction is. |
@@ -121,7 +121,7 @@ curl -s "$SIMPLEX/api/wallet/history?limit=50"
 | `token`, `amount`, `to` | For sends, sweeps and redeems: what left the wallet, and where it went. `null` for fills. |
 | `sponsored` | Whether a paymaster paid the gas. `null` for fills. |
 | `label` | The vault's name, for a sweep or redeem into a known vault. |
-| `in`, `out` | What came into the wallet, and what left it. `vault` marks a vault share token, and `icon` names the token whose logo to show. When `decimals` is set, `amount` is in raw units. When it is `null`, `amount` is already in whole tokens. |
+| `in`, `out` | What came into the wallet, and what left it. For a fill these are what that fill moved: the escrow it released to the solver, and what the solver was charged for it. They are less than the order's size when the fill settled only part of the order. `vault` marks a vault share token, and `icon` names the token whose logo to show. When `decimals` is set, `amount` is in raw units. When it is `null`, `amount` is already in whole tokens. |
 
 ## POST /api/send
 

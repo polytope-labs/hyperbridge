@@ -1,11 +1,12 @@
 import { EventEmitter } from "node:events"
-import type { HexString, Order } from "@hyperbridge/sdk"
+import type { HexString, Order, TokenInfo } from "@hyperbridge/sdk"
 import type { EventMonitor } from "@/core/event-monitor"
 import { defaultLoggerContext, type Logger, type LoggerContext } from "@/services/Logger"
 import type {
 	ActivityEvent,
 	ActivityInsert,
 	ActivityStore,
+	FillAmounts,
 	OrderHistoryPage,
 	OrderLeg,
 	OrderSummary,
@@ -38,6 +39,17 @@ const ZERO_BYTES32 = `0x${"0".repeat(64)}`
 export function toBytes20(value: string): string {
 	const hex = value.toLowerCase()
 	return hex.length > 42 ? `0x${hex.slice(-40)}` : hex
+}
+
+/**
+ * A fill log's legs as the feed keeps them. Null when the log carried none, as on a gateway
+ * that predates them: a fill is never given amounts it did not report.
+ */
+function fillAmounts(inputs: TokenInfo[] = [], outputs: TokenInfo[] = []): FillAmounts | null {
+	if (inputs.length === 0 && outputs.length === 0) return null
+	const legs = (assets: TokenInfo[]) =>
+		assets.map(({ token, amount }) => ({ token: toBytes20(token), amount: amount.toString() }))
+	return { inputs: legs(inputs), outputs: legs(outputs) }
 }
 
 /**
@@ -144,14 +156,18 @@ export class ActivityRecorder extends EventEmitter {
 				chainId,
 				txHash,
 				ours,
+				inputs,
+				outputs,
 			}: {
 				commitment: string
 				filler: string
 				chainId: number
 				txHash?: string
 				ours: boolean
+				inputs?: TokenInfo[]
+				outputs?: TokenInfo[]
 			}) =>
-				void this.settle(commitment, filler, chainId, txHash, ours).catch((err) =>
+				void this.settle(commitment, filler, chainId, txHash, ours, fillAmounts(inputs, outputs)).catch((err) =>
 					this.logger.warn({ err, commitment }, "Failed to record an observed fill"),
 				),
 		)
@@ -249,7 +265,8 @@ export class ActivityRecorder extends EventEmitter {
 	 * Settles an order from its on-chain fill: `filled` when this filler won it,
 	 * `lost` (reason = the winner) when a rival did. A rival's fill is recorded
 	 * only for orders this filler has rows for — every fill on the chain passes
-	 * through here, and the feed is about this filler's orders.
+	 * through here, and the feed is about this filler's orders. A fill of ours keeps
+	 * what its log reports, which the order's own amounts overstate when it settled part of it.
 	 */
 	private async settle(
 		commitment: string,
@@ -257,6 +274,7 @@ export class ActivityRecorder extends EventEmitter {
 		chainId: number,
 		txHash: string | undefined,
 		ours: boolean,
+		fill: FillAmounts | null,
 	): Promise<void> {
 		if (!ours && !this.summaries.has(commitment) && !(await this.store.knowsOrder(commitment))) return
 		this.record({
@@ -266,6 +284,7 @@ export class ActivityRecorder extends EventEmitter {
 			txHash: txHash ?? null,
 			reason: ours ? null : filler,
 			order: this.summaryFor(commitment),
+			fill: ours ? fill : null,
 		})
 	}
 

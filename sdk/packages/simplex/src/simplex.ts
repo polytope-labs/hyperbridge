@@ -13,7 +13,15 @@ import { fundingShortfall } from "@/services/chain-funding"
 import { readChainFunding } from "@/services/read-chain-funding"
 import { chainByChainId, nativeTokenSymbol } from "@/cli/init/chains"
 import { LoggerContext, type Logger, type LogLevel, type LogSink } from "@/services/Logger"
-import type { ActivityEvent, BidStats, LimitOrderFill, SimplexDataStore, StoredBid, WalletTx } from "@/data/types"
+import type {
+	ActivityEvent,
+	BidStats,
+	LimitOrderFill,
+	LimitOrderFillRecord,
+	SimplexDataStore,
+	StoredBid,
+	WalletTx,
+} from "@/data/types"
 import { patchRuntimeState } from "@/data/state"
 import { MemoryDataStore } from "@/data/memory"
 import { EscrowRedemptionPoller } from "@/data/escrow-redemptions"
@@ -321,6 +329,11 @@ export class LimitOrderController {
 			this.runtime.data.bids.byLimitOrder(id),
 		])
 		return { order, fills, bids }
+	}
+
+	/** Every fill of every limit order, oldest first, each with its order's terms and the swap it settled. */
+	fillHistory(): Promise<LimitOrderFillRecord[]> {
+		return this.runtime.data.limitOrders.fillHistory()
 	}
 
 	/**

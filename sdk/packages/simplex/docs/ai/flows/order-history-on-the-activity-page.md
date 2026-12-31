@@ -33,6 +33,11 @@ Paging: `Orders.tsx` requests `/api/activity/history?page=N&pageSize=20`. `UiSer
 their newest row id, counts distinct orders for `total`, then loads the page's rows in one `IN`
 query — and `bids.byCommitments(orderIds)` (bid `commitment` is the order id), returning each order
 with its rows (newest first) and bids (newest first), plus the newest order-less events for page
-one's footer. The status, legs, user and links derive from the rows as before; the Bids cell counts
+one's footer. Each order also carries `filled`, what this solver's fills of it moved in all
+(`filledTotal` in `src/services/server/fill-ledger.ts`, the same amounts as the wallet ledger's
+fill rows): the amount columns show it for an order the solver filled, so a part fill reads as
+what was filled and not as the order's size. It is null for an order the solver did not fill and
+for a fill from before its own amounts were kept, and the columns then show the order's first
+leg. The status, user and links derive from the rows as before; the Bids cell counts
 accepted (successful, unretracted), retracted and failed bids with a tooltip per bid. An SSE frame
 of any kind schedules a re-read of the current page after 400 ms.

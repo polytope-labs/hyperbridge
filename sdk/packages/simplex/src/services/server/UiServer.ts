@@ -29,7 +29,6 @@ import type {
 	ActivityEvent,
 	BidStore,
 	LimitOrderFilter,
-	OrderLeg,
 	StateStore,
 } from "@/data/types"
 import { OrderbookRequestError } from "@/orderbook/client"
@@ -87,6 +86,7 @@ import {
 	type OrderHistoryDto,
 	type LedgerLeg,
 } from "./dto"
+import { filledTotal, fillLedger, orderLegs } from "./fill-ledger"
 
 const SSE_HEARTBEAT_INTERVAL_MS = 25_000
 
@@ -174,6 +174,7 @@ export interface OperatorContext {
 		| "orderbookSnapshot"
 		| "orderbookLevelOrders"
 		| "profitability"
+		| "fillHistory"
 	>
 	/** Persists an operator pause so it survives a restart. */
 	setPaused(paused: boolean): Promise<void>
@@ -1150,7 +1151,11 @@ export class UiServer {
 			const page = Math.max(1, Number(params.get("page") ?? 1) || 1)
 			const pageSize = Math.min(Math.max(Number(params.get("pageSize") ?? 20) || 20, 1), 100)
 			const activity = this.operator!.activity
-			const [history, newest] = await Promise.all([activity.orderHistory(page, pageSize), activity.recent(100)])
+			const [history, newest, settled] = await Promise.all([
+				activity.orderHistory(page, pageSize),
+				activity.recent(100),
+				this.operator!.limitOrders.fillHistory(),
+			])
 			const commitments = history.orders.map((order) => order.orderId)
 			const bids = this.operator!.bids ? await this.operator!.bids.byCommitments(commitments) : []
 			const bidsByOrder = new Map<string, typeof bids>()
@@ -1164,7 +1169,11 @@ export class UiServer {
 				pageSize: history.pageSize,
 				total: history.total,
 				network: runningNetwork(this.operator!.chains),
-				orders: history.orders.map((order) => ({ ...order, bids: bidsByOrder.get(order.orderId) ?? [] })),
+				orders: history.orders.map((order) => ({
+					...order,
+					bids: bidsByOrder.get(order.orderId) ?? [],
+					filled: filledTotal(order.events, settled),
+				})),
 				other: newest.filter((event) => event.orderId === null),
 			}
 			return sendJson(res, 200, dto)
@@ -1176,7 +1185,12 @@ export class UiServer {
 			const params = new URL(req.url ?? "/", "http://localhost").searchParams
 			const limit = Math.min(Math.max(Number(params.get("limit") ?? 100), 1), 500)
 			const activity = this.operator!.activity
-			const [walletTxs, fillTxs] = await Promise.all([activity.walletTxs(limit), activity.fills(limit)])
+			const [walletTxs, fillTxs, settled] = await Promise.all([
+				activity.walletTxs(limit),
+				activity.fills(limit),
+				this.operator!.limitOrders.fillHistory(),
+			])
+			const fillLegs = fillLedger(fillTxs, settled)
 			const chainRegistry = new ChainConfigService({})
 			const vaultLabel = (chainId: number | null, address: string | null): string | null => {
 				if (chainId === null || !address) return null
@@ -1193,16 +1207,6 @@ export class UiServer {
 				symbol && amount
 					? { symbol, amount, decimals: null, icon: vault ? underlyingOf(symbol) : symbol, vault }
 					: null
-			const orderLeg = (leg: OrderLeg | undefined): LedgerLeg | null =>
-				leg
-					? {
-							symbol: leg.symbol ?? leg.token,
-							amount: leg.amount,
-							decimals: leg.decimals,
-							icon: leg.symbol ?? "",
-							vault: false,
-						}
-					: null
 			const txs: WalletTxDto[] = [
 				...walletTxs.map(({ tokenIn, amountIn, ...tx }) => {
 					const vaultTx = tx.kind === "sweep" || tx.kind === "redeem"
@@ -1215,21 +1219,24 @@ export class UiServer {
 						out: legOf(tx.token, tx.amount, tx.kind === "redeem"),
 					}
 				}),
-				...fillTxs.map((event) => ({
-					id: `fill-${event.id}`,
-					ts: event.ts,
-					kind: "fill" as const,
-					chainId: event.chainId,
-					token: null,
-					amount: null,
-					to: null,
-					txHash: event.txHash as string,
-					orderId: event.orderId,
-					sponsored: null,
-					label: null,
-					in: orderLeg(event.order?.inputs[0]),
-					out: orderLeg(event.order?.outputs[0]),
-				})),
+				// What each fill moved, not the size of its order: a fill that settled part of
+				// an order moved less than the order names.
+				...fillTxs.flatMap((event) =>
+					(fillLegs.get(event.id) ?? [orderLegs(event)]).map((legs, position) => ({
+						id: position === 0 ? `fill-${event.id}` : `fill-${event.id}-${position}`,
+						ts: event.ts,
+						kind: "fill" as const,
+						chainId: event.chainId,
+						token: null,
+						amount: null,
+						to: null,
+						txHash: event.txHash as string,
+						orderId: event.orderId,
+						sponsored: null,
+						label: null,
+						...legs,
+					})),
+				),
 			]
 				.sort((a, b) => b.ts - a.ts)
 				.slice(0, limit)

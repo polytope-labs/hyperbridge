@@ -129,7 +129,38 @@ describe("ActivityRecorder order summaries", () => {
 		expect(lost).toMatchObject({ type: "lost", orderId: "order-4", txHash: "0xfill", chainId: 8453, reason: "0xrival" })
 		expect(lost.order).toEqual(detected.order)
 		expect(filled).toMatchObject({ type: "filled", orderId: "order-5", txHash: "0xours", chainId: 8453 })
+		// A fill whose log carried no amounts is given none.
+		expect(filled.fill).toBeNull()
 		expect((await store.activity.recent(10)).map((row) => row.type)).toEqual(["filled", "lost", "bid", "detected"])
 		expect(await store.activity.knowsOrder("order-elsewhere")).toBe(false)
+	})
+
+	it("keeps what a fill of ours moved, which is less than the order when it settled part of it", async () => {
+		const store = new MemoryDataStore()
+		const monitor = new EventEmitter() as unknown as EventMonitor
+		const recorder = new ActivityRecorder(store.activity)
+		recorder.attach(monitor)
+		const rows = recorded(recorder, 3)
+
+		monitor.emit("newOrder", { order: order("order-6"), transactionHash: "0xplaced" })
+		await new Promise((resolve) => setTimeout(resolve, 10))
+		// We settle part of the order, and a rival settles the rest.
+		const part = {
+			inputs: [{ token: USDC, amount: 6_000_000_000n }],
+			outputs: [{ token: CNGN, amount: 8_228_000_000_000n }],
+		}
+		monitor.emit("orderFillObserved", { commitment: "order-6", filler: "0xus", chainId: 8453, txHash: "0xpart", ours: true, ...part })
+		monitor.emit("orderFillObserved", { commitment: "order-6", filler: "0xrival", chainId: 8453, txHash: "0xrest", ours: false, ...part })
+
+		const [, filled, lost] = await rows
+		expect(filled.fill).toEqual({
+			inputs: [{ token: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", amount: "6000000000" }],
+			outputs: [{ token: "0x46c85152bfe9f96829aa94755d9f915f9b10ef5f", amount: "8228000000000" }],
+		})
+		// The order on the row still says what was asked for.
+		expect(filled.order?.inputs[0].amount).toBe("19585000000")
+		// A rival's fill moved nothing of ours.
+		expect(lost).toMatchObject({ type: "lost", fill: null })
+		expect((await store.activity.fills(10)).map((row) => row.fill)).toEqual([filled.fill])
 	})
 })

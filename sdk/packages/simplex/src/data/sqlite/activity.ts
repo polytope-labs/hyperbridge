@@ -1,6 +1,14 @@
 import type { DatabaseSync } from "node:sqlite"
 import { defaultLoggerContext, type Logger, type LoggerContext } from "@/services/Logger"
-import type { ActivityEvent, ActivityInsert, ActivityStore, OrderHistoryPage, OrderSummary, WalletTx } from "@/data/types"
+import type {
+	ActivityEvent,
+	ActivityInsert,
+	ActivityStore,
+	FillAmounts,
+	OrderHistoryPage,
+	OrderSummary,
+	WalletTx,
+} from "@/data/types"
 import { columnNames } from "./schema"
 
 const MAX_ROWS = 10_000
@@ -20,14 +28,15 @@ function toActivityEvent(row: any): ActivityEvent {
 		volumeUsd: row.volume_usd,
 		profitUsd: row.profit_usd,
 		txHash: row.tx_hash,
-		order: parseOrder(row.order_json),
+		order: parseJson<OrderSummary>(row.order_json),
+		fill: parseJson<FillAmounts>(row.fill_json),
 	}
 }
 
-function parseOrder(json: string | null): OrderSummary | null {
+function parseJson<T>(json: string | null | undefined): T | null {
 	if (!json) return null
 	try {
-		return JSON.parse(json) as OrderSummary
+		return JSON.parse(json) as T
 	} catch {
 		return null
 	}
@@ -87,6 +96,11 @@ export class SqliteActivityStore implements ActivityStore {
 			this.db.exec("ALTER TABLE events ADD COLUMN order_json TEXT")
 			this.logger.info({ column: "order_json" }, "Migrated activity schema")
 		}
+		// Added when a fill's log amounts were kept: rows written before it have none.
+		if (!columns.has("fill_json")) {
+			this.db.exec("ALTER TABLE events ADD COLUMN fill_json TEXT")
+			this.logger.info({ column: "fill_json" }, "Migrated activity schema")
+		}
 		// Added with the ledger's amount columns: the side that came back (vault shares, redeemed assets).
 		const walletColumns = columnNames(this.db, "wallet_txs")
 		for (const column of ["token_in", "amount_in"]) {
@@ -100,8 +114,8 @@ export class SqliteActivityStore implements ActivityStore {
 		const ts = Date.now()
 		const result = this.db
 			.prepare(`
-				INSERT INTO events (ts, type, order_id, chain_id, strategy, success, reason, volume_usd, profit_usd, tx_hash, order_json)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				INSERT INTO events (ts, type, order_id, chain_id, strategy, success, reason, volume_usd, profit_usd, tx_hash, order_json, fill_json)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			`)
 			.run(
 				ts,
@@ -115,6 +129,7 @@ export class SqliteActivityStore implements ActivityStore {
 				event.profitUsd ?? null,
 				event.txHash ?? null,
 				event.order ? JSON.stringify(event.order) : null,
+				event.fill ? JSON.stringify(event.fill) : null,
 			)
 
 		if (++this.insertsSincePrune >= PRUNE_EVERY) {
@@ -140,6 +155,7 @@ export class SqliteActivityStore implements ActivityStore {
 			profitUsd: event.profitUsd ?? null,
 			txHash: event.txHash ?? null,
 			order: event.order ?? null,
+			fill: event.fill ?? null,
 		}
 	}
 

@@ -111,6 +111,8 @@ export type {
 	ActivityEvent,
 	ActivityInsert,
 	ActivityType,
+	FillAmounts,
+	FillLeg,
 	WalletTx,
 	WalletTxKind,
 	RuntimeState,

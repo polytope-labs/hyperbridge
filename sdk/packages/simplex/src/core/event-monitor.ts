@@ -140,6 +140,9 @@ export class EventMonitor extends EventEmitter {
 			txHash: transactionHash,
 			ours,
 			complete: event.complete === true,
+			// What the fill's log reports, which the activity feed keeps for a fill of ours.
+			outputs: event.outputs,
+			inputs: event.inputs,
 		})
 		// Never a topic filter — see the class comment.
 		if (!ours) return

@@ -211,6 +211,12 @@ export interface OrderHistoryDto {
 		events: ActivityEventDto[]
 		/** Bids submitted for this order's commitment, newest first. */
 		bids: BidDto[]
+		/**
+		 * What this solver's fills of the order moved in all: the escrow released to it and
+		 * what it was charged, which are less than the order's size when it filled part of it.
+		 * Null when it filled none of it, and when a fill kept no amounts of its own.
+		 */
+		filled: { in: LedgerLeg | null; out: LedgerLeg | null } | null
 	}>
 	/** Newest events with no order (rebalances), for the footer of the first page. */
 	other: ActivityEventDto[]
@@ -259,7 +265,12 @@ export interface SendTokenOption {
 
 /** GET /api/wallet/history rows: operator sends, vault sweeps/redeems and order fills. */
 export interface WalletTxDto {
-	/** Source-qualified ("wallet-3", "fill-17") — the two backing tables have overlapping ids. */
+	/**
+	 * Source-qualified ("wallet-3", "fill-17") — the two backing tables have overlapping ids.
+	 * A fill with more than one entry (it moved several legs of its order, or settled against
+	 * several limit orders) has a row for each, the later ones suffixed with their position
+	 * ("fill-17-1").
+	 */
 	id: string
 	ts: number
 	kind: "send" | "sweep" | "redeem" | "fill"
@@ -273,9 +284,12 @@ export interface WalletTxDto {
 	sponsored: boolean | null
 	/** Curated vault name when `to` is a known vault (sweep/redeem), else null. */
 	label: string | null
-	/** What came into the wallet (fill: the order's input; sweep: vault shares; redeem: the underlying). */
+	/**
+	 * What came into the wallet (fill: the escrow that fill released; sweep: vault shares; redeem:
+	 * the underlying). A fill's two legs are what that fill moved, not the size of its order.
+	 */
 	in: LedgerLeg | null
-	/** What left the wallet (fill: the order's output; sweep: the underlying; redeem: shares; send: the token). */
+	/** What left the wallet (fill: what the gateway charged for that fill; sweep: the underlying; redeem: shares; send: the token). */
 	out: LedgerLeg | null
 }
 

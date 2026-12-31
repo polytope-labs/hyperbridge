@@ -346,8 +346,8 @@ executable, including `Simplex.exe`, the bundled `node.exe`, and the NSIS instal
 
 Only after every native job passes does CI publish the GitHub release. A failed upload remains a draft,
 and CI refuses to mutate an already-public release. Desktop tags are separate from `simplex-v*`, so
-they do not publish npm or Docker artifacts. Linux packages are public for manual installation, but
-Linux automatic updates remain disabled until channel metadata has an independent signature.
+they do not publish npm or Docker artifacts. Linux packages are public for manual installation, and
+Linux automatic updates remain disabled.
 
 ### Release signing configuration
 
@@ -366,8 +366,8 @@ Store these as secrets in a GitHub Actions environment named `simplex-desktop-re
 - `SIMPLEX_APPLE_API_KEY_ID`, `SIMPLEX_APPLE_API_ISSUER`, and `SIMPLEX_APPLE_TEAM_ID`.
 
 Windows releases are signed with Azure Trusted Signing once `SIMPLEX_AZURE_SIGNING_ENDPOINT` is set.
-Until then the Windows build ships unsigned. SmartScreen warns on install, and the installed app keeps
-automatic updates off because it names no trusted publisher. Store the Trusted Signing workload
+Until then the Windows build ships unsigned. SmartScreen warns on install, and the installed app
+updates itself on the strength of the signed updater metadata described below. Store the Trusted Signing workload
 identity as secrets in the same `simplex-desktop-release` environment:
 
 - `SIMPLEX_AZURE_TENANT_ID`;
@@ -381,6 +381,29 @@ Store the non-secret Trusted Signing resource identity as variables in that envi
 - `SIMPLEX_AZURE_SIGNING_ACCOUNT_NAME`;
 - `SIMPLEX_AZURE_CERTIFICATE_PROFILE_NAME`.
 
+Updater metadata is signed with an Ed25519 release key. Every build carries the trusted public keys,
+which are committed as `publicKeys` in `src/update-metadata-key.json`, and accepts an update only
+when the channel file, such as `latest.yml`, comes with a `.sig` release asset signed by the pair of
+one of them. The signature covers the release tag, the file name and the file, which lists the
+SHA-512 of each installer. This is what lets an unsigned Windows build update itself. Store the
+private key that signs releases as a secret in the same `simplex-desktop-release` environment:
+
+- `SIMPLEX_UPDATE_SIGNING_KEY`: the base64 DER PKCS#8 signing key.
+
+On a release only the `sign-metadata` job reads this secret. It runs after the release assets are
+assembled and checked in a job without secrets, installs no dependencies, pins its actions to
+commits, and fails unless the secret is the pair of a committed public key. A credentialed manual
+dispatch checks the secret the same way without signing a release.
+
+An installed app trusts the keys it was built with and no others, so a release reaches it only when
+it is signed with one of those keys. The list holds one key and there is no spare, so keep the
+signing key backed up. If it is lost, no existing install can be updated: each has to be reinstalled
+by hand with a build that trusts a new key. A key that is still held, such as a stolen one, can be
+replaced. `node scripts/update-metadata-signature.mjs generate <signing-key-file>` creates a pair;
+sign one release with the old key whose list holds the new one, then sign with the new key. An
+install that skips that release has to be reinstalled by hand, because the app looks only at the
+newest release.
+
 Configure the `simplex-desktop-release` environment to allow only the `main` branch and tags matching
 `simplex-desktop-v*`, and require release-maintainer approval. Unsigned builds use a separate,
 secretless `simplex-desktop-ci` environment. The workflow has no `pull_request` trigger, so fork
@@ -392,10 +415,12 @@ pushed `simplex-desktop-v*` tag always enables signing and is the only event tha
 requires the tagged commit to belong to `origin/main`. Protect this tag namespace with a repository
 ruleset so only release maintainers can create or delete matching tags. Keep the signing values out of
 repository-level secrets: environment branch/tag rules cannot protect repository secrets.
-To rotate credentials, provision the replacement at Apple or Microsoft first, update the corresponding
-environment secrets (and variables if the Azure resource identity changed), run a signed manual dispatch,
-and revoke the old certificate, API key, or service-principal secret only after both native signature
-jobs and clean-machine installation checks pass. Never reuse or move an existing release tag.
+To rotate the Apple or Azure credentials, provision the replacement at Apple or Microsoft first, update
+the corresponding environment secrets (and variables if the Azure resource identity changed), run a signed
+manual dispatch, and revoke the old certificate, API key, or service-principal secret only after both
+native signature jobs and clean-machine installation checks pass. Never reuse or move an existing release
+tag. These steps do not apply to `SIMPLEX_UPDATE_SIGNING_KEY`: a key that installed apps do not already
+trust stops their updates, so replace it only as described above.
 
 Apple Developer Program enrollment, creation of the Developer ID certificate and App Store Connect
 key, and creation of the Azure Trusted Signing account/profile are operational prerequisites. Download
@@ -423,15 +448,22 @@ configured publisher, and a timestamp.
 
 Trusted installed builds check the `simplex-desktop-v*` releases in `polytope-labs/hyperbridge` at
 launch and every six hours. On macOS the installed application must pass the operating system's code
-signature verification. On Windows the packaged updater configuration must contain a non-empty
-Authenticode publisher identity. Linux automatic updates remain disabled until release metadata has
-an independent signature. Unsigned packages therefore cannot download or install updates. Stable is
-the default channel and beta is opt-in from the native menu when updates are enabled.
+signature verification. On Windows every packaged build has updates, and one that names an
+Authenticode publisher also checks each installer against it. Linux automatic updates remain
+disabled. On every platform the app accepts a release only when its channel file carries the release
+key's signature, so an unsigned package can install only what Polytope signed. Stable is the default
+channel and beta is opt-in from the native menu when updates are enabled.
 
 The provider accepts only plain artifact filenames and resolves them under the selected HTTPS GitHub
 release directory. Absolute URLs, foreign hosts, path traversal, query strings, and fragments are
-rejected. SHA-512 still protects download integrity, but is not treated as publisher authentication
-because the checksum and artifact list come from the same release metadata.
+rejected. The SHA-512 of each artifact comes from the signed channel file, so it authenticates a
+download as well as protecting its integrity. On Windows the downloaded installer waits in a folder
+the user can write to until the operator installs it, so the app reads it again and compares it with
+that SHA-512 when the operator asks for the install and again just before it runs it. A file that
+no longer matches is deleted and not run. For an install for the current user this leaves only the
+moment between the last read and the installer starting. An install for all users is not covered:
+the installer starts itself again with administrator rights from the same path, so the file can be
+replaced while the installer is open.
 
 A downloaded update is never installed by itself. When the download finishes, the dashboard shows
 an **Update to \<version\>** button at the bottom of its sidebar, and the update item in the tray and

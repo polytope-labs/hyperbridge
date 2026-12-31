@@ -10,13 +10,6 @@ export interface UpdateAuthenticity {
 
 const APPLE_TEAM_ID = /^[A-Z0-9]{6,20}$/
 
-function publisherNames(config: unknown): string[] {
-	if (!config || typeof config !== "object") return []
-	const value = (config as { publisherName?: unknown }).publisherName
-	const names = Array.isArray(value) ? value : [value]
-	return names.filter((name): name is string => typeof name === "string" && name.trim().length > 0)
-}
-
 /** Resolve a macOS bundle with macOS path semantics, even in cross-platform tests. */
 export function macApplicationBundlePath(executablePath: string): string {
 	return posix.resolve(posix.dirname(executablePath), "../..")
@@ -59,9 +52,11 @@ export function updateAuthenticityForInstallation(options: {
 
 	if (options.platform === "win32") {
 		try {
-			const config = parse(readFileSync(join(options.resourcesPath, "app-update.yml"), "utf8"))
-			if (publisherNames(config).length > 0) return { enabled: true }
-			return { enabled: false, reason: "The installed build has no trusted Windows publisher" }
+			// The installer checks a download against the Authenticode publisher this file names. An
+			// unsigned build names none: its updates rest on the release key's signature over the
+			// channel metadata, which the update feed requires of every build.
+			parse(readFileSync(join(options.resourcesPath, "app-update.yml"), "utf8"))
+			return { enabled: true }
 		} catch (error) {
 			return {
 				enabled: false,
@@ -89,6 +84,6 @@ export function updateAuthenticityForInstallation(options: {
 
 	return {
 		enabled: false,
-		reason: "Linux automatic updates require independently signed release metadata",
+		reason: "Linux automatic updates are not enabled",
 	}
 }

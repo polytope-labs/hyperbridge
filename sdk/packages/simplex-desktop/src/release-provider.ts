@@ -5,6 +5,12 @@ import {
 	type ProviderRuntimeOptions,
 	resolveFiles,
 } from "electron-updater/out/providers/Provider.js"
+import type { KeyObject } from "node:crypto"
+import {
+	UPDATE_METADATA_PUBLIC_KEYS,
+	updateMetadataPublicKeys,
+	verifyUpdateMetadata,
+} from "./update-metadata-signature"
 
 const DEFAULT_OWNER = "polytope-labs"
 const DEFAULT_REPOSITORY = "hyperbridge"
@@ -18,6 +24,8 @@ interface SimplexProviderOptions {
 	owner?: string
 	repo?: string
 	tagNamePrefix?: string
+	/** Replaces the release keys that channel metadata must be signed with. Tests set it. */
+	metadataPublicKeys?: string[]
 }
 
 interface GitHubRelease {
@@ -40,6 +48,7 @@ interface SimplexUpdateInfo extends ReturnType<typeof parseUpdateInfo> {
 }
 
 const RELEASE_ARTIFACT_NAME = /^[A-Za-z0-9][A-Za-z0-9._+-]*$/
+const RELEASE_VERSION = /^(\d+)\.(\d+)\.(\d+)(?:-beta\.(\d+))?$/
 
 export function resolveTrustedReleaseFiles(updateInfo: SimplexUpdateInfo, releaseBase: URL) {
 	const files = resolveFiles(updateInfo, releaseBase, (artifact) => {
@@ -73,7 +82,11 @@ function releaseVersion(release: GitHubRelease, tagPrefix: string): ReleaseVersi
 		!release.tag_name.startsWith(tagPrefix)
 	)
 		return undefined
-	const match = release.tag_name.slice(tagPrefix.length).match(/^(\d+)\.(\d+)\.(\d+)(?:-beta\.(\d+))?$/)
+	return parseReleaseVersion(release.tag_name.slice(tagPrefix.length))
+}
+
+function parseReleaseVersion(text: string): ReleaseVersion | undefined {
+	const match = text.match(RELEASE_VERSION)
 	if (!match) return undefined
 	return {
 		major: Number(match[1]),
@@ -112,12 +125,17 @@ export function selectSimplexRelease(
 /**
  * GitHub's stock updater provider treats every release in the monorepo as a desktop release.
  * This provider selects only `simplex-desktop-v*` tags, then delegates artifact integrity and
- * installation to electron-updater using the release's normal YAML metadata.
+ * installation to electron-updater using the release's normal YAML metadata. It accepts that
+ * metadata only with the release key's signature, which authenticates the SHA-512 of every artifact
+ * the metadata lists. The signature does not say which release is the newest: that still comes from
+ * GitHub's release list. A release that is not newer than the running app is reported as no update
+ * without reading its metadata, so releases from before the release key raise no error.
  */
 export class SimplexReleaseProvider extends Provider<SimplexUpdateInfo> {
 	private readonly owner: string
 	private readonly repository: string
 	private readonly tagPrefix: string
+	private readonly metadataKeys?: KeyObject[]
 
 	constructor(
 		options: SimplexProviderOptions,
@@ -128,9 +146,15 @@ export class SimplexReleaseProvider extends Provider<SimplexUpdateInfo> {
 		this.owner = options.owner ?? DEFAULT_OWNER
 		this.repository = options.repo ?? DEFAULT_REPOSITORY
 		this.tagPrefix = options.tagNamePrefix ?? DEFAULT_TAG_PREFIX
+		// Unusable keys are reported by the first check. Throwing here would fail app startup.
+		this.metadataKeys = updateMetadataPublicKeys(options.metadataPublicKeys ?? UPDATE_METADATA_PUBLIC_KEYS)
 	}
 
 	async getLatestVersion(): Promise<SimplexUpdateInfo> {
+		const metadataKeys = this.metadataKeys
+		if (!metadataKeys) {
+			throw new Error("The Simplex release keys in this build are not valid Ed25519 public keys")
+		}
 		const channel = this.updater.channel === "beta" ? "beta" : "latest"
 		let selected: GitHubRelease | undefined
 
@@ -149,11 +173,34 @@ export class SimplexReleaseProvider extends Provider<SimplexUpdateInfo> {
 		}
 
 		if (!selected) throw new Error(`No ${channel} ${this.tagPrefix} release is available`)
+		const version = selected.tag_name.slice(this.tagPrefix.length)
+		if (!this.canInstall(version)) {
+			// Nothing of this release is read or installed, so it needs no signature.
+			return { tag: selected.tag_name, version, files: [], path: "", sha512: "", releaseDate: "" }
+		}
 		const channelName = this.getCustomChannelName(channel)
 		const channelFile = `${channelName}.yml`
 		const downloadBase = this.releaseDownloadBase(selected.tag_name)
 		const channelUrl = new URL(channelFile, downloadBase)
-		const update = parseUpdateInfo(await this.httpRequest(channelUrl), channelFile, channelUrl)
+		const metadata = await this.releaseAsset(channelUrl)
+		if (metadata === undefined) throw new Error(`${selected.tag_name} has no ${channelFile}`)
+		const signature = await this.releaseAsset(new URL(`${channelFile}.sig`, downloadBase))
+		const signed =
+			signature !== undefined &&
+			verifyUpdateMetadata({
+				publicKeys: metadataKeys,
+				tag: selected.tag_name,
+				fileName: channelFile,
+				metadata,
+				signature,
+			})
+		if (!signed) {
+			throw new Error(`${channelFile} of ${selected.tag_name} is not signed by the Simplex release key`)
+		}
+		const update = parseUpdateInfo(metadata, channelFile, channelUrl)
+		if (update.version !== version) {
+			throw new Error(`${channelFile} of ${selected.tag_name} describes version ${String(update.version)}`)
+		}
 		return {
 			...update,
 			tag: selected.tag_name,
@@ -165,6 +212,29 @@ export class SimplexReleaseProvider extends Provider<SimplexUpdateInfo> {
 	resolveFiles(updateInfo: SimplexUpdateInfo) {
 		const releaseBase = this.releaseDownloadBase(updateInfo.tag)
 		return resolveTrustedReleaseFiles(updateInfo, releaseBase)
+	}
+
+	/**
+	 * False when the updater would not install this version whatever its metadata says, because it is
+	 * not newer than the running app. A running version outside the release scheme is left to the
+	 * updater's own comparison.
+	 */
+	private canInstall(version: string): boolean {
+		if (this.updater.allowDowngrade) return true
+		const running = parseReleaseVersion(this.updater.currentVersion?.version ?? "")
+		const offered = parseReleaseVersion(version)
+		if (!running || !offered) return true
+		return compareReleaseVersions(offered, running) < 0
+	}
+
+	/** The contents of a release asset, or nothing when the release does not have it. */
+	private async releaseAsset(url: URL): Promise<string | undefined> {
+		try {
+			return (await this.httpRequest(url)) ?? undefined
+		} catch (error) {
+			if ((error as { statusCode?: unknown } | null)?.statusCode === 404) return undefined
+			throw error
+		}
 	}
 
 	private releaseDownloadBase(tag: string): URL {

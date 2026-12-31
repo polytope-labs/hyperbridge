@@ -1,3 +1,6 @@
+import { createHash } from "node:crypto"
+import { createReadStream } from "node:fs"
+import { rm } from "node:fs/promises"
 import type { SolverStatus } from "./solver-supervisor"
 import { solverVersion } from "./solver-supervisor"
 import type { UpdateChannel, UpdatePreferences, UpdateStore } from "./update-store"
@@ -32,11 +35,39 @@ export interface UpdaterAdapter {
 	autoInstallOnAppQuit: boolean
 	allowPrerelease: boolean
 	allowDowngrade: boolean
+	disableWebInstaller: boolean
 	channel: string | null
 	on(event: string, listener: (...args: any[]) => void): this
 	removeListener(event: string, listener: (...args: any[]) => void): this
 	checkForUpdates(): Promise<{ downloadPromise?: Promise<unknown> | null } | null | undefined>
 	quitAndInstall(isSilent?: boolean, isForceRunAfter?: boolean): void
+}
+
+/**
+ * Reads the downloaded installer again just before it runs. The updater checks its SHA-512 when the
+ * download finishes, but the file then waits in a folder the user can write to until the operator
+ * installs it.
+ */
+export interface DownloadedInstaller {
+	/** The base64 SHA-512 of the file. */
+	sha512(path: string): Promise<string>
+	remove(path: string): Promise<void>
+}
+
+export const downloadedInstaller: DownloadedInstaller = {
+	async sha512(path) {
+		const hash = createHash("sha512")
+		for await (const chunk of createReadStream(path)) hash.update(chunk as Buffer)
+		return hash.digest("base64")
+	},
+	remove: (path) => rm(path, { force: true }),
+}
+
+/** What the signed metadata says about a downloaded update, as the updater reported it. */
+interface DownloadedUpdate {
+	version?: string
+	downloadedFile?: string
+	files?: { sha512?: string }[]
 }
 
 export interface ExitWaitOptions {
@@ -90,6 +121,8 @@ export class UpdateCoordinator {
 	private installRejects = false
 	private recovery?: Promise<string>
 	private readonly downloadChannels = new Map<string, UpdateChannel>()
+	/** The update that is `ready`: its file, and the SHA-512 values its signed metadata lists. */
+	private downloaded?: { version: string; file?: string; sha512: string[] }
 
 	private readonly listeners: Record<string, (...args: any[]) => void>
 
@@ -105,6 +138,11 @@ export class UpdateCoordinator {
 			restartSolver: () => Promise<void>
 			/** Resolves once the solver's socket and process are gone. */
 			waitForExit: (pid: number) => Promise<void>
+			/**
+			 * Set where the updater runs the downloaded file itself, as it does on Windows: the file is
+			 * then checked against its signed SHA-512 again before it runs.
+			 */
+			installer?: DownloadedInstaller
 			onChange: (status: UpdateStatus) => void
 			notify: (title: string, body: string) => void
 			now?: () => number
@@ -143,7 +181,7 @@ export class UpdateCoordinator {
 					progress: typeof progress.percent === "number" ? progress.percent : undefined,
 				})
 			},
-			"update-downloaded": (info: { version?: string }) => this.updateDownloaded(info.version),
+			"update-downloaded": (info: DownloadedUpdate) => this.updateDownloaded(info),
 			error: (error: unknown) => {
 				if (this.activeCheckChannel && this.activeCheckChannel !== this.preferences.channel) return
 				if (this.current.state === "installing") {
@@ -256,6 +294,8 @@ export class UpdateCoordinator {
 		// restore the invariant that changing channels never installs an older build.
 		this.options.updater.channel = beta ? "beta" : "latest"
 		this.options.updater.allowDowngrade = false
+		// Releases ship one full installer. A web installer's package may be listed without a hash.
+		this.options.updater.disableWebInstaller = true
 	}
 
 	private async runUpdateCheck(channel: UpdateChannel): Promise<void> {
@@ -304,23 +344,70 @@ export class UpdateCoordinator {
 		}
 	}
 
-	private updateDownloaded(version: string | undefined): void {
+	private updateDownloaded(info: DownloadedUpdate): void {
+		const version = info.version
 		if (!version) return this.fail(new Error("Downloaded update did not include a version"))
 		const channel = this.downloadChannels.get(version)
 		this.downloadChannels.delete(version)
 		if (!channel) return this.fail(new Error(`Downloaded update ${version} did not match an active check`))
 		if (channel !== this.preferences.channel) return
+		this.downloaded = {
+			version,
+			file: info.downloadedFile,
+			sha512: (info.files ?? []).flatMap((file) => (typeof file?.sha512 === "string" ? [file.sha512] : [])),
+		}
 		this.setStatus({ state: "ready", targetVersion: version })
+	}
+
+	/**
+	 * Why the downloaded file must not run, or nothing when it still has a SHA-512 that the signed
+	 * metadata lists. A file that does not is removed, so that the next check downloads it again:
+	 * until the app restarts, the updater would otherwise offer the same file without reading it.
+	 *
+	 * For an install for the current user this narrows the time in which the file can be replaced
+	 * to the moment between the last read and the updater starting it. An install for all users is
+	 * not covered: the installer starts without administrator rights and starts itself again from
+	 * the same path once Windows grants them, so the file can be replaced while the installer is
+	 * open.
+	 */
+	private async installerProblem(version: string): Promise<string | undefined> {
+		const installer = this.options.installer
+		if (!installer) return undefined
+		const downloaded = this.downloaded?.version === version ? this.downloaded : undefined
+		if (!downloaded?.file || downloaded.sha512.length === 0) {
+			return "the downloaded installer cannot be checked against the signed release"
+		}
+		let problem = "the downloaded installer changed on disk after it was verified"
+		try {
+			if (downloaded.sha512.includes(await installer.sha512(downloaded.file))) return undefined
+		} catch {
+			// Antivirus, for one, removes or locks installers.
+			problem = "the downloaded installer is missing or cannot be read"
+		}
+		await installer.remove(downloaded.file).catch(() => {})
+		return problem
 	}
 
 	private async runInstall(): Promise<void> {
 		const version = this.current.state === "ready" ? this.current.targetVersion : undefined
 		if (!version) throw new Error("No downloaded update is ready to install")
-		const solver = await this.options.probeSolver()
-		// A channel change can discard the download while the probe is pending.
-		if (this.current.state !== "ready" || this.current.targetVersion !== version) {
-			throw new Error("The downloaded update was discarded before it could be installed")
+		// A channel change can discard the download while the file or the solver is being looked at.
+		const assertStillReady = () => {
+			if (this.current.state !== "ready" || this.current.targetVersion !== version) {
+				throw new Error("The downloaded update was discarded before it could be installed")
+			}
 		}
+		// Checked here as well as just before the installer runs, so that the solver is not stopped
+		// for a file that is already gone or changed.
+		const unusable = await this.installerProblem(version)
+		assertStillReady()
+		if (unusable) {
+			const failure = new Error(`Update ${version} could not be installed: ${unusable}`)
+			this.fail(failure)
+			throw failure
+		}
+		const solver = await this.options.probeSolver()
+		assertStillReady()
 		if (solver.state !== "setup" && solver.state !== "running" && solver.state !== "paused") {
 			throw new Error(
 				solver.state === "stopped"
@@ -348,6 +435,9 @@ export class UpdateCoordinator {
 		this.installRejects = true
 		try {
 			try {
+				// Last, so that nothing but the steps below runs between this read and the installer.
+				const changed = await this.installerProblem(version)
+				if (changed) throw new Error(changed)
 				// The updater failed while the solver was stopping, so there is nothing sound to install.
 				if (this.status.state !== "stopping-solver") {
 					throw new Error(this.current.detail ?? "The update is no longer available")

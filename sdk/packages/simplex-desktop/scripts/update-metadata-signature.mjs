@@ -6,6 +6,8 @@ import { fileURLToPath } from "node:url"
 
 /** Must match `src/update-metadata-signature.ts`, which verifies what this signs. */
 const SIGNATURE_CONTEXT = "simplex-desktop-update-metadata-v1"
+/** Signed by `check-key`. It is not the start of any channel file's signed bytes. */
+const KEY_CHECK_MESSAGE = Buffer.from("simplex-desktop-update-signing-key-check\n", "utf8")
 const TAG = /^simplex-desktop-v\d+\.\d+\.\d+(?:-beta\.\d+)?$/
 const PUBLIC_KEY_FILE = fileURLToPath(new URL("../src/update-metadata-key.json", import.meta.url))
 
@@ -16,13 +18,20 @@ function decodeKey(encoded, name) {
 	return Buffer.from(encoded.trim(), "base64")
 }
 
-/** The public key every installer is built with, read from the file the app bundles. */
-export function committedUpdatePublicKey() {
-	return JSON.parse(readFileSync(PUBLIC_KEY_FILE, "utf8")).publicKey
+/** The release keys every installer is built to trust, read from the file the app bundles. */
+export function committedUpdatePublicKeys() {
+	return JSON.parse(readFileSync(PUBLIC_KEY_FILE, "utf8")).publicKeys
+}
+
+function parseUpdatePublicKeys(encoded) {
+	if (!Array.isArray(encoded) || encoded.length === 0) {
+		throw new Error("The release public keys must be a list of at least one key")
+	}
+	return encoded.map(parseUpdatePublicKey)
 }
 
 function parseUpdatePublicKey(encoded) {
-	const name = "The release public key"
+	const name = "A release public key"
 	let key
 	try {
 		key = createPublicKey({ key: decodeKey(encoded, name), format: "der", type: "spki" })
@@ -69,20 +78,41 @@ function assertTag(tag) {
 }
 
 /**
- * Writes `<name>.yml.sig` beside every channel file. The signing key must be the pair of the public
- * key the installers of this release were built with, or their updater would reject the release.
+ * The signing key, which must be the pair of one of the trusted public keys. A key that is not would
+ * sign a release that no installer accepts.
+ *
+ * Installers of earlier releases trust the list they were built with, so a release that changes the
+ * list is signed with a key that is on both the old list and the new one.
  */
+function trustedSigningKey(signingKey, publicKeys) {
+	const privateKey = parseUpdateSigningKey(signingKey)
+	const own = createPublicKey(privateKey).export({ format: "der", type: "spki" })
+	const trusted = parseUpdatePublicKeys(publicKeys).map((key) => key.export({ format: "der", type: "spki" }))
+	if (!trusted.some((key) => key.equals(own))) {
+		throw new Error("SIMPLEX_UPDATE_SIGNING_KEY is not the pair of a trusted release public key")
+	}
+	return privateKey
+}
+
+/** Fails unless the signing key is the pair of a trusted public key and makes a signature that key accepts. */
+export function checkUpdateSigningKey({
+	signingKey = process.env.SIMPLEX_UPDATE_SIGNING_KEY,
+	publicKeys = committedUpdatePublicKeys(),
+} = {}) {
+	const privateKey = trustedSigningKey(signingKey, publicKeys)
+	if (!verify(null, KEY_CHECK_MESSAGE, createPublicKey(privateKey), sign(null, KEY_CHECK_MESSAGE, privateKey))) {
+		throw new Error("SIMPLEX_UPDATE_SIGNING_KEY did not make a valid signature")
+	}
+}
+
+/** Writes `<name>.yml.sig` beside every channel file, signed with a key the installers trust. */
 export async function signUpdateMetadata(
 	directory,
 	tag,
-	{ signingKey = process.env.SIMPLEX_UPDATE_SIGNING_KEY, publicKey = committedUpdatePublicKey() } = {},
+	{ signingKey = process.env.SIMPLEX_UPDATE_SIGNING_KEY, publicKeys = committedUpdatePublicKeys() } = {},
 ) {
 	assertTag(tag)
-	const privateKey = parseUpdateSigningKey(signingKey)
-	const expected = parseUpdatePublicKey(publicKey).export({ format: "der", type: "spki" })
-	if (!createPublicKey(privateKey).export({ format: "der", type: "spki" }).equals(expected)) {
-		throw new Error("SIMPLEX_UPDATE_SIGNING_KEY is not the pair of the release public key")
-	}
+	const privateKey = trustedSigningKey(signingKey, publicKeys)
 	const signed = []
 	for (const name of await metadataFiles(directory)) {
 		const message = signedUpdateMetadataMessage(tag, name, await readFile(join(directory, name)))
@@ -92,10 +122,14 @@ export async function signUpdateMetadata(
 	return signed
 }
 
-/** Fails unless every channel file has a signature the release public key accepts for this tag. */
-export async function verifyUpdateMetadataSignatures(directory, tag, { publicKey = committedUpdatePublicKey() } = {}) {
+/** Fails unless every channel file has a signature that a trusted release key accepts for this tag. */
+export async function verifyUpdateMetadataSignatures(
+	directory,
+	tag,
+	{ publicKeys = committedUpdatePublicKeys() } = {},
+) {
 	assertTag(tag)
-	const key = parseUpdatePublicKey(publicKey)
+	const keys = parseUpdatePublicKeys(publicKeys)
 	const names = await metadataFiles(directory)
 	for (const name of names) {
 		let signature
@@ -105,7 +139,8 @@ export async function verifyUpdateMetadataSignatures(directory, tag, { publicKey
 			throw new Error(`${name} has no signature`)
 		}
 		const message = signedUpdateMetadataMessage(tag, name, await readFile(join(directory, name)))
-		if (!/^[A-Za-z0-9+/]{86}==$/.test(signature) || !verify(null, message, key, Buffer.from(signature, "base64"))) {
+		const bytes = Buffer.from(signature, "base64")
+		if (!/^[A-Za-z0-9+/]{86}==$/.test(signature) || !keys.some((key) => verify(null, message, key, bytes))) {
 			throw new Error(`${name} is not signed by the Simplex release key for ${tag}`)
 		}
 	}
@@ -119,7 +154,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
 		// The signing key goes to a file the caller names, never to the terminal or a log.
 		await writeFile(resolve(first), `${signingKey}\n`, { mode: 0o600, flag: "wx" })
 		process.stdout.write(
-			`Public key, for "publicKey" in src/update-metadata-key.json: ${publicKey}\nSigning key, for the SIMPLEX_UPDATE_SIGNING_KEY secret: written to ${resolve(first)}\n`,
+			`Public key, for the "publicKeys" list in src/update-metadata-key.json: ${publicKey}\nSigning key: written to ${resolve(first)}\n`,
 		)
 	} else if (command === "sign" && first && second) {
 		const signed = await signUpdateMetadata(resolve(first), second)
@@ -128,9 +163,12 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
 	} else if (command === "verify" && first && second) {
 		const verified = await verifyUpdateMetadataSignatures(resolve(first), second)
 		process.stdout.write(`Verified signatures of ${verified.join(", ")} for ${second}\n`)
+	} else if (command === "check-key" && !first) {
+		checkUpdateSigningKey()
+		process.stdout.write("SIMPLEX_UPDATE_SIGNING_KEY is the pair of a trusted release public key\n")
 	} else {
 		throw new Error(
-			"Usage: update-metadata-signature.mjs generate <signing-key-file> | sign <directory> <tag> | verify <directory> <tag>",
+			"Usage: update-metadata-signature.mjs generate <signing-key-file> | sign <directory> <tag> | verify <directory> <tag> | check-key",
 		)
 	}
 }

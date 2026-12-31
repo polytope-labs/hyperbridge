@@ -67,7 +67,13 @@ import {
 } from "./tray-menu"
 import { TRAY_ICON_STATES, trayIconPath, trayIconRetinaPath } from "./tray-icon"
 import { macTeamIdFromAppPackage, updateAuthenticityForInstallation } from "./update-authenticity"
-import { UpdateCoordinator, updateInstalling, waitForSolverExit, type UpdateStatus } from "./update-coordinator"
+import {
+	downloadedInstaller,
+	UpdateCoordinator,
+	updateInstalling,
+	waitForSolverExit,
+	type UpdateStatus,
+} from "./update-coordinator"
 import { FileUpdateStore, type UpdateChannel } from "./update-store"
 
 const { autoUpdater } = electronUpdater
@@ -858,6 +864,8 @@ async function prepareDesktop(): Promise<void> {
 					probe: () => probeHealth(socketPath),
 				})
 			},
+			// Windows runs the downloaded installer as it is. macOS checks the code signature of what it installs.
+			installer: process.platform === "win32" ? downloadedInstaller : undefined,
 			onChange: (next) => {
 				updateStatus = next
 				installingUpdate = next.state === "installing"

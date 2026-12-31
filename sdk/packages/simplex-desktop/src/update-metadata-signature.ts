@@ -1,18 +1,18 @@
 import { createPublicKey, type KeyObject, verify } from "node:crypto"
-import releaseKey from "./update-metadata-key.json"
+import releaseKeys from "./update-metadata-key.json"
 
 /** Must match `scripts/update-metadata-signature.mjs`, which signs what this verifies. */
 const SIGNATURE_CONTEXT = "simplex-desktop-update-metadata-v1"
 const ED25519_SIGNATURE = /^[A-Za-z0-9+/]{86}==$/
 
 /**
- * The release key every build trusts, as base64 DER SubjectPublicKeyInfo. Its private half signs the
- * channel files of each release. Installed apps keep the key they were built with, so changing this
- * value stops them from updating until they are reinstalled.
+ * The release keys every build trusts, each as base64 DER SubjectPublicKeyInfo. The private half of
+ * any one of them can sign the channel files of a release. Installed apps keep the list they were
+ * built with, so a release reaches them only when it is signed with a key already on their list.
  */
-export const UPDATE_METADATA_PUBLIC_KEY: string = releaseKey.publicKey
+export const UPDATE_METADATA_PUBLIC_KEYS: readonly string[] = releaseKeys.publicKeys
 
-/** Parses the release key: a base64 DER SubjectPublicKeyInfo holding an Ed25519 public key. */
+/** Parses one release key: a base64 DER SubjectPublicKeyInfo holding an Ed25519 public key. */
 export function updateMetadataPublicKey(encoded: unknown): KeyObject | undefined {
 	if (typeof encoded !== "string" || !/^[A-Za-z0-9+/]+={0,2}$/.test(encoded)) return undefined
 	try {
@@ -21,6 +21,18 @@ export function updateMetadataPublicKey(encoded: unknown): KeyObject | undefined
 	} catch {
 		return undefined
 	}
+}
+
+/** Parses the list of trusted release keys. One unusable entry makes the whole list unusable. */
+export function updateMetadataPublicKeys(encoded: unknown): KeyObject[] | undefined {
+	if (!Array.isArray(encoded) || encoded.length === 0) return undefined
+	const keys: KeyObject[] = []
+	for (const entry of encoded) {
+		const key = updateMetadataPublicKey(entry)
+		if (!key) return undefined
+		keys.push(key)
+	}
+	return keys
 }
 
 /**
@@ -34,8 +46,9 @@ export function signedUpdateMetadataMessage(tag: string, fileName: string, metad
 	])
 }
 
+/** True when any one of the trusted keys made the signature. */
 export function verifyUpdateMetadata(options: {
-	publicKey: KeyObject
+	publicKeys: readonly KeyObject[]
 	tag: string
 	fileName: string
 	metadata: string
@@ -44,14 +57,13 @@ export function verifyUpdateMetadata(options: {
 }): boolean {
 	const signature = options.signature.trim()
 	if (!ED25519_SIGNATURE.test(signature)) return false
-	try {
-		return verify(
-			null,
-			signedUpdateMetadataMessage(options.tag, options.fileName, options.metadata),
-			options.publicKey,
-			Buffer.from(signature, "base64"),
-		)
-	} catch {
-		return false
-	}
+	const message = signedUpdateMetadataMessage(options.tag, options.fileName, options.metadata)
+	const bytes = Buffer.from(signature, "base64")
+	return options.publicKeys.some((publicKey) => {
+		try {
+			return verify(null, message, publicKey, bytes)
+		} catch {
+			return false
+		}
+	})
 }

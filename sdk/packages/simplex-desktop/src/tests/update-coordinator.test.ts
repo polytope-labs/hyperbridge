@@ -8,6 +8,7 @@ class FakeUpdater extends EventEmitter implements UpdaterAdapter {
 	autoInstallOnAppQuit = true
 	allowPrerelease = false
 	allowDowngrade = true
+	disableWebInstaller = false
 	private selectedChannel: string | null = null
 	get channel(): string | null {
 		return this.selectedChannel
@@ -67,9 +68,15 @@ function coordinator(overrides: Partial<ConstructorParameters<typeof UpdateCoord
 	return { updater, store, options, instance: new UpdateCoordinator(options) }
 }
 
-function finishDownload(updater: FakeUpdater, version: string): void {
+function finishDownload(updater: FakeUpdater, version: string, downloaded: object = {}): void {
 	updater.emit("update-available", { version })
-	updater.emit("update-downloaded", { version })
+	updater.emit("update-downloaded", { version, ...downloaded })
+}
+
+/** A downloaded installer as the updater reports it, with the hashes its signed metadata lists. */
+const INSTALLER = {
+	downloadedFile: "/cache/pending/Simplex-0.17.0-win-x64.exe",
+	files: [{ url: "Simplex-0.17.0-win-x64.exe", sha512: "signed-hash" }],
 }
 
 describe("desktop update coordinator", () => {
@@ -81,6 +88,7 @@ describe("desktop update coordinator", () => {
 		expect(test.updater.autoInstallOnAppQuit).toBe(false)
 		expect(test.updater.allowDowngrade).toBe(false)
 		expect(test.updater.allowPrerelease).toBe(false)
+		expect(test.updater.disableWebInstaller).toBe(true)
 		expect(test.updater.channel).toBe("latest")
 		test.instance.dispose()
 	})
@@ -140,6 +148,74 @@ describe("desktop update coordinator", () => {
 			installAttemptedAt: expect.any(Number),
 		})
 		expect(test.instance.status).toMatchObject({ state: "installing", targetVersion: "0.17.0" })
+		test.instance.dispose()
+	})
+
+	it("reads the installer again after the solver has stopped, and runs it when it still matches", async () => {
+		const order: string[] = []
+		const installer = {
+			sha512: vi.fn(async () => {
+				order.push("hash")
+				return "signed-hash"
+			}),
+			remove: vi.fn(async () => undefined),
+		}
+		const test = coordinator({
+			installer,
+			waitForExit: vi.fn(async () => {
+				order.push("exit")
+			}),
+		})
+		test.updater.quitAndInstall.mockImplementation(() => order.push("install"))
+		test.instance.start()
+		finishDownload(test.updater, "0.17.0", INSTALLER)
+		await test.instance.install()
+		expect(order).toEqual(["exit", "hash", "install"])
+		expect(installer.sha512).toHaveBeenCalledWith(INSTALLER.downloadedFile)
+		expect(installer.remove).not.toHaveBeenCalled()
+		test.instance.dispose()
+	})
+
+	it.each([
+		["was replaced", async () => "attacker-hash"],
+		[
+			"can no longer be read",
+			async () => {
+				throw new Error("ENOENT")
+			},
+		],
+	])("does not run a downloaded installer that %s, and restarts the solver", async (_case, sha512) => {
+		const installer = { sha512: vi.fn(sha512), remove: vi.fn(async () => undefined) }
+		const test = coordinator({ installer })
+		test.instance.start()
+		await vi.waitFor(() => expect(test.updater.checkForUpdates).toHaveBeenCalledOnce())
+		finishDownload(test.updater, "0.17.0", INSTALLER)
+		await expect(test.instance.install()).rejects.toThrow(
+			"Update 0.17.0 could not be installed: the downloaded installer changed on disk after it was verified",
+		)
+		expect(test.updater.quitAndInstall).not.toHaveBeenCalled()
+		// Removed, so that the next check downloads it again instead of offering the same file.
+		expect(installer.remove).toHaveBeenCalledWith(INSTALLER.downloadedFile)
+		expect(test.store.value.receipt).toBeUndefined()
+		expect(test.options.restartSolver).toHaveBeenCalledOnce()
+		expect(test.instance.status).toMatchObject({ state: "error", targetVersion: "0.17.0" })
+		await test.instance.checkNow()
+		expect(test.updater.checkForUpdates).toHaveBeenCalledTimes(2)
+		test.instance.dispose()
+	})
+
+	it.each([
+		["no file", { files: INSTALLER.files }],
+		["no signed hash", { downloadedFile: INSTALLER.downloadedFile, files: [{ url: "Simplex.exe" }] }],
+	])("does not run an installer that was reported with %s to check", async (_case, downloaded) => {
+		const installer = { sha512: vi.fn(async () => "signed-hash"), remove: vi.fn(async () => undefined) }
+		const test = coordinator({ installer })
+		test.instance.start()
+		finishDownload(test.updater, "0.17.0", downloaded)
+		await expect(test.instance.install()).rejects.toThrow(/cannot be checked against the signed release/)
+		expect(installer.sha512).not.toHaveBeenCalled()
+		expect(test.updater.quitAndInstall).not.toHaveBeenCalled()
+		expect(test.options.restartSolver).toHaveBeenCalledOnce()
 		test.instance.dispose()
 	})
 

@@ -3,12 +3,14 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, expect, it } from "vitest"
 import {
-	UPDATE_METADATA_PUBLIC_KEY,
+	UPDATE_METADATA_PUBLIC_KEYS,
 	updateMetadataPublicKey,
+	updateMetadataPublicKeys,
 	verifyUpdateMetadata,
 } from "../src/update-metadata-signature"
 import {
-	committedUpdatePublicKey,
+	checkUpdateSigningKey,
+	committedUpdatePublicKeys,
 	generateUpdateSigningKey,
 	signUpdateMetadata,
 	verifyUpdateMetadataSignatures,
@@ -20,7 +22,7 @@ const METADATA = "version: 1.2.3\nfiles:\n  - url: Simplex-1.2.3-win-x64.exe\n  
 async function signedRelease() {
 	const directory = await mkdtemp(join(tmpdir(), "simplex-update-signature-"))
 	const keys = generateUpdateSigningKey()
-	const env = { signingKey: keys.signingKey, publicKey: keys.publicKey }
+	const env = { signingKey: keys.signingKey, publicKeys: [keys.publicKey] }
 	await writeFile(join(directory, "latest.yml"), METADATA)
 	await writeFile(join(directory, "latest-mac.yml"), METADATA)
 	await writeFile(join(directory, "Simplex-1.2.3-win-x64.exe"), "installer")
@@ -42,25 +44,48 @@ describe("desktop update metadata signature", () => {
 			"latest-mac.yml",
 			"latest.yml",
 		])
-		const publicKey = updateMetadataPublicKey(keys.publicKey)!
+		const publicKeys = updateMetadataPublicKeys([keys.publicKey])!
 		const signature = await readFile(join(directory, "latest.yml.sig"), "utf8")
 		expect(
-			verifyUpdateMetadata({ publicKey, tag: TAG, fileName: "latest.yml", metadata: METADATA, signature }),
+			verifyUpdateMetadata({ publicKeys, tag: TAG, fileName: "latest.yml", metadata: METADATA, signature }),
 		).toBe(true)
 	})
 
 	it("rejects metadata that was changed, moved to another release or channel, or signed by another key", async () => {
 		const { directory, keys } = await signedRelease()
-		const publicKey = updateMetadataPublicKey(keys.publicKey)!
+		const publicKeys = updateMetadataPublicKeys([keys.publicKey])!
 		const signature = await readFile(join(directory, "latest.yml.sig"), "utf8")
-		const accepted = { publicKey, tag: TAG, fileName: "latest.yml", metadata: METADATA, signature }
+		const accepted = { publicKeys, tag: TAG, fileName: "latest.yml", metadata: METADATA, signature }
 		expect(verifyUpdateMetadata({ ...accepted, metadata: METADATA.replace("hash", "other") })).toBe(false)
 		expect(verifyUpdateMetadata({ ...accepted, tag: "simplex-desktop-v1.2.4" })).toBe(false)
 		expect(verifyUpdateMetadata({ ...accepted, fileName: "beta.yml" })).toBe(false)
 		expect(verifyUpdateMetadata({ ...accepted, signature: "" })).toBe(false)
 		expect(verifyUpdateMetadata({ ...accepted, signature: "not a signature" })).toBe(false)
-		const other = updateMetadataPublicKey(generateUpdateSigningKey().publicKey)!
-		expect(verifyUpdateMetadata({ ...accepted, publicKey: other })).toBe(false)
+		const other = updateMetadataPublicKeys([generateUpdateSigningKey().publicKey])!
+		expect(verifyUpdateMetadata({ ...accepted, publicKeys: other })).toBe(false)
+		expect(verifyUpdateMetadata({ ...accepted, publicKeys: [] })).toBe(false)
+	})
+
+	it("accepts a signature from any trusted key, so a release can hand over to a new key", async () => {
+		const { directory, keys: retiring } = await signedRelease()
+		const next = generateUpdateSigningKey()
+		const handover = [retiring.publicKey, next.publicKey]
+		// Installers built with only the retiring key accept this release, which carries both keys.
+		await signUpdateMetadata(directory, TAG, { signingKey: retiring.signingKey, publicKeys: handover })
+		const signature = await readFile(join(directory, "latest.yml.sig"), "utf8")
+		const signed = { tag: TAG, fileName: "latest.yml", metadata: METADATA, signature }
+		expect(verifyUpdateMetadata({ ...signed, publicKeys: updateMetadataPublicKeys([retiring.publicKey])! })).toBe(
+			true,
+		)
+		expect(verifyUpdateMetadata({ ...signed, publicKeys: updateMetadataPublicKeys(handover)! })).toBe(true)
+		expect(verifyUpdateMetadata({ ...signed, publicKeys: updateMetadataPublicKeys([next.publicKey])! })).toBe(false)
+
+		// Installers of that release accept the next one, signed with the new key.
+		await signUpdateMetadata(directory, TAG, { signingKey: next.signingKey, publicKeys: handover })
+		await expect(verifyUpdateMetadataSignatures(directory, TAG, { publicKeys: handover })).resolves.toHaveLength(2)
+		await expect(
+			verifyUpdateMetadataSignatures(directory, TAG, { publicKeys: [retiring.publicKey] }),
+		).rejects.toThrow(/is not signed/)
 	})
 
 	it("fails the release when a signature is missing or does not match", async () => {
@@ -74,9 +99,10 @@ describe("desktop update metadata signature", () => {
 	it("refuses to sign with a key the installers do not embed, or for a tag that is not a desktop release", async () => {
 		const { directory, env } = await signedRelease()
 		const other = generateUpdateSigningKey()
-		await expect(signUpdateMetadata(directory, TAG, { ...env, publicKey: other.publicKey })).rejects.toThrow(
+		await expect(signUpdateMetadata(directory, TAG, { ...env, publicKeys: [other.publicKey] })).rejects.toThrow(
 			/not the pair/,
 		)
+		await expect(signUpdateMetadata(directory, TAG, { ...env, publicKeys: [] })).rejects.toThrow(/at least one key/)
 		// A test key is never the pair of the key the installers are built with.
 		await expect(signUpdateMetadata(directory, TAG, { signingKey: env.signingKey })).rejects.toThrow(/not the pair/)
 		await expect(signUpdateMetadata(directory, TAG, { ...env, signingKey: "" })).rejects.toThrow(
@@ -85,10 +111,36 @@ describe("desktop update metadata signature", () => {
 		await expect(signUpdateMetadata(directory, "simplex-v1.2.3", env)).rejects.toThrow(/Not a Simplex desktop/)
 	})
 
-	it("builds the app and signs releases with the same valid Ed25519 key", () => {
-		expect(committedUpdatePublicKey()).toBe(UPDATE_METADATA_PUBLIC_KEY)
-		expect(updateMetadataPublicKey(UPDATE_METADATA_PUBLIC_KEY)?.asymmetricKeyType).toBe("ed25519")
+	it("checks a signing key against the trusted keys without signing a release", () => {
+		const keys = generateUpdateSigningKey()
+		const other = generateUpdateSigningKey()
+		expect(() =>
+			checkUpdateSigningKey({ signingKey: keys.signingKey, publicKeys: [other.publicKey, keys.publicKey] }),
+		).not.toThrow()
+		expect(() => checkUpdateSigningKey({ signingKey: keys.signingKey, publicKeys: [other.publicKey] })).toThrow(
+			/not the pair/,
+		)
+		expect(() => checkUpdateSigningKey({ signingKey: keys.signingKey })).toThrow(/not the pair/)
+		expect(() => checkUpdateSigningKey({ signingKey: "", publicKeys: [keys.publicKey] })).toThrow(
+			/SIMPLEX_UPDATE_SIGNING_KEY/,
+		)
+	})
+
+	it("builds the app and signs releases with the same valid Ed25519 keys", () => {
+		expect(committedUpdatePublicKeys()).toEqual(UPDATE_METADATA_PUBLIC_KEYS)
+		expect(new Set(UPDATE_METADATA_PUBLIC_KEYS).size).toBe(UPDATE_METADATA_PUBLIC_KEYS.length)
+		expect(updateMetadataPublicKeys(UPDATE_METADATA_PUBLIC_KEYS)?.map((key) => key.asymmetricKeyType)).toEqual(
+			UPDATE_METADATA_PUBLIC_KEYS.map(() => "ed25519"),
+		)
 		expect(updateMetadataPublicKey("not a key")).toBeUndefined()
 		expect(updateMetadataPublicKey(undefined)).toBeUndefined()
+	})
+
+	it("treats a list with an unusable key, or with none, as unusable", () => {
+		const { publicKey } = generateUpdateSigningKey()
+		expect(updateMetadataPublicKeys([publicKey])).toHaveLength(1)
+		expect(updateMetadataPublicKeys([publicKey, "not a key"])).toBeUndefined()
+		expect(updateMetadataPublicKeys([])).toBeUndefined()
+		expect(updateMetadataPublicKeys(publicKey)).toBeUndefined()
 	})
 })

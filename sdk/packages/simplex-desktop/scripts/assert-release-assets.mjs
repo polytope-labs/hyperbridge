@@ -11,9 +11,15 @@ async function sha512(path) {
 	return hash.digest("base64")
 }
 
-export async function assertReleaseAssets(directory, version) {
+/**
+ * `signed: false` checks the assets before the updater metadata is signed: the same set without the
+ * `.sig` files.
+ */
+export async function assertReleaseAssets(directory, version, { signed = true } = {}) {
 	const channelName = version.includes("-beta.") ? "beta" : "latest"
-	const { required, expectedUpdaterArtifacts } = releaseAssetContract(version, channelName)
+	const contract = releaseAssetContract(version, channelName)
+	const { expectedUpdaterArtifacts } = contract
+	const required = signed ? contract.required : [...contract.artifacts, ...contract.metadata]
 	for (const name of required) await access(join(directory, name))
 
 	const available = new Set(await readdir(directory))
@@ -97,7 +103,10 @@ export function releaseAssetContract(version, channelName = version.includes("-b
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
 	const directory = resolve(process.argv[2] ?? "release-assets")
 	const version = process.argv[3]
-	if (!version) throw new Error("Usage: assert-release-assets.mjs <directory> <version>")
-	await assertReleaseAssets(directory, version)
-	process.stdout.write(`Verified Simplex desktop ${version} release assets\n`)
+	const flag = process.argv[4]
+	if (!version || (flag !== undefined && flag !== "--unsigned")) {
+		throw new Error("Usage: assert-release-assets.mjs <directory> <version> [--unsigned]")
+	}
+	await assertReleaseAssets(directory, version, { signed: flag !== "--unsigned" })
+	process.stdout.write(`Verified Simplex desktop ${version} release assets${flag ? " before signing" : ""}\n`)
 }

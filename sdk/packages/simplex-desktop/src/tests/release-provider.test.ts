@@ -30,35 +30,45 @@ describe("Simplex desktop release provider", () => {
 		const metadata = "version: 1.10.0\nfiles:\n  - url: Simplex-1.10.0-win-x64.exe\n    sha512: test-hash\n"
 		const { privateKey, publicKey } = generateKeyPairSync("ed25519")
 		const metadataPublicKey = publicKey.export({ format: "der", type: "spki" }).toString("base64")
-		const signature = (fileName: string, contents = metadata) =>
-			`${sign(null, signedUpdateMetadataMessage(tag, fileName, contents), privateKey).toString("base64")}\n`
+		const signature = (fileName: string, contents = metadata, key = privateKey) =>
+			`${sign(null, signedUpdateMetadataMessage(tag, fileName, contents), key).toString("base64")}\n`
 
-		/** `null` leaves the key to the provider, which then uses the one in this build. */
-		function provider(assets: Record<string, string>, key: string | null = metadataPublicKey) {
-			const request = vi.fn(async (options: { path?: string }) => {
-				if (options.path?.startsWith("/repos/")) {
+		/** `keys: null` leaves the keys to the provider, which then uses the ones in this build. */
+		function provider(
+			assets: Record<string, string>,
+			options: { keys?: string[] | null; running?: string; allowDowngrade?: boolean } = {},
+		) {
+			const request = vi.fn(async (request: { path?: string }) => {
+				if (request.path?.startsWith("/repos/")) {
 					return JSON.stringify([
 						{ tag_name: "tesseract-v9.0.0", draft: false, prerelease: false },
 						{ tag_name: tag, draft: false, prerelease: false },
 					])
 				}
-				const name = options.path?.split("/").pop() ?? ""
-				if (!(name in assets)) throw new Error(`404: ${name}`)
+				const name = request.path?.split("/").pop() ?? ""
+				if (!(name in assets)) throw Object.assign(new Error(`404: ${name}`), { statusCode: 404 })
 				return assets[name]
 			})
-			return new SimplexReleaseProvider(
-				{ provider: "custom", metadataPublicKey: key ?? undefined },
-				{ channel: "latest" } as AppUpdater,
+			const keys = options.keys === undefined ? [metadataPublicKey] : (options.keys ?? undefined)
+			const releases = new SimplexReleaseProvider(
+				{ provider: "custom", metadataPublicKeys: keys },
+				{
+					channel: "latest",
+					allowDowngrade: options.allowDowngrade ?? false,
+					currentVersion: { version: options.running ?? "1.9.0" },
+				} as unknown as AppUpdater,
 				{
 					platform: "win32",
 					isUseMultipleRangeRequest: false,
 					executor: { request } as unknown as ProviderRuntimeOptions["executor"],
 				},
 			)
+			const requested = () => request.mock.calls.map(([call]) => call.path?.split("/").pop())
+			return { releases, requested }
 		}
 
 		it("loads metadata signed for the selected release and resolves its artifacts there", async () => {
-			const releases = provider({ "latest.yml": metadata, "latest.yml.sig": signature("latest.yml") })
+			const { releases } = provider({ "latest.yml": metadata, "latest.yml.sig": signature("latest.yml") })
 			const info = await releases.getLatestVersion()
 			expect(info).toMatchObject({ version: "1.10.0", tag })
 			expect(releases.resolveFiles(info)[0].url.href).toBe(
@@ -81,22 +91,87 @@ describe("Simplex desktop release provider", () => {
 			],
 			["carries a malformed signature", { "latest.yml": metadata, "latest.yml.sig": "unsigned" }],
 		])("rejects channel metadata that %s", async (_case, assets) => {
-			await expect(provider(assets as Record<string, string>).getLatestVersion()).rejects.toThrow(
-				/404: latest\.yml\.sig|not signed by the Simplex release key/,
+			await expect(provider(assets as Record<string, string>).releases.getLatestVersion()).rejects.toThrow(
+				"latest.yml of simplex-desktop-v1.10.0 is not signed by the Simplex release key",
 			)
 		})
 
-		it("requires the key this build was made with when no other is given", async () => {
-			const assets = { "latest.yml": metadata, "latest.yml.sig": signature("latest.yml") }
-			await expect(provider(assets, null).getLatestVersion()).rejects.toThrow(
+		it("reports a failure to fetch the signature as it is, unless the release has none", async () => {
+			const { releases } = provider({
+				"latest.yml": metadata,
+				get "latest.yml.sig"(): string {
+					throw new Error("socket hang up")
+				},
+			})
+			await expect(releases.getLatestVersion()).rejects.toThrow("socket hang up")
+		})
+
+		it("accepts a signature from any of the trusted keys", async () => {
+			const spare = generateKeyPairSync("ed25519")
+			const spareKey = spare.publicKey.export({ format: "der", type: "spki" }).toString("base64")
+			const assets = {
+				"latest.yml": metadata,
+				"latest.yml.sig": signature("latest.yml", metadata, spare.privateKey),
+			}
+			await expect(
+				provider(assets, { keys: [metadataPublicKey, spareKey] }).releases.getLatestVersion(),
+			).resolves.toMatchObject({ version: "1.10.0" })
+			await expect(provider(assets).releases.getLatestVersion()).rejects.toThrow(
 				/not signed by the Simplex release key/,
 			)
 		})
 
-		it("fails the update check, not construction, when the release key is unusable", async () => {
+		it("requires the keys this build was made with when no others are given", async () => {
 			const assets = { "latest.yml": metadata, "latest.yml.sig": signature("latest.yml") }
-			await expect(provider(assets, "not a key").getLatestVersion()).rejects.toThrow(
-				/not a valid Ed25519 public key/,
+			await expect(provider(assets, { keys: null }).releases.getLatestVersion()).rejects.toThrow(
+				/not signed by the Simplex release key/,
+			)
+		})
+
+		it.each([[["not a key"]], [[metadataPublicKey, "not a key"]], [[]]])(
+			"fails the update check, not construction, when the release keys are unusable: %j",
+			async (keys) => {
+				const assets = { "latest.yml": metadata, "latest.yml.sig": signature("latest.yml") }
+				await expect(provider(assets, { keys }).releases.getLatestVersion()).rejects.toThrow(
+					/not valid Ed25519 public keys/,
+				)
+			},
+		)
+
+		it.each(["1.10.0", "1.10.1", "1.11.0-beta.1"])(
+			"reports no update, and asks the release for nothing, when the app already runs %s",
+			async (running) => {
+				// No signature: a release from before the release key must not fail the check.
+				const { releases, requested } = provider({ "latest.yml": metadata }, { running })
+				await expect(releases.getLatestVersion()).resolves.toEqual({
+					tag,
+					version: "1.10.0",
+					files: [],
+					path: "",
+					sha512: "",
+					releaseDate: "",
+				})
+				expect(requested()).not.toContain("latest.yml")
+				expect(requested()).not.toContain("latest.yml.sig")
+			},
+		)
+
+		it.each([
+			["is older", { running: "1.9.9" }],
+			["is a beta of that release", { running: "1.10.0-beta.4" }],
+			["could be downgraded to it", { running: "1.11.0", allowDowngrade: true }],
+			["has a version outside the release scheme", { running: "1.11.0-dev" }],
+		])("requires the signature when the running app %s", async (_case, options) => {
+			await expect(provider({ "latest.yml": metadata }, options).releases.getLatestVersion()).rejects.toThrow(
+				/not signed by the Simplex release key/,
+			)
+		})
+
+		it("rejects signed metadata that describes another version than its release", async () => {
+			const other = metadata.replace("version: 1.10.0", "version: 1.12.0")
+			const { releases } = provider({ "latest.yml": other, "latest.yml.sig": signature("latest.yml", other) })
+			await expect(releases.getLatestVersion()).rejects.toThrow(
+				"latest.yml of simplex-desktop-v1.10.0 describes version 1.12.0",
 			)
 		})
 	})

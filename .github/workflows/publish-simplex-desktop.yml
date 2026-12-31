@@ -351,17 +351,42 @@ jobs:
           rm -f "$RUNNER_TEMP/simplex-notary-key.p8" "$RUNNER_TEMP/simplex-developer-id.p12" "$RUNNER_TEMP/simplex-passkeys.provisionprofile"
           security delete-keychain "$RUNNER_TEMP/simplex-signing.keychain-db" || true
 
-  release:
-    name: Publish desktop GitHub release
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/simplex-desktop-v')
+  # Runs on a credentialed manual dispatch, so that a signing key the installers do not trust is
+  # found before a release tag needs it. It signs no release.
+  check-update-signing-key:
+    name: Check the updater signing key
+    needs: prepare
+    if: github.event_name == 'workflow_dispatch' && needs.prepare.outputs.sign_artifacts == 'true'
     runs-on: ubuntu-latest
-    # Holds the key that signs updater metadata.
     environment:
       name: simplex-desktop-release
       deployment: false
     permissions:
-      contents: write
+      contents: read
+    steps:
+      - name: Checkout the signing script and the trusted keys
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            sdk/packages/simplex-desktop/scripts/update-metadata-signature.mjs
+            sdk/packages/simplex-desktop/src/update-metadata-key.json
+
+      - name: Check the signing key against the trusted keys
+        env:
+          SIMPLEX_UPDATE_SIGNING_KEY: ${{ secrets.SIMPLEX_UPDATE_SIGNING_KEY }}
+        run: node sdk/packages/simplex-desktop/scripts/update-metadata-signature.mjs check-key
+
+  # No secrets here: this job installs dependencies, and everything it produces is checked again
+  # before it is published.
+  assemble:
+    name: Assemble desktop release assets
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/simplex-desktop-v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
     defaults:
       run:
         working-directory: sdk
@@ -391,17 +416,120 @@ jobs:
       - name: Assemble release assets
         run: node packages/simplex-desktop/scripts/assemble-release.mjs release-input release-assets
 
-      # Every installer accepts an update only with this signature, made with the pair of the
+      - name: Verify release assets before signing
+        run: |
+          VERSION="${GITHUB_REF_NAME#simplex-desktop-v}"
+          node packages/simplex-desktop/scripts/assert-release-assets.mjs release-assets "$VERSION" --unsigned
+
+      # These names stay outside `simplex-desktop-*`, which a re-run of this job downloads.
+      - name: Upload release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: simplex-release-assets
+          path: sdk/release-assets/
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+      - name: Upload updater metadata for signing
+        uses: actions/upload-artifact@v4
+        with:
+          name: simplex-release-metadata
+          path: sdk/release-assets/*.yml
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  # The only job that reads the key that signs updater metadata. It installs nothing, runs one
+  # script that uses only Node's standard library, and pins its actions to commits, so that no
+  # dependency or moved action tag runs beside the key.
+  sign-metadata:
+    name: Sign desktop updater metadata
+    needs: assemble
+    if: startsWith(github.ref, 'refs/tags/simplex-desktop-v')
+    runs-on: ubuntu-latest
+    environment:
+      name: simplex-desktop-release
+      deployment: false
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout the signing script and the trusted keys
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            sdk/packages/simplex-desktop/scripts/update-metadata-signature.mjs
+            sdk/packages/simplex-desktop/src/update-metadata-key.json
+
+      - name: Download updater metadata
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: simplex-release-metadata
+          path: release-metadata
+
+      # Every installer accepts an update only with this signature, made with the pair of a
       # public key in src/update-metadata-key.json.
       - name: Sign updater metadata
         env:
           SIMPLEX_UPDATE_SIGNING_KEY: ${{ secrets.SIMPLEX_UPDATE_SIGNING_KEY }}
-        run: node packages/simplex-desktop/scripts/update-metadata-signature.mjs sign release-assets "$GITHUB_REF_NAME"
+        run: node sdk/packages/simplex-desktop/scripts/update-metadata-signature.mjs sign release-metadata "$GITHUB_REF_NAME"
 
-      - name: Verify release assets
+      - name: Upload updater metadata signatures
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: simplex-release-signatures
+          path: release-metadata/*.sig
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  release:
+    name: Publish desktop GitHub release
+    needs: [assemble, sign-metadata]
+    if: startsWith(github.ref, 'refs/tags/simplex-desktop-v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    defaults:
+      run:
+        working-directory: sdk
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24.22.1"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: "11.0.0"
+
+      - name: Install release verification dependencies
+        run: pnpm install --frozen-lockfile --filter="@hyperbridge/simplex-desktop" --ignore-scripts
+
+      - name: Download release assets
+        uses: actions/download-artifact@v4
+        with:
+          name: simplex-release-assets
+          path: sdk/release-assets
+
+      - name: Download updater metadata signatures
+        uses: actions/download-artifact@v4
+        with:
+          name: simplex-release-signatures
+          path: sdk/release-assets
+
+      # The signatures must be over the channel files that are published here, from a trusted key.
+      - name: Verify release assets and signatures
         run: |
           VERSION="${GITHUB_REF_NAME#simplex-desktop-v}"
           node packages/simplex-desktop/scripts/assert-release-assets.mjs release-assets "$VERSION"
+          node packages/simplex-desktop/scripts/update-metadata-signature.mjs verify release-assets "$GITHUB_REF_NAME"
 
       - name: Create, verify, and publish GitHub release
         env:

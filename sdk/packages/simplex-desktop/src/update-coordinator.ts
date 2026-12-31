@@ -360,39 +360,54 @@ export class UpdateCoordinator {
 	}
 
 	/**
-	 * Fails unless the downloaded file still has a SHA-512 that the signed metadata lists. A file
-	 * that does not is removed, so that the next check downloads it again: until the app restarts,
-	 * the updater would otherwise offer the same file without reading it.
+	 * Why the downloaded file must not run, or nothing when it still has a SHA-512 that the signed
+	 * metadata lists. A file that does not is removed, so that the next check downloads it again:
+	 * until the app restarts, the updater would otherwise offer the same file without reading it.
 	 *
-	 * This narrows the time in which the file can be replaced to the moment between this read and
-	 * the updater starting it. It does not close it.
+	 * For an install for the current user this narrows the time in which the file can be replaced
+	 * to the moment between the last read and the updater starting it. An install for all users is
+	 * not covered: the installer starts without administrator rights and starts itself again from
+	 * the same path once Windows grants them, so the file can be replaced while the installer is
+	 * open.
 	 */
-	private async verifyDownloadedInstaller(version: string): Promise<void> {
+	private async installerProblem(version: string): Promise<string | undefined> {
 		const installer = this.options.installer
-		if (!installer) return
+		if (!installer) return undefined
 		const downloaded = this.downloaded?.version === version ? this.downloaded : undefined
 		if (!downloaded?.file || downloaded.sha512.length === 0) {
-			throw new Error("the downloaded installer cannot be checked against the signed release")
+			return "the downloaded installer cannot be checked against the signed release"
 		}
-		let actual: string | undefined
+		let problem = "the downloaded installer changed on disk after it was verified"
 		try {
-			actual = await installer.sha512(downloaded.file)
+			if (downloaded.sha512.includes(await installer.sha512(downloaded.file))) return undefined
 		} catch {
-			// A file that cannot be read is treated like one that changed.
+			// Antivirus, for one, removes or locks installers.
+			problem = "the downloaded installer is missing or cannot be read"
 		}
-		if (actual !== undefined && downloaded.sha512.includes(actual)) return
 		await installer.remove(downloaded.file).catch(() => {})
-		throw new Error("the downloaded installer changed on disk after it was verified")
+		return problem
 	}
 
 	private async runInstall(): Promise<void> {
 		const version = this.current.state === "ready" ? this.current.targetVersion : undefined
 		if (!version) throw new Error("No downloaded update is ready to install")
-		const solver = await this.options.probeSolver()
-		// A channel change can discard the download while the probe is pending.
-		if (this.current.state !== "ready" || this.current.targetVersion !== version) {
-			throw new Error("The downloaded update was discarded before it could be installed")
+		// A channel change can discard the download while the file or the solver is being looked at.
+		const assertStillReady = () => {
+			if (this.current.state !== "ready" || this.current.targetVersion !== version) {
+				throw new Error("The downloaded update was discarded before it could be installed")
+			}
 		}
+		// Checked here as well as just before the installer runs, so that the solver is not stopped
+		// for a file that is already gone or changed.
+		const unusable = await this.installerProblem(version)
+		assertStillReady()
+		if (unusable) {
+			const failure = new Error(`Update ${version} could not be installed: ${unusable}`)
+			this.fail(failure)
+			throw failure
+		}
+		const solver = await this.options.probeSolver()
+		assertStillReady()
 		if (solver.state !== "setup" && solver.state !== "running" && solver.state !== "paused") {
 			throw new Error(
 				solver.state === "stopped"
@@ -421,7 +436,8 @@ export class UpdateCoordinator {
 		try {
 			try {
 				// Last, so that nothing but the steps below runs between this read and the installer.
-				await this.verifyDownloadedInstaller(version)
+				const changed = await this.installerProblem(version)
+				if (changed) throw new Error(changed)
 				// The updater failed while the solver was stopping, so there is nothing sound to install.
 				if (this.status.state !== "stopping-solver") {
 					throw new Error(this.current.detail ?? "The update is no longer available")

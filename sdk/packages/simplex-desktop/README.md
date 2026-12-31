@@ -392,8 +392,9 @@ private key that signs releases as a secret in the same `simplex-desktop-release
 
 On a release only the `sign-metadata` job reads this secret. It runs after the release assets are
 assembled and checked in a job without secrets, installs no dependencies, pins its actions to
-commits, and fails unless the secret is the pair of a committed public key. A credentialed manual
-dispatch checks the secret the same way without signing a release.
+commits, and fails unless the secret is the pair of a committed public key and the list holds a
+spare beside it. A credentialed manual dispatch checks the secret the same way without signing a
+release.
 
 An installed app trusts the keys it was built with and no others, so a release reaches it only when
 it is signed with one of those keys. Keep two keys on the list: the one in the secret, and a spare
@@ -401,8 +402,9 @@ whose private half is stored offline. `node scripts/update-metadata-signature.mj
 <signing-key-file>` creates a pair. The spare helps only the installs built with it, so add it
 before the first release ships. If the signing key is lost or stolen, put the spare in the secret,
 replace the lost key on the list with a newly generated spare, and release: every install accepts
-that release and stops trusting the removed key once it has installed it. With one key on the list,
-losing it stops updates until every install is reinstalled by hand.
+that release and stops trusting the removed key once it has installed it. An install that skips
+that release loses its updates at the following replacement, because the app looks only at the
+newest release, and has to be reinstalled by hand.
 
 Configure the `simplex-desktop-release` environment to allow only the `main` branch and tags matching
 `simplex-desktop-v*`, and require release-maintainer approval. Unsigned builds use a separate,
@@ -459,8 +461,11 @@ release directory. Absolute URLs, foreign hosts, path traversal, query strings, 
 rejected. The SHA-512 of each artifact comes from the signed channel file, so it authenticates a
 download as well as protecting its integrity. On Windows the downloaded installer waits in a folder
 the user can write to until the operator installs it, so the app reads it again and compares it with
-that SHA-512 just before it runs it. A file that no longer matches is deleted and not run. This
-leaves only the moment between that read and the installer starting.
+that SHA-512 when the operator asks for the install and again just before it runs it. A file that
+no longer matches is deleted and not run. For an install for the current user this leaves only the
+moment between the last read and the installer starting. An install for all users is not covered:
+the installer starts itself again with administrator rights from the same path, so the file can be
+replaced while the installer is open.
 
 A downloaded update is never installed by itself. When the download finishes, the dashboard shows
 an **Update to \<version\>** button at the bottom of its sidebar, and the update item in the tray and

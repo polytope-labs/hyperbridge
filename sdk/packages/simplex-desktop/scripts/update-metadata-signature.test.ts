@@ -22,7 +22,8 @@ const METADATA = "version: 1.2.3\nfiles:\n  - url: Simplex-1.2.3-win-x64.exe\n  
 async function signedRelease() {
 	const directory = await mkdtemp(join(tmpdir(), "simplex-update-signature-"))
 	const keys = generateUpdateSigningKey()
-	const env = { signingKey: keys.signingKey, publicKeys: [keys.publicKey] }
+	const spare = generateUpdateSigningKey()
+	const env = { signingKey: keys.signingKey, publicKeys: [keys.publicKey, spare.publicKey] }
 	await writeFile(join(directory, "latest.yml"), METADATA)
 	await writeFile(join(directory, "latest-mac.yml"), METADATA)
 	await writeFile(join(directory, "Simplex-1.2.3-win-x64.exe"), "installer")
@@ -103,6 +104,17 @@ describe("desktop update metadata signature", () => {
 			/not the pair/,
 		)
 		await expect(signUpdateMetadata(directory, TAG, { ...env, publicKeys: [] })).rejects.toThrow(/at least one key/)
+	})
+
+	it("refuses to sign a release whose installers would trust no spare key", async () => {
+		const { directory, keys, env } = await signedRelease()
+		await expect(signUpdateMetadata(directory, TAG, { ...env, publicKeys: [keys.publicKey] })).rejects.toThrow(
+			/must hold a spare key/,
+		)
+		// The same key twice is still one key.
+		await expect(
+			signUpdateMetadata(directory, TAG, { ...env, publicKeys: [keys.publicKey, keys.publicKey] }),
+		).rejects.toThrow(/must hold a spare key/)
 		// A test key is never the pair of the key the installers are built with.
 		await expect(signUpdateMetadata(directory, TAG, { signingKey: env.signingKey })).rejects.toThrow(/not the pair/)
 		await expect(signUpdateMetadata(directory, TAG, { ...env, signingKey: "" })).rejects.toThrow(
@@ -119,6 +131,9 @@ describe("desktop update metadata signature", () => {
 		).not.toThrow()
 		expect(() => checkUpdateSigningKey({ signingKey: keys.signingKey, publicKeys: [other.publicKey] })).toThrow(
 			/not the pair/,
+		)
+		expect(() => checkUpdateSigningKey({ signingKey: keys.signingKey, publicKeys: [keys.publicKey] })).toThrow(
+			/must hold a spare key/,
 		)
 		expect(() => checkUpdateSigningKey({ signingKey: keys.signingKey })).toThrow(/not the pair/)
 		expect(() => checkUpdateSigningKey({ signingKey: "", publicKeys: [keys.publicKey] })).toThrow(

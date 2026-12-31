@@ -378,8 +378,10 @@ jobs:
           SIMPLEX_UPDATE_SIGNING_KEY: ${{ secrets.SIMPLEX_UPDATE_SIGNING_KEY }}
         run: node sdk/packages/simplex-desktop/scripts/update-metadata-signature.mjs check-key
 
-  # No secrets here: this job installs dependencies, and everything it produces is checked again
-  # before it is published.
+  # No secrets here. The signing job signs the channel files this job produces without seeing the
+  # installers, so nothing later would notice an installer and its SHA-512 being replaced together
+  # in this job. Everything it runs is therefore pinned: its actions to commits, and its
+  # dependencies by the frozen lockfile.
   assemble:
     name: Assemble desktop release assets
     needs: build
@@ -392,15 +394,15 @@ jobs:
         working-directory: sdk
     steps:
       - name: Checkout sources
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "24.22.1"
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
         with:
           version: "11.0.0"
 
@@ -408,7 +410,7 @@ jobs:
         run: pnpm install --frozen-lockfile --filter="@hyperbridge/simplex-desktop" --ignore-scripts
 
       - name: Download native release slices
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: sdk/release-input
           pattern: simplex-desktop-*
@@ -421,23 +423,24 @@ jobs:
           VERSION="${GITHUB_REF_NAME#simplex-desktop-v}"
           node packages/simplex-desktop/scripts/assert-release-assets.mjs release-assets "$VERSION" --unsigned
 
-      # These names stay outside `simplex-desktop-*`, which a re-run of this job downloads.
+      # These names stay outside `simplex-desktop-*`, which a re-run of this job downloads. They are
+      # kept as long as the build artifacts, because the signing job can wait for an approval.
       - name: Upload release assets
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: simplex-release-assets
           path: sdk/release-assets/
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
           overwrite: true
 
       - name: Upload updater metadata for signing
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: simplex-release-metadata
           path: sdk/release-assets/*.yml
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
           overwrite: true
 
   # The only job that reads the key that signs updater metadata. It installs nothing, runs one
@@ -482,7 +485,7 @@ jobs:
           name: simplex-release-signatures
           path: release-metadata/*.sig
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
           overwrite: true
 
   release:

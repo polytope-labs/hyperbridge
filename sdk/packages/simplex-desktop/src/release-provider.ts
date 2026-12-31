@@ -182,11 +182,11 @@ export class SimplexReleaseProvider extends Provider<SimplexUpdateInfo> {
 		const channelFile = `${channelName}.yml`
 		const downloadBase = this.releaseDownloadBase(selected.tag_name)
 		const channelUrl = new URL(channelFile, downloadBase)
-		const metadata = await this.httpRequest(channelUrl)
-		const signature = await this.releaseSignature(new URL(`${channelFile}.sig`, downloadBase))
+		const metadata = await this.releaseAsset(channelUrl)
+		if (metadata === undefined) throw new Error(`${selected.tag_name} has no ${channelFile}`)
+		const signature = await this.releaseAsset(new URL(`${channelFile}.sig`, downloadBase))
 		const signed =
-			typeof metadata === "string" &&
-			typeof signature === "string" &&
+			signature !== undefined &&
 			verifyUpdateMetadata({
 				publicKeys: metadataKeys,
 				tag: selected.tag_name,
@@ -227,8 +227,8 @@ export class SimplexReleaseProvider extends Provider<SimplexUpdateInfo> {
 		return compareReleaseVersions(offered, running) < 0
 	}
 
-	/** The contents of a `.sig` release asset, or nothing when the release has none. */
-	private async releaseSignature(url: URL): Promise<string | undefined> {
+	/** The contents of a release asset, or nothing when the release does not have it. */
+	private async releaseAsset(url: URL): Promise<string | undefined> {
 		try {
 			return (await this.httpRequest(url)) ?? undefined
 		} catch (error) {

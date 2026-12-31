@@ -22,11 +22,13 @@ they kept updates off because nothing authenticated the publisher of a download.
 - Otherwise the app fetches the channel file and its `.sig`. Without a valid signature the check
   fails with `<file> of <tag> is not signed by the Simplex release key`, nothing is downloaded, and
   the updater's state is `error`. The same happens when the channel file describes another version
-  than its tag.
+  than its tag. A release without the channel file fails with `<tag> has no <file>`.
 - On Windows the downloaded installer waits in a folder the user can write to until the operator
-  installs it. The app reads the file again and compares it with the signed SHA-512 just before it
-  runs it. A file that no longer matches is deleted and not run, the solver is started again, and
-  the next check downloads the update again.
+  installs it. The app reads the file again and compares it with the signed SHA-512 twice: when the
+  operator asks for the install, before the solver is stopped, and just before it runs the file. A
+  file that no longer matches, or that is missing or unreadable, is deleted and not run, the
+  updater's state is `error`, and the next check downloads the update again. If the solver was
+  already stopped, it is started again.
 - Web installer packages are turned off (`disableWebInstaller`): a release ships one full
   installer.
 - This applies on every platform, on top of the code-signing check of a signed macOS or Windows
@@ -54,8 +56,15 @@ release list, so someone who can edit releases can:
   until that release is deleted.
 
 The check before install narrows the time in which a program running as the same Windows user can
-replace the downloaded installer, and does not close it: the moment between that read and the
-installer starting remains.
+replace the downloaded installer, and does not close it:
+
+- for an install for the current user, the moment between the last read and the installer starting
+  remains;
+- an install for all users is not covered. The installer starts without administrator rights and
+  starts itself again from the same path once Windows grants them, so the file can be replaced
+  while the installer is open, and the admin prompt of an unsigned installer names no publisher.
+  This follows from the installer templates of electron-builder 26.15.3 and has not been observed
+  on a Windows machine.
 
 The keys do not protect a machine whose installed app has already been modified, and they do not
 remove the SmartScreen warning on an unsigned installer.
@@ -64,14 +73,20 @@ remove the SmartScreen warning on an unsigned installer.
 
 - The trusted public keys are the `publicKeys` list in `src/update-metadata-key.json`, each as
   base64 DER SubjectPublicKeyInfo. The app bundles the list and accepts a signature from any key on
-  it. The list holds one key today.
+  it.
+- The list must hold a spare beside the key that signs releases: `sign` and `check-key` fail
+  without one. The list holds one key today, so no release can be signed until a spare is added.
 - The private key that signs releases is the `SIMPLEX_UPDATE_SIGNING_KEY` secret of the
   `simplex-desktop-release` environment, as base64 DER PKCS#8. It must be the pair of a key on the
   list.
 - Only the `sign-metadata` job of the release workflow reads the secret on a release. It runs after
-  a job without secrets has assembled and checked the release assets, receives only the channel
-  files, installs no dependencies, and pins its actions to commits. The publishing job then checks
-  the signatures against the channel files it publishes.
+  the `assemble` job, which has no secrets, has assembled and checked the release assets. It
+  receives only the channel files, installs no dependencies, and pins its actions to commits. The
+  publishing job then checks the signatures against the channel files it publishes.
+- `sign-metadata` does not see the installers, so nothing after `assemble` would notice an
+  installer and its SHA-512 being replaced together there. `assemble` therefore pins its actions to
+  commits and its dependencies by the frozen lockfile. The native build jobs before it are trusted
+  as they are.
 - A credentialed manual dispatch runs `check-update-signing-key`, which fails when the secret is not
   the pair of a trusted key. It signs no release.
 
@@ -93,6 +108,9 @@ release that ships:
 3. Release. Every install accepts that release, because the old spare signed it, and stops trusting
    the removed key once it has installed it.
 
-An install keeps trusting a stolen key until it has installed such a release. With a single key on
-the list, losing that key stops updates on every platform until each install is reinstalled by
-hand.
+An install keeps trusting a stolen key until it has installed such a release.
+
+The app looks only at the newest release of its channel. An install that never installed a release
+signed with the old spare therefore loses its updates at the following replacement: the newest
+release is then signed with a key it does not know, and it has to be reinstalled by hand. The same
+holds for every install when the only key on a list is lost.

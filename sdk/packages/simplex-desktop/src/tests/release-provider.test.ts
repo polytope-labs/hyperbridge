@@ -96,6 +96,12 @@ describe("Simplex desktop release provider", () => {
 			)
 		})
 
+		it("says so when the release has no channel file", async () => {
+			await expect(provider({}).releases.getLatestVersion()).rejects.toThrow(
+				"simplex-desktop-v1.10.0 has no latest.yml",
+			)
+		})
+
 		it("reports a failure to fetch the signature as it is, unless the release has none", async () => {
 			const { releases } = provider({
 				"latest.yml": metadata,

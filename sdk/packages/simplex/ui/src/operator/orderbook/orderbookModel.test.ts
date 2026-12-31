@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 import type { OrderbookLevel, OrderbookSnapshot } from "../../types"
-import { depthLevels, formatFixed, formatSize, priceDecimals, topOfBook } from "./orderbookModel"
+import { depthLevels, formatFixed, formatSize, ladderRows, priceDecimals, topOfBook } from "./orderbookModel"
 
 function level(price: string, baseSize = "1000000000000000000", fillChain = "EVM-8453"): OrderbookLevel {
 	return {
@@ -43,6 +43,58 @@ describe("order book depth", () => {
 		expect(levels[0].depthRatio).toBe(33.33)
 		expect(levels[1].depthRatio).toBe(100)
 		expect(new Set(levels.map((row) => row.id)).size).toBe(2)
+	})
+	it("draws levels that print the same price as one row, at what they hold between them", () => {
+		const e18 = 10n ** 18n
+		const at = (price: string, bucket: string, base: bigint, fillChain: string, orderCount: number) => ({
+			...level(price, (base * e18).toString(), fillChain),
+			priceBucket: bucket,
+			orderCount,
+		})
+		const asks = [
+			// A hair above 1,482, which the orderbook files a bucket up.
+			at("1482000000079304175661", "1482010000000000000000", 30n, "EVM-56", 1),
+			at("1482000000000000000000", "1482000000000000000000", 70n, "EVM-56", 1),
+			// A cent away is a price of its own.
+			at("1482010000000000000000", "1482010000000000000000", 100n, "EVM-8453", 2),
+		]
+		// One price, with a level for each chain it can be filled on.
+		const bids = [
+			at("1480000000000000000000", "1480000000000000000000", 10n, "EVM-8453", 1),
+			at("1480000000000000000000", "1480000000000000000000", 30n, "EVM-56", 3),
+			at("1470000000000000000000", "1470000000000000000000", 60n, "EVM-8453", 1),
+		]
+		const top = topOfBook({ ...book(bids, asks), granularity: (e18 / 100n).toString() })
+		const shown = (rows: typeof top.asks) =>
+			rows.map((row) => [
+				formatFixed(row.price, top.priceDecimals),
+				formatSize(row.baseSize),
+				formatSize(row.cumulativeBase),
+				row.depthRatio,
+				row.orderCount,
+			])
+		expect(shown(top.asks)).toEqual([
+			["1,482.00", "100.00", "100.00", 50, 2],
+			["1,482.01", "100.00", "200.00", 100, 2],
+		])
+		expect(shown(top.bids)).toEqual([
+			["1,480.00", "40.00", "40.00", 40, 4],
+			["1,470.00", "60.00", "100.00", 100, 1],
+		])
+		// A row goes by its best level and keeps every level it stands for, so their orders can be read.
+		expect(top.asks[0].id).toBe("ASK-EVM-56-1482000000000000000000")
+		expect(top.asks[0].levels.map((part) => part.priceBucket)).toEqual([
+			"1482000000000000000000",
+			"1482010000000000000000",
+		])
+		expect(top.asks[0].worstPrice).toBe("1482000000079304175661")
+		expect(top.bids[0].levels.map((part) => part.fillChain)).toEqual(["EVM-8453", "EVM-56"])
+		expect(top.bids[1].levels).toHaveLength(1)
+		// Every order is still counted, and the best prices are the levels' own.
+		expect(top.askOrderCount + top.bidOrderCount).toBe(9)
+		expect(top.bestAsk).toBe("1482000000000000000000")
+		// At more decimals the two sell prices are told apart again.
+		expect(ladderRows(depthLevels(asks, "ASK"), 12)).toHaveLength(3)
 	})
 	it("handles zero depth without invalid bar widths", () => {
 		expect(depthLevels([level("1", "0")], "ASK")[0].depthRatio).toBe(0)
